@@ -1,399 +1,223 @@
-# Super Ecommerce — 下一代全栈超高性能电商引擎架构蓝图
+# Super Ecommerce — System Architecture & Engineering Blueprint
 
-> **定位**：融合 **Saleor**（严谨的多渠道与财务/折扣模型）、**Medusa v2**（持久化 Saga 工作流编排）、**Vendure**（强类型策略模式）、**Magento 2**（复杂 B2B/MSI 业务深度）与 **Shopify Functions**（WASM 毫秒级插件沙盒）之所长，同时彻底根除它们的历史包袱与性能瓶颈。
-
----
-
-## 1. 核心痛点复盘与设计铁律
-
-### 1.1 现有顶级开源电商的「基因缺陷」
-
-| 系统 | 核心优势（我们要继承的） | 致命痛点（我们要根除的） | Super Ecommerce 的破局方案 |
-| :--- | :--- | :--- | :--- |
-| **Saleor** | `Channel-First` 多渠道模型、两阶段折扣分摊、库存预留、`Configurator` 声明式配置 | 1. 结账链路串行调外部同步 HTTP Webhook（税/运/付），P99 延迟高达 1~2s<br>2. Python + Graphene 在复杂购物车重算时 CPU 开销大 | **Rust 确定性计算内核 + WASM 进程内插件沙盒**（消灭同步 Webhook 网络开销，结账算价 < 1ms） |
-| **Medusa v2** | 模块化架构、`Durable Workflows`（Saga 自动补偿工作流）、前端全栈亲和度高 | 1. 过度拆分的 Module Links 导致跨模块查询退化为内存拼接，列表复杂过滤性能差<br>2. 财务分摊、复杂多渠道税率模型偏浅 | **PostgreSQL 17 关系主表 + JSONB 强校验 + CQRS 读写分离投影宽表**（单次索引扫描，拒绝跨模块内存 JOIN） |
-| **Vendure** | 强类型插件接口、清晰的后台/店面双 Schema 隔离 | 重度依赖 NestJS 装饰器、`reflect-metadata` 与传统 ORM 黑盒，冷启动慢，无法直接跑在 Edge Runtime | **Hono + oRPC/GraphQL 双协议 + Drizzle/Kysely SQL-first**（零反射魔法、对人类与 AI Agent 100% 透明） |
-| **Magento 2** | 极其深厚的促销 AST 规则引擎、阶梯价、B2B 企业购、多源库存（MSI） | EAV（实体-属性-值）几十张表 JOIN 地狱；脆弱的异步 Indexer 锁表 | **ProductType JSON Schema + PG `JSONB` GIN 索引 + CDC 毫秒级宽表投影** |
+> **Design Goal**: Combine **Saleor**'s channel-first financial rigor, **Medusa v2**'s durable Saga workflows, **Vendure**'s type-safe gateway patterns, **Magento 2**'s multi-source inventory (MSI) and B2B depth, and **Shopify Functions**' WebAssembly sandbox isolation — running natively on **Node.js 22**, a **Rust (N-API + WASM) deterministic kernel**, and **PostgreSQL 16/17**.
 
 ---
 
-### 1.2 五大架构铁律 (Architectural Invariants)
+## 1. Architectural Invariants
 
-1. **零浮点财务确定性 (Zero-Float Financial Determinism)**
-   * 严禁在 JavaScript/TypeScript 中直接使用 `number` 浮点运算处理任何金额。
-   * 所有货币金额在存储与传输层一律使用 **最小货币单位整数（Minor Units / BigInt，如美分 `cents`）**，所有折扣计算、税率折算、跨行按比例分摊（Pro-rata Allocation）及尾差修正（Penny Remainder Distribution）全部交由 **Rust 编写的纯函数内核 (`commerce-kernel`)** 执行。
-   * 同一份 Rust 内核通过 **N-API** 跑在服务端，同时编译为 **WASM** 跑在边缘节点与浏览器端，实现前后端 100% 算价同构。
-2. **全链路多渠道一等公民 (Channel-First Everything)**
-   * 系统中不存在脱离 `Channel` 的商品价格、库存可见性、税费策略或支付方式。
-   * 一套实例天然同时驱动：北美 DTC 零售站（USD，不含税展示）、欧洲 B2C 站（EUR，含增值税 VAT 展示）、全球 B2B 批发门户（阶梯价、账期支付、审批流）及线下 POS 收银端。
-3. **极简起步，无限水平扩展 (Single-PG Bootstrap, Infinite Scale-Out)**
-   * **Day-1 极简模式**：本地开发与中小型生产部署仅需 **`1 × PostgreSQL 17 + 1 × Runtime 进程`**。持久化工作流、延时任务队列（`SKIP LOCKED`）、全文检索（PG BM25 / `tsvector`）、向量语义搜索（`pgvector`）全部由单个 PostgreSQL 原生承载，**零 Redis / RabbitMQ / Elasticsearch 强依赖**。
-   * **Day-100 巨型集群模式**：通过配置无缝切换至 **Valkey（Redis 内存原子库存锁）+ Typesense/Meilisearch（独立搜索引擎）+ Cloudflare Workers 边缘渲染**。
-4. **纳秒级安全扩展，拒绝同步 Webhook 阻塞 (Sub-5ms Sandboxed Extensibility)**
-   * 同步扩展点（自定义促销、运费过滤、税费覆盖、结账校验）采用 **「编译期 TypeScript Strategy + 运行时 WebAssembly (Extism) 沙盒插件」** 双轨制，执行耗时严格限制在 `5ms` 内。
-   * 异步副作用（发邮件、同步 ERP/WMS、上报分析）全部走 **Transactional Outbox（事务发件箱）** 异步投递，绝不阻塞主交易事务。
-5. **AI 与声明式 GitOps 原生 (AI-Native & Commerce-as-Code)**
-   * 整店配置（渠道、国家税率、商品类型、属性字典、运费模板）支持一键导出为声明式 TypeScript/YAML 配置，通过 `diff` 与 `deploy` 实现 GitOps 版本化管理。
-   * 原生内置 **MCP (Model Context Protocol) Server** 与 **Agentic Checkout 协议**，让 AI 既能当后台超级运营，也能作为外部购物 Agent 直接完成询价与下单。
+1. **Zero-Float Financial Determinism**: JavaScript `number` arithmetic is prohibited for money. All prices, taxes, discounts, and shipping amounts use integer minor units (`BigInt` in memory, decimal strings in JSON/RPC, `BIGINT` in PostgreSQL). Multi-line discount allocation and partial RMA refunds execute via the **Hare-Niemeyer largest-remainder** algorithm in pure Rust (`crates/commerce-kernel`).
+2. **Channel-First Domain Scoping**: Every catalog listing, effective price, tax policy, currency, voucher, and checkout flow belongs to an explicit `Channel` (`channels.slug`).
+3. **Single-PostgreSQL Bootstrap**: `1 x PostgreSQL 16/17 + 1 x Node.js 22 process` provides ACID persistence, `PgWorkflowStateStore` durable sagas, `SELECT ... FOR UPDATE SKIP LOCKED` outbox/inventory queues, `jsonb_path_ops` GIN facet filtering, and hybrid search (Okapi BM25 + 64D semantic cosine + RRF `k=60`) with no mandatory Redis or message broker.
+4. **In-Process WASM Extensibility (No Blocking Sync Webhooks)**: Synchronous pricing/shipping extensions run in a zero-host-import WASM worker sandbox (`packages/plugin-sdk`) with `< 5ms` timeout preemption. Asynchronous integrations use the Transactional Outbox with HMAC-SHA256 webhook delivery.
+5. **Isomorphic Core + AI/GitOps Operability**: The same Rust crate compiles to `commerce_kernel.node` (server N-API) and `commerce_kernel.wasm` (edge/browser). Store topology and catalog sync are driven declaratively via `packages/configurator` and diagnosed via `packages/mcp-server`.
 
 ---
 
-## 2. 全局系统拓扑与分层架构
+## 2. High-Level System Topology
 
-```
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                         1. Client & Edge Layer (全渠道接入层)                      │
-│  ┌──────────────────────┐  ┌──────────────────────┐  ┌─────────────────────────┐  │
-│  │   Storefront App     │  │   Linear-Style Admin │  │  AI Agents & CLI Tools  │  │
-│  │ (TanStack Start SSR) │  │ (TanStack Router/Tbl)│  │ (MCP Client / GitOps)   │  │
-│  └──────────┬───────────┘  └──────────┬───────────┘  └────────────┬────────────┘  │
-└─────────────┼─────────────────────────┼───────────────────────────┼───────────────┘
-              │ oRPC (端到端零代码生成类型) │ oRPC / Streaming          │ MCP / CLI
-┌─────────────▼─────────────────────────▼───────────────────────────▼───────────────┐
-│                      2. Dual-Protocol API & CQRS Gateway (网关层)                  │
-│  • 内部极速通道：Hono + oRPC (TypeScript 原生类型穿透 + 自动生成 OpenAPI 3.1)          │
-│  • 开放生态通道：GraphQL Yoga (兼容三方 Storefront 与外部集成)                        │
-│  • 读写路由分流：Query 直走 Read Projection 宽表；Mutation 进入领域服务与工作流       │
-└─────────────┬─────────────────────────────────────────────────────┬───────────────┘
-              │ Query (Read Path)                                   │ Command (Write Path)
-              ▼                                                     ▼
-┌─────────────────────────────────────┐   ┌─────────────────────────────────────────┐
-│   3A. Fast Read Engine (极速读引擎)   │   │   3B. Durable Workflow & Domain Layer   │
-│  • Catalog Channel Projections 宽表  │   │  • PG-Backed Saga Workflow Engine       │
-│  • 预计算价格区间 / 库存状态 / 属性   │   │    (自动重试、状态持久化、逆向补偿回滚)   │
-│  • 全文检索 + 向量混合搜索 (Hybrid)   │   │  • 核心领域：Catalog / Inventory /      │
-│  • Edge SWR + Valkey 多级缓存        │   │    Cart / Checkout / Order / B2B        │
-└─────────────────────────────────────┘   └────────────────────┬────────────────────┘
-                                                               │
-                                          ┌────────────────────▼────────────────────┐
-                                          │   4. Rust Commerce Kernel & WASM Host   │
-                                          │  • 定点数货币运算 (Minor Units + Decimal)│
-                                          │  • Two-Pass 折扣分摊 + 最大余数法尾差修正 │
-                                          │  • 促销规则 AST 评估器 (< 0.5ms)         │
-                                          │  • MSI 多仓最优拆单算子                  │
-                                          │  • Extism WASM 插件沙盒宿主 (限流 5ms)   │
-                                          └────────────────────┬────────────────────┘
-                                                               │
-┌──────────────────────────────────────────────────────────────▼────────────────────┐
-│                     5. Unified Data & Event Backbone (数据底座)                    │
-│  • PostgreSQL 17 (ACID 交易主表 + JSONB 动态属性 + Transactional Outbox 发件箱)     │
-│  • Valkey / Redis (可选：秒杀热点库存 Lua 原子扣减、分布式限流)                      │
-└───────────────────────────────────────────────────────────────────────────────────┘
-```
+```mermaid
+flowchart TB
+    subgraph L1["Layer 1: Presentation & External Interfaces"]
+        Storefront["Production Storefront (GET /)<br/>apps/storefront/src/production-storefront.ts<br/>SSR PDP/Checkout/RMA (pdp-checkout-rma.ts)"]
+        AdminSpa["Admin Studio SPA (/admin-spa)<br/>apps/admin-spa (React 19 + TanStack)<br/>9 Operational Routes + Zero-Float Money"]
+        LegacyAdmin["Legacy SSR Admin (/admin)<br/>apps/admin"]
+        External["Stripe Webhooks • PIM Webhooks<br/>MCP Clients • Configurator CLI"]
+    end
 
----
+    subgraph L2["Layer 2: Unified API Gateway, Auth & Worker (apps/api)"]
+        Gateway["Dual-Protocol Gateway (index.ts)<br/>/rpc/* • /graphql • /mcp • /openapi.json • /healthz"]
+        ProdAccess["Production Access Guard (production-access.ts)<br/>Admin/Customer Bearer & Cookie Sessions<br/>RBAC Enforcement • PIM Bearer Check"]
+        ProdCheckout["Production Checkout (production-checkout.ts)<br/>Quote Freeze • Atomic Voucher • Manual Capture"]
+        Telemetry["Observability (telemetry.ts)<br/>/metrics (Prometheus) • /api/admin/events (SSE)"]
+        BgWorker["Background Worker (worker.ts)<br/>SagaRecoveryWorker • OutboxRelayWorker"]
+    end
 
-## 3. Monorepo 工程目录结构
+    subgraph L3["Layer 3: TypeScript Domain & Platform Packages"]
+        Core["packages/core<br/>Catalog • Slotted MSI • Carts • Orders/OMS/RMA<br/>Discounts/Vouchers • Double-Entry Ledger<br/>B2B Orgs/POs • PG RBAC • Stripe"]
+        Workflow["packages/workflow<br/>PgWorkflowStateStore • Leases • LIFO Compensation"]
+        Configurator["packages/configurator<br/>YAML DAG Diff/Deploy • PIM Ingestion & Postgres"]
+        McpServer["packages/mcp-server<br/>JSON-RPC 2.0 HTTP & Stdio Diagnostic Tools"]
+        PluginSdk["packages/plugin-sdk<br/>Isolated WASM Worker Sandbox Host"]
+    end
 
-采用 **Bun + Turborepo + Cargo Workspace** 混合管理 TypeScript 与 Rust 代码：
+    subgraph L4["Layer 4: Rust Deterministic Calculation Engine"]
+        KernelPkg["packages/kernel (TS Bridge & Benchmark)"]
+        RustCore["crates/commerce-kernel<br/>Money • Pricing • AST Rules • B2B • MSI • RMA"]
+        Napi["crates/kernel-napi<br/>commerce_kernel.node"]
+        Wasm["crates/kernel-wasm<br/>commerce_kernel.wasm"]
+        KernelPkg --> Napi
+        KernelPkg --> Wasm
+        Napi --> RustCore
+        Wasm --> RustCore
+    end
 
-```text
-super-ecommerce/
-├── Cargo.toml                        # Rust Workspace 根配置
-├── package.json                      # Bun / Turborepo 根配置
-├── turbo.json                        # 构建流水线与缓存编排
-│
-├── crates/                           # 【Rust 核心层】100% 纯函数、零 I/O、确定性计算
-│   ├── commerce-kernel/              # 核心算子库（Money、两阶段折扣分摊、税费、AST 规则引擎、MSI 拆单）
-│   ├── kernel-napi/                  # 编译为 Node-API (.node) 供后端零拷贝调用
-│   └── kernel-wasm/                  # 编译为 WebAssembly (.wasm) 供边缘节点与浏览器端同构运行
-│
-├── packages/                         # 【TypeScript 领域与基础设施层】
-│   ├── db/                           # PostgreSQL 17 Schema (Drizzle ORM + Kysely)、迁移与 JSON Schema 校验
-│   ├── workflow/                     # 基于 PostgreSQL 的持久化 Saga 工作流引擎 (Step / Compensate / Retry)
-│   ├── plugin-sdk/                   # 双模扩展 SDK：TS Strategy 接口定义 + Extism WASM 插件宿主
-│   ├── core/                         # 核心业务领域模块
-│   │   ├── channel/                  # 多渠道、币种、区域配置
-│   │   ├── catalog/                  # 商品、变体、ProductType 动态属性、分类与集合、CQRS 宽表投影器
-│   │   ├── pricing/                  # 渠道价格表、B2B 阶梯价、促销活动与优惠券管理
-│   │   ├── inventory/                # 多源仓库 (MSI)、可用量/预占量/锁定库存、防超卖预留锁
-│   │   ├── cart-checkout/            # 高并发购物车、乐观锁结账流水线
-│   │   ├── order-fulfillment/        # 订单状态机、拆单发货、部分退货/换货/退款重算
-│   │   └── customer-b2b/             # 客户体系、B2B 公司组织架构、采购配额与审批流
-│   ├── configurator/                 # Commerce-as-Code 声明式配置同步引擎 (introspect / diff / deploy)
-│   └── mcp-server/                   # 原生 MCP Server（赋能 AI 运营与 Agentic 购物）
-│
-└── apps/                             # 【可独立部署的应用层】
-    ├── api/                          # Hono 服务端（同时挂载 oRPC 路由、GraphQL Yoga 与 Outbox Worker）
-    ├── storefront/                   # TanStack Start + React 19 + Tailwind v4 旗舰店面
-    └── admin/                        # TanStack Router + Table + Form + Shadcn UI 极速管理后台
+    subgraph L5["Layer 5: PostgreSQL 16/17 Persistence (packages/db)"]
+        Wire["PgWireClient & PgPool<br/>(v3 Wire • SCRAM-SHA-256 • Extended • TLS)"]
+        Offline["OfflinePgPool<br/>(Hermetic AST Test Double)"]
+        Migrator["Advisory-Locked Migrator<br/>(Migrations 0001–0008)"]
+        Store["ACID Tables + CQRS catalog_channel_projections<br/>+ GIN jsonb_path_ops + Hybrid RRF Search"]
+    end
+
+    Storefront --> Gateway
+    AdminSpa --> Gateway
+    LegacyAdmin --> Gateway
+    External --> Gateway
+
+    Gateway --> ProdAccess
+    Gateway --> ProdCheckout
+    Gateway --> Telemetry
+    ProdCheckout --> Core
+    ProdCheckout --> Workflow
+    Gateway --> Core
+    Gateway --> Configurator
+    Gateway --> McpServer
+    BgWorker --> Workflow
+    BgWorker --> Core
+
+    Core --> KernelPkg
+    Core --> PluginSdk
+    Core --> Wire
+    Workflow --> Wire
+    Configurator --> Wire
+    Wire --> Migrator
+    Wire --> Store
 ```
 
 ---
 
-## 4. 核心数据模型与 CQRS 读写分离设计 (`packages/db`)
+## 3. Monorepo Workspace Layout
 
-### 4.1 彻底终结 EAV：关系主表 + JSONB 强 Schema 动态属性
+The repository uses **npm workspaces** (`Node.js >= 22.0.0` with `--experimental-strip-types`) alongside a **Cargo workspace**:
 
-Magento 的 EAV 模型为了支持自定义属性，把一个商品拆散到 `varchar`、`int`、`decimal` 等十几张属性表；而我们采用 **PostgreSQL 17 原生关系列 + 受 `ProductType` 严格约束的 `JSONB` 列 + `GIN` 索引**：
-
-```sql
--- 1. 渠道表：所有业务规则的顶层锚点
-CREATE TABLE channels (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    slug TEXT UNIQUE NOT NULL,                    -- 如 'us-retail', 'eu-b2b'
-    name TEXT NOT NULL,
-    currency_code CHAR(3) NOT NULL,               -- ISO 4217: 'USD', 'EUR', 'JPY'
-    default_country CHAR(2) NOT NULL,             -- ISO 3166-1 alpha-2
-    prices_entered_with_tax BOOLEAN NOT NULL DEFAULT false,
-    tax_calculation_strategy TEXT NOT NULL DEFAULT 'FLAT_RATES', -- 'FLAT_RATES' | 'WASM_PLUGIN' | 'EXTERNAL_APP'
-    allocation_strategy TEXT NOT NULL DEFAULT 'PRIORITIZE_HIGH_STOCK',
-    is_active BOOLEAN NOT NULL DEFAULT true,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
--- 2. 商品类型表：定义动态属性的强类型 JSON Schema（取代 EAV 元数据表）
-CREATE TABLE product_types (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    slug TEXT UNIQUE NOT NULL,                    -- 如 'apparel', 'laptop'
-    name TEXT NOT NULL,
-    is_shipping_required BOOLEAN NOT NULL DEFAULT true,
-    product_attributes_schema JSONB NOT NULL,     -- 约束 SPU 级属性（如材质、品牌、上市年份）
-    variant_attributes_schema JSONB NOT NULL      -- 约束 SKU 级属性（如颜色、尺码、内存容量）
-);
-
--- 3. 商品主表 (SPU) 與变体表 (SKU)
-CREATE TABLE products (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    product_type_id UUID NOT NULL REFERENCES product_types(id),
-    slug TEXT UNIQUE NOT NULL,
-    name TEXT NOT NULL,
-    description JSONB,
-    tax_class_id UUID,
-    attributes JSONB NOT NULL DEFAULT '{}'::jsonb, -- SPU 动态属性，写入时由 Zod/JSON Schema 强校验
-    search_vector tsvector,                        -- 原生全文检索向量
-    embedding halfvec(1536),                       -- pgvector 语义搜索向量
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_products_attributes_gin ON products USING GIN (attributes jsonb_path_ops);
-
-CREATE TABLE product_variants (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-    sku TEXT UNIQUE NOT NULL,
-    barcode TEXT,
-    name TEXT NOT NULL,
-    weight_grams INTEGER,
-    attributes JSONB NOT NULL DEFAULT '{}'::jsonb, -- SKU 动态属性，如 {"color": "obsidian", "size": "XL"}
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_variants_attributes_gin ON product_variants USING GIN (attributes jsonb_path_ops);
-
--- 4. 变体在各渠道的独立上市与定价表（支持基础价、划线价与 B2B 阶梯价）
-CREATE TABLE variant_channel_listings (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    variant_id UUID NOT NULL REFERENCES product_variants(id) ON DELETE CASCADE,
-    channel_id UUID NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    is_published BOOLEAN NOT NULL DEFAULT false,
-    price_amount BIGINT NOT NULL,                 -- 最小货币单位整数（如 $19.99 -> 1999）
-    compare_at_amount BIGINT,                     -- 原价/划线价
-    cost_amount BIGINT,                           -- 成本价（用于毛利保护校验）
-    tier_prices JSONB NOT NULL DEFAULT '[]'::jsonb, -- B2B 阶梯价: [{"min_qty": 10, "amount": 1800}, {"min_qty": 100, "amount": 1500}]
-    UNIQUE (variant_id, channel_id)
-);
-```
-
-### 4.2 极速读模型投影宽表 (`catalog_channel_projections`)
-
-店面（Storefront）的流量 95% 是浏览、筛选与搜索。为了彻底避免实时 JOIN 10 张表并重算目录折扣，系统内置 **CQRS 投影器**：每当商品属性、渠道价格、目录促销或库存水位发生变更，在同一事务（或毫秒级 Outbox 消费者）中更新预计算宽表：
-
-```sql
-CREATE TABLE catalog_channel_projections (
-    product_id UUID NOT NULL,
-    channel_slug TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    name TEXT NOT NULL,
-    currency_code CHAR(3) NOT NULL,
-    min_effective_price BIGINT NOT NULL,          -- 已叠加上生效 Catalog Discount 后的最低 SKU 价
-    max_effective_price BIGINT NOT NULL,
-    is_in_stock BOOLEAN NOT NULL,                 -- 该渠道绑定仓库下是否有可用库存
-    total_available_qty INTEGER NOT NULL,
-    merged_attributes JSONB NOT NULL,             -- 聚合 SPU + 所有在售 SKU 的属性，用于 Faceted Search 极速分面聚合
-    variants_snapshot JSONB NOT NULL,             -- 预组装好的变体卡片数组，商品详情页 (PDP) 单行读取直出！
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (channel_slug, product_id)
-);
-CREATE INDEX idx_proj_filter ON catalog_channel_projections (channel_slug, is_in_stock, min_effective_price);
-CREATE INDEX idx_proj_facets ON catalog_channel_projections USING GIN (merged_attributes jsonb_path_ops);
-```
-> **收益**：无论商品模型多复杂，店面渲染 PDP（商品详情页）和 PLP（分类筛选列表页）永远是 **单表主键/索引点查**，数据库耗时 `< 2ms`。
-
-### 4.3 多源库存 (MSI) 与防超卖三级库存模型
-
-借鉴 Saleor 3.23+ 与 Magento MSI，库存分为三个严格正交的水位：
-* `quantity_on_hand`（实物在库总量）
-* `quantity_reserved`（结账中临时预留锁，带 `expires_at` TTL，超时未支付自动释放）
-* `quantity_allocated`（已生成正式订单但尚未出库扣减的锁定库存）
-* **公式**：`可用库存 (Available) = quantity_on_hand - quantity_reserved - quantity_allocated`
+| Layer | Workspace / Crate | Responsibility |
+| :--- | :--- | :--- |
+| **Rust Core** | `crates/commerce-kernel` | Pure, I/O-free financial math, ISO-4217 currency scaling, Hare-Niemeyer allocator, AST promotion rules, gross-margin floor guard, B2B tier pricing, MSI split minimization, multi-wave RMA reconciliation, lossless wire codec. |
+| **Rust Bindings** | `crates/kernel-napi`, `crates/kernel-wasm` | Compiles `commerce-kernel` into native `.node` C-ABI bindings for Node.js and `.wasm` for browser/edge execution. |
+| **Kernel Bridge** | `packages/kernel` | Loads native `.node` / `.wasm` binaries (`rust-bridge.ts`, `wasm-kernel.ts`) and provides the 5-tier throughput benchmark (`benchmark.ts`). |
+| **Database Layer** | `packages/db` | Zero-dependency PostgreSQL v3 wire driver (`pg-wire-driver.ts`), bounded connection pool (`pg-pool.ts`), advisory-locked SQL migrations `0001`–`0008` (`migrator.ts`), `ProductType` JSON schema validator, CQRS projection store, Okapi BM25 + 64D vector RRF search (`hybrid-search.ts`), `OfflinePgPool` (`offline-pg.ts`), and Apple Container bootstrap (`pg-container-bootstrap.ts`). |
+| **Workflow Engine** | `packages/workflow` | Durable step execution with `PgWorkflowStateStore`, lease acquisition (`locked_by`, `lease_expires_at`), crash replay, and strict reverse-order LIFO compensation. |
+| **Plugin Host** | `packages/plugin-sdk` | Runs untrusted WASM extensions with zero host imports, bounded memory, and worker-thread infinite-loop preemption (`< 5ms` SLA). |
+| **Commerce Domain** | `packages/core` | Implements `PgMsiInventoryService`, `PgCustomerAuthAndCartService`, `PgDiscountsAndVouchersService`, `PgDoubleEntryLedgerService`, `PgB2bOrganizationService`, `PgAdminAuthRbacService`, `PgStripePaymentIntentService`, `PgStripeWebhookService`, `PgTransactionalOutboxService`, `PgReservationTtlReaperService`, `OutboxRelayWorker`, and checkout/edit/fulfillment/RMA workflows. |
+| **GitOps & PIM** | `packages/configurator` | Topological DAG diff/deploy engine (`cli.ts`, `yaml.ts`) and idempotent PIM catalog ingestion/publication (`pim-adapter.ts`, `pim-postgres.ts`). |
+| **AI Copilot** | `packages/mcp-server` | Implements MCP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) over HTTP (`POST /mcp`) and stdio (`cli.ts`). |
+| **API & Worker** | `apps/api` | Hono HTTP gateway (`index.ts`), `dev-server.ts`, `prod-server.ts`, `production-access.ts`, `production-checkout.ts`, `provision-admin.ts`, `telemetry.ts`, and `worker.ts`. |
+| **Storefront** | `apps/storefront` | Production zero-demo storefront (`production-storefront.ts`) mounted at `GET /` plus SSR PDP/checkout/RMA routes (`pdp-checkout-rma.ts`). |
+| **Admin Studio SPA** | `apps/admin-spa` | React 19 + TanStack Router/Query/Table backoffice served at `/admin-spa` with zero-float `BigInt` formatting (`src/lib/money.ts`) and typed `AdminRpcClient`. |
+| **Legacy Admin** | `apps/admin` | Multi-route SSR backoffice mounted at `/admin`. |
 
 ---
 
-## 5. Rust 确定性计算内核 (`crates/commerce-kernel`)
+## 4. Dual-Protocol API, Security & Production Access (`apps/api`)
 
-这是 Super Ecommerce 区别于所有纯 Node.js / Python 电商引擎的核心护城河。
+### 4.1 HTTP & RPC Surface
 
-### 5.1 为什么必须解决「两阶段折扣分摊与 1 分钱尾差」？
+- **Storefront & Admin UI**:
+  - `GET /` — Production Storefront (with channel switch, catalog search, guest/member cart, and order history)
+  - `GET /admin-spa` & `/admin-spa/*` — Static SPA bundle with immutable hashed asset caching and traversal confinement
+  - `GET /admin` — Legacy SSR admin routes
+- **API & Protocols**:
+  - `POST /rpc/<namespace>.<method>` — Typed JSON RPC (`catalog.*`, `channels.*`, `pricing.*`, `inventory.*`, `carts.*`, `checkout.*`, `payments.*`, `orders.*`, `b2b.*`, `customers.*`, `discounts.*`, `rbac.*`, `ledger.*`, `outbox.*`, `pim.*`, `configurator.*`, `mcp.*`)
+  - `POST /graphql` — GraphQL Yoga endpoint with AST depth and alias-amplification guards
+  - `POST /mcp` — Streamable HTTP Model Context Protocol (JSON-RPC 2.0)
+  - `GET /openapi.json` — OpenAPI 3.1.0 contract
+- **Webhooks & Observability**:
+  - `POST /api/pim/webhook` — Bearer-authenticated PIM ingestion & channel publication
+  - `POST /webhooks/stripe` — HMAC-SHA256 verified Stripe webhook receiver (supports active + rotating previous secret)
+  - `GET /health` & `GET /healthz` — Readiness probe reporting engine version and live PostgreSQL version
+  - `GET /metrics` — Prometheus exposition metrics (`CommerceTelemetryRegistry`)
+  - `GET /api/admin/events` — Server-Sent Events stream (`AdminSseEventBus`)
 
-在电商实战（尤其是吸收自 Saleor Core 的生产经验）中，最容易引发财务对账崩溃的场景是：
-* 购物车有 3 件商品：A（$10.00）、B（$10.00）、C（$10.00），总额 $30.00。
-* 使用了一张「整单立减 $10.00」的优惠券，实付 $20.00。
-* **如果不在行级别精确分摊这 $10.00**：当用户申请仅退掉商品 A 时，系统不知道该退多少钱！如果简单除以 3（`1000 / 3 = 333.33...` 美分），就会丢失 `1` 美分（`333 * 3 = 999 != 1000`），支付网关（Stripe/Adyen）会因为行汇总金额与订单总金额相差 1 美分而直接拒绝退款请求！
+### 4.2 Production Access Control (`production-access.ts`)
 
-### 5.2 Rust 内核算法规范：Two-Pass Calculation + 最大余数法 (Largest Remainder Method)
-
-```rust
-// crates/commerce-kernel/src/pricing.rs
-
-/// 金额一律使用最小货币单位整数 (i64)，彻底杜绝 IEEE 754 浮点数误差
-pub type MinorUnits = i64;
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct LineInput {
-    pub line_id: String,
-    pub variant_id: String,
-    pub quantity: u32,
-    pub base_unit_price: MinorUnits,
-    /// Pass 1: 目录级折扣或单品级优惠券立减总额
-    pub catalog_and_line_discount: MinorUnits,
-    pub tax_rate_bps: u32, // 基点表示的税率，如 8.25% -> 825 bps
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CalculatedLine {
-    pub line_id: String,
-    pub subtotal_before_order_discount: MinorUnits,
-    /// Pass 2: 使用最大余数法 (Hare-Niemeyer) 精确分摊到该行的整单级折扣
-    pub allocated_order_discount: MinorUnits,
-    pub final_net_amount: MinorUnits,
-    pub tax_amount: MinorUnits,
-    pub final_gross_amount: MinorUnits,
-}
-```
-
-**两阶段核心流水线**：
-1. **Pass 1（行级折算）**：计算每行扣除 `Catalog Promotion`、B2B 阶梯价与 `Specific-Product Voucher` 后的小计 `subtotal_i`。
-2. **Pass 2（整单折扣 Pro-rata 分摊）**：
-   * 设整单满减/优惠券总额为 $D$，参与分摊的各行小计之和为 $S = \sum subtotal_i$。
-   * 每行理论分摊额为精确有理数 $d_i = D \times \frac{subtotal_i}{S}$。
-   * 先取整数部分 $\lfloor d_i \rfloor$，计算剩余尾差 $R = D - \sum \lfloor d_i \rfloor$（必满足 $0 \le R < N$）。
-   * 按余数 $(D \times subtotal_i) \bmod S$ 从大到小排序（余数相同时按 `line_id` 字典序确定性破平局），前 $R$ 行各补 `1` 个最小货币单位。
-   * **数学不变量保证**：$\sum \text{allocated\_order\_discount}_i \equiv D$ 恒成立，且结果 100% 确定可复现。
-3. **Pass 3（含税/不含税双向推导与尾差对齐）**：支持美国模式（Net + Tax = Gross）与欧洲/中国 VAT 模式（Gross 内含税逆推 Net 与 Tax）。
+In production (`prod-server.ts`), access is fail-closed when credentials are absent (returning `503`):
+- **Admin Auth & Dynamic RBAC**: `SUPER_ADMIN_SESSION_SECRET` signs admin Bearer tokens and `super_admin_session` cookies; bundled demo accounts are rejected, and bootstrap admins are created once via `npm run admin:provision` (`apps/api/src/provision-admin.ts`). Every admin RPC, `/metrics`, `/api/admin/events`, and `/mcp` call checks live permissions from PostgreSQL `admin_roles` (`cockpit:read`, `msi:route_and_sync`, `mcp:diagnose`, `saga:execute_checkout`, `configurator:deploy_dag`, `chaos:inject_faults`, `finance:audit_webhooks`) and writes an immutable record to `admin_audit_logs`.
+- **Customer Auth & Guest Carts**: `SUPER_CUSTOMER_SESSION_SECRET` signs customer Bearer sessions (`Authorization: Bearer ...`). Unauthenticated shoppers receive a per-cart `guestToken` (`X-Super-Guest-Token`), which merges atomically into their member cart on login.
+- **Anti-Forgery Voucher Enforcement**: `carts.applyVoucher` blocks client-supplied discount amounts when running against live PostgreSQL, resolving active vouchers strictly from `PgDiscountsAndVouchersService`.
 
 ---
 
-## 6. 持久化工作流引擎 (`packages/workflow`)
+## 5. PostgreSQL Primary Architecture & Migrations (`packages/db`)
 
-吸取 Medusa v2 与 DBOS 的精华，任何跨服务或带副作用的操作（结账、拆单、退货退款）都封装为 **基于 PostgreSQL 的持久化 Saga 状态机**，无需额外部署 Temporal 集群：
+### 5.1 Wire Protocol & Hermetic Test Parity
 
-### 6.1 核心结账工作流 (`completeCheckoutWorkflow`)
+- **Production (`PgWireClient` + `PgPool`)**: Implements PostgreSQL v3 Wire Protocol (`0x00030000`) directly over Node `net`/`tls` sockets with SCRAM-SHA-256 authentication, extended bind/execute parameter queries, `statement_timeout`, bounded pool concurrency, and nested `SAVEPOINT` transactions.
+- **Offline Testing (`OfflinePgPool`)**: Executes the same SQL migrations, `CHECK` constraints, `FOR UPDATE` locking, advisory locks, and transaction rollbacks in-memory so all 151 TypeScript tests remain deterministic and hermetic.
 
-```typescript
-// packages/core/src/cart-checkout/workflows/complete-checkout.ts
-import { createWorkflow, createStep } from "@super-ecommerce/workflow";
+### 5.2 Versioned Migrations (`packages/db/migrations`)
 
-export const completeCheckoutWorkflow = createWorkflow(
-  "complete-checkout",
-  async (input: { checkoutId: string; idempotencyKey: string }, ctx) => {
-    // Step 1: 使用 Rust 内核做最终价格/折扣/税费验签，防止前端篡改或促销过期
-    const verifiedTotals = await ctx.run(verifyPricingStep, input);
+`runMigrations(pool)` acquires a PostgreSQL transactional advisory lock (`pg_advisory_xact_lock`) and records SHA-256 checksums so concurrent container boots never race on DDL:
 
-    // Step 2: 锁定多源仓库库存（将 Reservation 转为 Allocation）
-    // 若后续任何步骤失败，自动逆向执行 releaseAllocation 补偿函数
-    const allocation = await ctx.run(allocateInventoryStep, {
-      checkoutId: input.checkoutId,
-      lines: verifiedTotals.lines,
-    });
-
-    // Step 3: 扣减礼品卡/账户余额（带逆向充值补偿）
-    await ctx.run(redeemGiftCardsStep, { checkoutId: input.checkoutId });
-
-    // Step 4: 调用支付网关验证或 Capture 授权资金（带自动 Void/Refund 补偿）
-    const paymentTx = await ctx.run(capturePaymentStep, {
-      checkoutId: input.checkoutId,
-      expectedAmount: verifiedTotals.totalGrossAmount,
-    });
-
-    // Step 5: 在同一 PG 事务内创建正式订单、写入财务流水并投递 Outbox 事件
-    const order = await ctx.run(commitOrderRecordStep, {
-      checkoutId: input.checkoutId,
-      verifiedTotals,
-      allocation,
-      paymentTx,
-    });
-
-    return order;
-  }
-);
-```
-
-### 6.2 崩溃恢复与零掉单保证
-* 每个 `ctx.run(step, payload)` 执行完毕后，其输出立刻写入 `workflow_step_logs` 表。
-* 如果进程在 `Step 4`（支付成功）后、`Step 5`（生成订单）前因容器重启或断电崩溃，后台守护协程扫描到未完成的 Workflow，会**自动跳过已成功的 Step 1~4（直接读取持久化输出），从 Step 5 继续执行**，从根源上消灭「扣了钱没生成单」的电商顽疾。
+| Migration | Scope |
+| :--- | :--- |
+| `0001_phase1_core_schema.sql` | Channels, product types, products/variants (`GIN jsonb_path_ops`), `variant_channel_listings`, `catalog_channel_projections`, warehouses, `stock_quants`, `orders`, `order_lines`, `transactional_outbox_events`. |
+| `0002_unified_pg_primary_schema.sql` | `admin_roles`, `admin_users`, `admin_audit_logs`, `customers`, `store_credit_ledger` (`CHECK (balance_after >= 0)`), `b2b_*` tables, `workflow_runs`, `workflow_step_logs`, `order_returns`, `inbound_webhook_events`. |
+| `0003_b2b_po_expired_ttl_constraint.sql` | Ensures `b2b_purchase_orders.status` allows `EXPIRED_TTL`. |
+| `0004_v020_architecture_evolution.sql` | Saga mutual-exclusion leases (`locked_by`, `lease_expires_at`, `attempt_count`), double-entry `ledger_journal_entries` & `ledger_postings`, slotted MSI (`msi_stock_slots`, `msi_stock_shards`, `catalog_availability_hot`, `msi_stock_reservations`). |
+| `0005_v030_commercial_checkout_oms.sql` | `customer_credentials`, `customer_addresses`, `carts`, `cart_lines`, `payment_intents`, `order_edits`, `order_fulfillments`, `vouchers`, `promotions`. |
+| `0006_pim_catalog_publication.sql` | PIM provenance columns (`pim_source`, `pim_external_id`) and persisted catalog sync audit tables. |
+| `0007_production_checkout.sql` | `production_checkouts` immutable server quote and payment/order binding table. |
+| `0008_production_checkout_voucher.sql` | Adds `voucher_code` and `voucher_consumed` columns to `production_checkouts` for atomic voucher reservation. |
 
 ---
 
-## 7. 双模扩展体系：TypeScript Strategy + WASM 插件沙盒 (`packages/plugin-sdk`)
+## 6. Durable Checkout, Voucher Atomicity & Background Recovery
 
-为了兼顾「自研团队极致开发效率」与「第三方生态绝对安全高速」，系统提供两层扩展接口：
+```mermaid
+flowchart LR
+    subgraph SyncCheckout["Production Checkout Path (production-checkout.ts)"]
+        Q["1. payments.createIntent<br/>Freeze channel prices + voucher + tax + freight<br/>in production_checkouts (15m TTL)"]
+        S["2. Client Stripe Confirmation<br/>3DS2 / Manual Authorization"]
+        C["3. checkout.complete<br/>Verify Stripe auth -> Consume voucher usage_limit<br/>-> Allocate MSI slots -> Capture Stripe -> Commit Order + Outbox"]
+        Q --> S --> C
+    end
 
-### 7.1 模式 A：进程内强类型 Strategy（适合自建团队）
-直接实现 TypeScript 接口并注册到引擎配置中，零序列化成本：
-```typescript
-export interface ShippingFilterStrategy {
-  filterMethods(ctx: CheckoutContext, methods: ShippingMethod[]): Promise<ShippingMethod[]>;
-}
+    subgraph AsyncWorker["Background Recovery & Outbox (apps/api/src/worker.ts)"]
+        REAP["ReservationTtlReaperService<br/>Release expired MSI & B2B PO holds"]
+        SAGA["SagaRecoveryWorker<br/>Recover crashed checkout / edit / fulfill / cancel sagas"]
+        OUTBOX["OutboxRelayWorker<br/>Claim SKIP LOCKED events -> Sign HMAC-SHA256<br/>-> Deliver to SUPER_OUTBOX_WEBHOOK_URLS"]
+    end
+
+    C -->|Writes outbox & workflow rows| AsyncWorker
 ```
 
-### 7.2 模式 B：WebAssembly (Extism) 隔离沙盒（适合多租户/三方插件/动态热加载）
-借鉴 **Shopify Functions**：
-* 插件开发者可用 Rust / TypeScript (Javy) / Go 编写自定义促销、运费计算或欺诈风控逻辑，编译成 `.wasm` 文件上传至后台。
-* 引擎通过 **Extism / Wasmtime** 在进程内调用：
-  * **内存完全隔离**：插件无法访问宿主文件系统、环境变量或数据库；
-  * **CPU Fuel 熔断**：单次调用强制限制在 `5ms` CPU 时间内，死循环插件会被纳秒级终止并降级到默认策略，绝不拖垮结账主链路。
+- **LIFO Compensation**: Failures after inventory allocation or store credit deduction compensate completed steps in strict reverse order; failures after payment capture issue automatic refunds/voids (`voidOrRefund`).
+- **Stripe Reconciliation**: `PgStripeWebhookService` deduplicates `inbound_webhook_events` and reconciles `charge.refunded` and `charge.dispute.created` events against `payment_intents` and `orders`.
 
 ---
 
-## 8. AI-Native 与 Commerce-as-Code 设计
+## 7. Admin Studio SPA, Storefront & MCP Copilot
 
-### 8.1 `packages/configurator`（声明式商店配置 GitOps）
-继承并强化 `saleor-configurator` 的理念，解决多环境配置同步难题：
-```bash
-# 从线上环境逆向导出当前所有渠道、商品类型、税区与运费模板
-bun run configurator introspect --url https://api.shop.com --out store.config.ts
+### 7.1 Admin Studio SPA (`apps/admin-spa`)
 
-# 对比本地 Git 仓库配置与目标环境的差异（输出可视化变更计划）
-bun run configurator diff --config store.config.ts
+Built with **React 19**, **TanStack Router**, **TanStack Query**, **TanStack Table**, and **Vite 6**, served at `/admin-spa`:
+- **Zero-Float Client (`src/lib/money.ts` & `src/api/rpc-client.ts`)**: Formats and parses ISO-4217 0-, 2-, 3-, and 4-decimal currencies (`JPY`, `USD`, `KWD`, `CLF`) exclusively via `BigInt`.
+- **9 Modular Routes (`src/routes/*`)**:
+  - `OverviewPage.tsx` (`/`): Double-entry trial balance check, engine/DB health, SKU revenue analytics.
+  - `OrdersOmsPage.tsx` (`/orders`): Keyset-paginated ledger, pre-fulfillment order edit modal, fulfill/cancel actions, partial RMA refunds.
+  - `CartsPaymentsPage.tsx` (`/carts`): Guest/member cart inspector, Stripe 3DS2 completion & manual capture controls.
+  - `InventoryOutboxPage.tsx` (`/inventory`): Slotted MSI adjustment, TTL hold reaper, orphaned saga recovery, outbox inspection.
+  - `B2bPage.tsx` (`/b2b`): B2B companies, cost centers, credit balances, Net-30 PO approvals.
+  - `CustomersRbacPage.tsx` (`/customers`): Customer list/store-credit ledger + dynamic PG role permissions & audit log viewer.
+  - `DiscountsPage.tsx` (`/discounts`): Voucher & promotion CRUD, active toggles, channel scoping.
+  - `PimIntegrationPage.tsx` (`/pim`): Channel publication snapshot & PIM sync audit history.
+  - `McpCopilotPage.tsx` (`/mcp`): Interactive `/mcp` JSON-RPC 2.0 tool explorer.
 
-# 幂等部署配置变更（严格遵循：Channels -> TaxClasses -> ProductTypes -> Warehouses -> ShippingZones 依赖拓扑序）
-bun run configurator deploy --config store.config.ts
-```
+### 7.2 MCP Diagnostic Tools (`packages/mcp-server`)
 
-### 8.2 `packages/mcp-server`（内置 Model Context Protocol）
-系统原生暴露两套 MCP 工具集：
-1. **Merchant Copilot MCP（后台运营态）**：
-   * `simulate_promotion_rule`：AI 根据运营自然语言生成促销 AST 规则，并在真实历史订单样本上沙盒试算毛利影响，确认无误后一键发布。
-   * `diagnose_price_breakdown`：输入任意订单号或购物车 ID，输出 Rust 内核每一层折扣与尾差的分摊解释树。
-2. **Agentic Storefront MCP（消费者购物态）**：
-   * 外部 AI 助手可直接调用 `search_catalog_hybrid`、`calculate_cart_preview`、`create_agentic_checkout_session`，无需爬取 HTML 即可毫秒级完成精准导购与结账。
+1. `diagnose_price_waterfall` — Traces three-pass pricing, suppressed candidate discounts, margin guard clamping, and gift lines.
+2. `diagnose_stock_availability_doctor` — Detects channel/warehouse orphan mismatches between catalog purchasability and shipping coverage.
+3. `search_catalog_hybrid` — Runs hybrid BM25 + semantic vector RRF search on `catalog_channel_projections`.
+4. `preview_store_config_diff` — Computes dependency-ordered DAG diffs against live PostgreSQL state.
 
 ---
 
-## 9. 分阶段实施路线图 (Implementation Roadmap)
+## 8. Infrastructure, Apple Container & CI/CD
 
-为了稳步将这套蓝图落地为可运行的工程代码，建议按以下四个阶段递进实施：
-
-* **Phase 1：Monorepo 底座与 Rust 确定性计算内核 (`crates/commerce-kernel` + `packages/db`)**
-  * 搭建 Bun + Turborepo + Cargo 工作区；
-  * 实现 Rust 核心计价引擎（定点数运算、Two-Pass 折扣分摊、最大余数法尾差分配、税费正逆算）并通过完备的属性测试（Property-based Testing）；
-  * 编写 PostgreSQL 17 核心 Schema（Channels、ProductTypes、Products/Variants JSONB、MSI 库存、Workflow 状态表）。
-* **Phase 2：持久化工作流引擎与核心交易链路 (`packages/workflow` + `packages/core`)**
-  * 实现基于 PG 的 Saga 工作流执行器（支持正向执行、幂等恢复与逆向 `compensate`）；
-  * 实现 Catalog CQRS 宽表投影器、三级库存预留锁与 `completeCheckoutWorkflow` 完整闭环。
-* **Phase 3：双协议网关、WASM 插件宿主与工具链 (`apps/api` + `packages/plugin-sdk` + `packages/configurator` + `packages/mcp-server`)**
-  * 使用 Hono + oRPC + GraphQL Yoga 暴露 API；
-  * 集成 Extism WASM 插件沙盒、实现 `configurator` 声明式同步 CLI 与 MCP Server。
-* **Phase 4：边缘优先店面与 Linear 风格极速后台 (`apps/storefront` + `apps/admin`)**
-  * 基于 TanStack Start 构建秒开店面；
-  * 基于 TanStack Router + Table + Query + Shadcn UI 构建全键盘快捷键、虚拟滚动表格的现代化管理后台。
+- **Local Development (Apple Container)**: `docker/manage-containers.sh` manages the `super-postgres` Apple Container (`127.0.0.1:5438`) with persistent named volume `super-postgres-data`. `dev.sh` orchestrates startup, schema bootstrap, and API boot.
+- **Production Containerization**: Multi-stage `Dockerfile` builds native Rust (`libkernel_napi.so`) and Vite SPA artifacts before copying into a minimal non-root `node:22-bookworm-slim` runtime. `docker-compose.yml` wires `postgres` (`postgres:17-alpine`), `app` (`prod-server.ts`, internal port `4100`), and `worker` (`worker.ts`).
+- **Continuous Integration (`.github/workflows/ci.yml`)**:
+  1. `Rust Kernel (ubuntu-latest, macos-latest)` — `cargo check` and `cargo test --workspace`
+  2. `TypeScript Full-Stack Tests (Node 22.x)` — Builds native N-API/WASM, builds SPA, runs `npm run test:ts`, `npm run bench`, and `npm run configurator diff`
+  3. `PostgreSQL 17 Live Integration Tests` — Runs `npm run test:pg-live` against `postgres:17-alpine`
+  4. `Docker Build & PostgreSQL 17 Container Smoke` — Builds the production image and verifies `/healthz` against `postgres:17-alpine`

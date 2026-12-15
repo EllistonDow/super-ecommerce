@@ -34,7 +34,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
         <aside className="admin-sidebar" aria-label="Merchant Backoffice Navigation">
           <div className="brand-lockup">
             <span className="brand-title">Super Ecommerce</span>
-            <span className="brand-subtitle">v0.4.1 React 19 + TanStack</span>
+            <span className="brand-subtitle">v0.4.2 React 19 + TanStack</span>
           </div>
           <nav aria-label="Primary sections">
             <ul className="nav-list">

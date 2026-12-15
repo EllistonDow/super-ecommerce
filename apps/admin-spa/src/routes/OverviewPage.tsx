@@ -178,7 +178,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       <section className="kpi-grid" aria-label="Key Financial and Engine Indicators" style={{ marginTop: "1.25rem" }}>
         <div className="card">
           <div className="kpi-label">Engine & Storage</div>
-          <div className="kpi-value">{healthQuery.data?.version ?? "0.4.1"}</div>
+          <div className="kpi-value">{healthQuery.data?.version ?? "0.4.2"}</div>
           <div className="kpi-meta">
             DB: {healthQuery.data?.database ?? "loading"} ({healthQuery.data?.pgVersion ?? "Offline AST / PG17"})
           </div>

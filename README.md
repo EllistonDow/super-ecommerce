@@ -3,12 +3,12 @@
 # Super Ecommerce
 
 **Next-Generation Full-Stack Headless Commerce Engine**  
-*Powered by TypeScript, Rust Commerce Kernel, and PostgreSQL 17*
+*Powered by TypeScript (Node.js 22), Rust Commerce Kernel (N-API + WASM), PostgreSQL 16/17, and React 19 + TanStack Admin Studio*
 
 [![CI](https://img.shields.io/github/actions/workflow/status/EllistonDow/super-ecommerce/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/EllistonDow/super-ecommerce/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/EllistonDow/super-ecommerce?color=blue&style=flat-square)](https://github.com/EllistonDow/super-ecommerce/releases)
-[![Tests](https://img.shields.io/badge/tests-112%2F112%20passing-brightgreen?style=flat-square)](https://github.com/EllistonDow/super-ecommerce)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Tests](https://img.shields.io/badge/tests-177%2F177%20passing-brightgreen?style=flat-square)](https://github.com/EllistonDow/super-ecommerce)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%2F17-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Rust](https://img.shields.io/badge/Rust-Kernel%201.85+-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8+-blue?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-green?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -20,35 +20,97 @@
 
 ## Overview
 
-**Super Ecommerce** is an enterprise-grade, high-throughput headless commerce engine architected for modern global retail, B2B wholesale, and cross-border trade.
+**Super Ecommerce** is an enterprise-grade, high-throughput headless commerce engine architected for global DTC retail, B2B wholesale, and multi-channel operations.
 
-It fuses the best elements of the world's leading open-source commerce platforms while eliminating their architectural bottlenecks:
+It unifies the strongest architectural ideas from leading open-source commerce platforms while eliminating synchronous checkout bottlenecks and cross-table query degradation:
 
-- **Saleor's Channel-First & Financial Discipline**: Without slow synchronous HTTP Webhooks blocking the checkout path.
-- **Medusa v2's Durable Saga Workflows**: Backed directly by PostgreSQL 17 without cross-module in-memory JOIN degradation.
-- **Vendure's Type-Safe Strategy Patterns**: Built with lightweight modern Hono + oRPC rather than heavyweight reflection metadata.
-- **Magento 2's MSI & B2B Depth**: Without the EAV 20-table JOIN complexity and fragile database table indexer locks.
-- **Shopify Functions' Sandboxed Extensibility**: 100% isolated WebAssembly (WASM) plugins executing in `< 5ms`.
+- **Channel-First & Financial Discipline**: Strict multi-channel pricing, taxes, and currencies without synchronous external HTTP webhooks blocking checkout.
+- **Durable PostgreSQL Saga Workflows**: Crash-recoverable workflows with mutual-exclusion leases and automatic LIFO compensation, backed directly by PostgreSQL (`workflow_runs`, `workflow_step_logs`).
+- **Dual-Protocol, Zero-Magic API Gateway**: Hono HTTP server exposing typed `/rpc/*` endpoints, OpenAPI 3.1 (`/openapi.json`), GraphQL Yoga (`/graphql`), MCP JSON-RPC 2.0 (`/mcp`), Prometheus (`/metrics`), and live Admin SSE (`/api/admin/events`).
+- **Slotted MSI & B2B Engine**: Multi-source inventory (`SELECT ... FOR UPDATE SKIP LOCKED`), channel-scoped catalogs via `ProductType` JSON Schema + GIN indexes, and B2B purchase orders with Net-terms credit limits.
+- **Sub-5ms Sandboxed Extensibility**: Isolated WebAssembly (WASM) plugin host with memory/timeout enforcement alongside an in-process Rust N-API + WASM deterministic pricing kernel.
+
+For a deep dive into module boundaries, database schemas, and execution flows, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph Clients["1. Clients & Edge Consumers"]
+        SF["Production Storefront<br/>(GET / • Guest Cart & Auth)"]
+        SPA["Admin Studio SPA (/admin-spa)<br/>React 19 + TanStack (9 Routes)"]
+        ADMIN["Legacy SSR Backoffice<br/>(/admin)"]
+        AGENT["AI Agents / GitOps CLI<br/>(MCP Client & Configurator)"]
+    end
+
+    subgraph Gateway["2. Dual-Protocol API & Production Runtime (apps/api)"]
+        API["Hono Gateway<br/>/rpc/* • /graphql • /mcp • /openapi.json"]
+        ACCESS["Production Access & RBAC Gate<br/>(Admin & Customer Sessions, PIM Token)"]
+        CHECKOUT["Production Checkout Service<br/>(Quote Freeze + Voucher + Stripe)"]
+        TELEM["Telemetry & Event Bus<br/>(/metrics • /api/admin/events SSE)"]
+        WORKER["SagaRecoveryWorker & Outbox Relay<br/>(apps/api/src/worker.ts)"]
+    end
+
+    subgraph Domain["3. TypeScript Domain & Orchestration (packages/*)"]
+        CORE["@super-ecommerce/core<br/>Carts • Ledger • RBAC • B2B • Discounts • MSI • Stripe"]
+        WF["@super-ecommerce/workflow<br/>Durable Saga + LIFO Compensation"]
+        CFG["@super-ecommerce/configurator<br/>Commerce-as-Code DAG + PIM Ingestion"]
+        MCP["@super-ecommerce/mcp-server<br/>4 Diagnostic & Hybrid Search Tools"]
+        PSDK["@super-ecommerce/plugin-sdk<br/>WASM Sandbox Host (< 5ms SLA)"]
+    end
+
+    subgraph Kernel["4. Deterministic Rust Kernel (crates/*)"]
+        CK["commerce-kernel (Pure Rust)<br/>Money • Hare-Niemeyer • AST Rules • MSI Split"]
+        NAPI["kernel-napi (.node)<br/>Zero-Copy Server FFI"]
+        WASM["kernel-wasm (.wasm)<br/>Edge & Browser Parity"]
+        CK --> NAPI
+        CK --> WASM
+    end
+
+    subgraph Data["5. PostgreSQL 16/17 Backbone (packages/db)"]
+        PGPOOL["PgPool (Wire v3 + SCRAM-SHA-256)<br/>& OfflinePgPool AST Double"]
+        CQRS["CQRS Read Projections<br/>(catalog_channel_projections + GIN + RRF)"]
+        TABLES["ACID Ledger, MSI Slots, Vouchers,<br/>Orders, Outbox & Migrations (0001–0008)"]
+    end
+
+    SF --> API
+    SPA --> API
+    ADMIN --> API
+    AGENT --> API
+
+    API --> ACCESS
+    API --> CHECKOUT
+    API --> TELEM
+    API --> CORE
+    API --> MCP
+    API --> CFG
+    CHECKOUT --> WF
+    CHECKOUT --> CORE
+    WORKER --> WF
+    WORKER --> CORE
+
+    CORE --> NAPI
+    CORE --> PSDK
+    SF -. isomorphic .-> WASM
+
+    CORE --> PGPOOL
+    WF --> PGPOOL
+    CFG --> PGPOOL
+    PGPOOL --> CQRS
+    PGPOOL --> TABLES
+```
 
 ---
 
 ## The 5 Architectural Invariants
 
-### 1. Zero-Float Financial Determinism
-No `number` floating-point math is ever used for monetary calculations in JavaScript or TypeScript. All prices, taxes, voucher discounts, and shipping lines are stored and transmitted as **integer minor units (`BigInt` / cents)**. Pro-rata cart discounts use the mathematical **Hare-Niemeyer largest-remainder algorithm** implemented in a pure Rust kernel (`commerce-kernel`), guaranteeing zero penny loss and deterministic penny allocation.
-
-### 2. Channel-First Everything
-No product price, inventory visibility, tax policy, or shipping method exists detached from a `Channel`. A single deployed instance powers US DTC retail (tax-exclusive USD), European retail (VAT-inclusive EUR), B2B wholesale portals (volume tier pricing and net-terms), and offline POS terminals.
-
-### 3. Single-PG Bootstrap, Infinite Scale-Out
-- **Day-1 Simplicity**: Runs fully on **`1 × PostgreSQL 17 + 1 × Node.js process`**. ACID transactions, Saga workflows, outbox queues (`SKIP LOCKED`), and full-text/vector hybrid search operate entirely within native PostgreSQL. Zero mandatory Redis or RabbitMQ dependencies.
-- **Day-100 Cluster Scale**: Seamlessly plug in Valkey (atomic Redis inventory locks), Typesense/Meilisearch (external search cluster), and Cloudflare Workers for edge rendering.
-
-### 4. Sub-5ms Sandboxed Plugins (No Sync Webhooks)
-Synchronous extensions (custom promotions, shipping filters, dynamic tax overrides) run through an in-process **WebAssembly (WASM) sandbox** with a strict 64KiB memory ceiling and 5ms SLA, isolating memory leaks, infinite loops, and host probing attacks. All asynchronous side effects stream via a **Transactional Outbox** with HMAC-SHA256 signed payloads.
-
-### 5. AI-Native & Commerce-as-Code
-Includes a native **Model Context Protocol (MCP) Server** with diagnostic tools for AI operations and autonomous shopping agents. Entire store configurations (channels, tax rules, product types, and warehouses) export as declarative YAML/TypeScript with GitOps `diff` and `deploy` pipelines.
+1. **Zero-Float Financial Determinism**: No `number` floating-point arithmetic is used for money in JavaScript/TypeScript. Monetary values are stored and transmitted as integer minor units (`BigInt` / decimal strings). Pro-rata cart allocation and multi-wave RMA refunds use the **Hare-Niemeyer largest-remainder algorithm** inside `commerce-kernel`.
+2. **Channel-First Everything**: Every price, tax policy, currency, inventory view, voucher, and checkout flow is scoped to a `Channel` (e.g., `us-retail` tax-exclusive USD, `eu-flagship` VAT-inclusive EUR, B2B net-terms wholesale).
+3. **Single-PG Bootstrap, Scale-Out Ready**: Runs natively on `1 x PostgreSQL 16/17 + 1 x Node.js 22 process` (`PgPool` raw PostgreSQL v3 Wire Protocol with SCRAM-SHA-256). Durable workflows, `SKIP LOCKED` outbox queues, `jsonb_path_ops` GIN filtering, and BM25 + 64D vector hybrid search (RRF `k=60`) operate inside PostgreSQL with zero mandatory broker dependencies.
+4. **Sub-5ms Sandboxed Plugins (No Sync Webhooks)**: Synchronous pricing/shipping extensions execute inside an isolated WebAssembly sandbox (`@super-ecommerce/plugin-sdk`) with worker-thread loop preemption. Asynchronous integrations stream via a PostgreSQL Transactional Outbox with HMAC-SHA256 webhook signatures.
+5. **AI-Native & Commerce-as-Code**: Exposes a streamable HTTP/stdio MCP Server (`diagnose_price_waterfall`, `diagnose_stock_availability_doctor`, `search_catalog_hybrid`, `preview_store_config_diff`), declarative YAML/DAG store deployment (`configurator`), and idempotent PIM catalog publication.
 
 ---
 
@@ -56,42 +118,47 @@ Includes a native **Model Context Protocol (MCP) Server** with diagnostic tools 
 
 ```text
 super-ecommerce/
-├── Cargo.toml / Cargo.lock            # Rust Workspace root configuration
-├── package.json / tsconfig.base.json  # TypeScript Monorepo root configuration
+├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.4.2)
+├── package.json / tsconfig.base.json    # Node 22 npm workspaces root
+├── Dockerfile / docker-compose.yml      # Multi-stage Rust + SPA + Node runtime & Compose stack
+├── dev.sh                               # Apple Container PG + bootstrap + API local launcher
+├── docker/
+│   └── manage-containers.sh             # Apple Container (`container` CLI) PG lifecycle manager
 │
-├── crates/                            # Rust Core Calculation Engine
-│   ├── commerce-kernel/               # Pure math: Money, Hare-Niemeyer, AST rules, MSI split router
-│   ├── kernel-napi/                   # Node-API (.node) native binary bindings
-│   └── kernel-wasm/                   # WebAssembly bindings for edge and browser runtimes
+├── crates/                              # Rust Deterministic Core
+│   ├── commerce-kernel/                 # Money, Hare-Niemeyer allocator, AST rules, B2B, MSI, RMA
+│   ├── kernel-napi/                     # Node-API (.node) native binary bindings
+│   └── kernel-wasm/                     # WebAssembly (.wasm) edge & browser bindings
 │
-├── packages/                          # TypeScript Domain & Infrastructure Packages
-│   ├── db/                            # PostgreSQL 17 wire pool (PgPool) & offline AST test double (OfflinePgPool)
-│   ├── workflow/                      # Database-backed durable Saga workflow engine (LIFO compensation)
-│   ├── plugin-sdk/                    # Zero-permission WebAssembly plugin sandbox host
-│   ├── core/                          # Domain engines: Inventory, Cart, Saga, Ledger, RBAC, Outbox
-│   ├── configurator/                  # Commerce-as-Code declarative DAG deployment engine
-│   └── mcp-server/                    # Native Model Context Protocol (MCP) diagnostic tools
+├── packages/                            # TypeScript Domain & Infrastructure Packages
+│   ├── kernel/                          # TypeScript bridge over kernel-napi + kernel-wasm + benchmarks
+│   ├── db/                              # PgPool (v3 Wire), OfflinePgPool AST double, migrations 0001–0008, hybrid search
+│   ├── workflow/                        # PostgreSQL-backed durable Saga workflow engine & lease recovery
+│   ├── plugin-sdk/                      # Zero-import WebAssembly sandbox host with timeout preemption
+│   ├── core/                            # Catalog, Inventory, Carts, Checkout, Discounts/Vouchers, Ledger, RBAC, Stripe, B2B, Outbox
+│   ├── configurator/                    # Declarative YAML/DAG store configurator & PIM ingestion adapter
+│   └── mcp-server/                      # Model Context Protocol (MCP) HTTP JSON-RPC 2.0 & stdio server
 │
-└── apps/                              # Full-Stack Applications
-    ├── api/                           # Unified Hono server (oRPC, GraphQL Yoga, SSE bus, Outbox Worker)
-    ├── storefront/                    # Precision commerce storefront (CQRS filters, responsive cart drawer)
-    └── admin/                         # Linear-style merchant backoffice (10 admin routes, dynamic RBAC)
+└── apps/                                # Deployable Full-Stack Applications
+    ├── api/                             # Unified Hono gateway, production access/checkout, telemetry (/metrics, SSE), worker
+    ├── storefront/                      # Production zero-demo storefront (GET /) + SSR PDP/Checkout/RMA routes
+    ├── admin-spa/                       # Modular React 19 + TanStack (Router/Query/Table) 9-route Admin Studio (/admin-spa)
+    └── admin/                           # Legacy SSR merchant backoffice (/admin)
 ```
 
 ---
 
 ## Benchmark Highlights
 
-Tested on Apple Silicon `arm64` under high concurrency:
+Observed on Apple Silicon `arm64` (`npm run bench`):
 
-| Metric | Traditional Platform | Super Ecommerce (Tested) | Speedup / Invariant |
+| Benchmark Tier | Measured Throughput | Latency (`p50` / `p99`) | Notes |
 | :--- | :--- | :--- | :--- |
-| **In-Rust Cart Pricing** | ~5,000 carts/s | **591,829 carts/s** (`p50: 1.5 µs`) | **118x** faster (Zero-FFI) |
-| **Node-API N-API Cart Pricing** | N/A | **76,650 carts/s** (`p50: 11.4 µs`) | Native C-ABI cross-boundary |
-| **CQRS Catalog Query** | 2,180 ~ 5,940 µs | **390 ~ 510 µs** (`0-JOIN`) | **4.8x ~ 13.9x** faster |
-| **MSI Concurrency Stock Claim** | Deadlock timeouts | **3,450 tx/s** (`SKIP LOCKED`) | **0** oversell, **0** deadlocks |
-| **WASM Hot JIT Execution** | Sync HTTP: 300~1500ms | **2,340,000+ ops/s** (`p50: 0.38 µs`) | In-process hardware-isolated |
-| **In-Process oRPC Throughput** | ~10,000 req/s | **178,939 ~ 527,476 req/s** | Zero-serialization overhead |
+| **Native Rust Batch** (`4-Line Cart + MSI Routing`) | **952,532 ops/sec** | `1.05 us` / `1.24 us` | `10.1x` faster than per-call FFI serialization |
+| **Edge WASM Kernel** (`apply_bps + extract_vat_net`) | **12,680,298 ops/sec** | `0.05 us` / `0.48 us` | Browser & edge isomorphic kernel |
+| **Node N-API FFI Direct** (`rustApplyBps BigInt ABI`) | **15,586,841 ops/sec** | `0.06 us` / `0.17 us` | Direct native `BigInt` call |
+| **Node N-API Full Cart Waterfall** (`4 Lines + Attribution`) | **94,539 ops/sec** | `9.47 us` / `19.13 us` | Full two-pass promotion + attribution |
+| **TS BigInt Pro-Rata** (`Hare-Niemeyer, 5 Lines`) | **420,716 ops/sec** | `1.03 us` / `3.45 us` | Exact zero-penny-loss allocation |
 
 ---
 
@@ -99,9 +166,9 @@ Tested on Apple Silicon `arm64` under high concurrency:
 
 ### Prerequisites
 
-- **Node.js** >= `22.0.0`
-- **Rust** >= `1.85.0` (with `cargo`)
-- **PostgreSQL** 17 (or use the built-in hermetic in-process test double)
+- **Node.js** >= `22.0.0` (uses native `--experimental-strip-types`)
+- **Rust** >= `1.85.0` (`cargo`)
+- **PostgreSQL 16/17** (optional for hermetic `npm test`; required for `npm run test:pg-live` and production mode via **Apple Container** or **Docker Compose**)
 
 ### 1. Clone & Install Dependencies
 
@@ -111,156 +178,179 @@ cd super-ecommerce
 npm install
 ```
 
-### 2. Run Comprehensive Test Suites
+### 2. Build SPA & Run Hermetic Test Suites
 
-Run all 112 unit, integration, and kernel tests:
+Runs Vite + TypeScript build for `apps/admin-spa`, Rust workspace unit tests (`17` tests), and full-stack TypeScript unit/integration tests (`151` tests across 18 suites using `OfflinePgPool`):
 
 ```bash
-# Run both Rust kernel tests and TypeScript full-stack tests
 npm test
 
-# Run Rust kernel tests only
+# Individual suites:
+npm run build:spa
 npm run test:rust
-
-# Run TypeScript tests across all 12 monorepo packages
 npm run test:ts
 ```
 
-### 3. Launch Development Server
+### 3. Run Live PostgreSQL Integration Tests
 
-Start the unified full-stack server (serves API, Storefront, Admin Backoffice, and SSE stream on port 4100):
+#### Option A: Apple Container (macOS `/opt/homebrew/bin/container`)
+
+```bash
+# Start local super-postgres container on 127.0.0.1:5438
+./docker/manage-containers.sh start
+
+# Run live PostgreSQL Wire Protocol + Full-Stack HTTP integration tests (9 tests)
+npm run test:pg-live
+
+# Optional: inspect bootstrap tables, GIN indexes, and FOR UPDATE SKIP LOCKED latency
+node --experimental-strip-types packages/db/src/pg-container-bootstrap.ts
+```
+
+#### Option B: Docker Compose (PostgreSQL 17)
+
+```bash
+docker compose up -d postgres
+SUPER_PG_PORT=5438 npm run test:pg-live
+```
+
+### 4. Launch Development Server
+
+Start the unified development server on port `4100`:
 
 ```bash
 npm run dev
 ```
 
-Visit the running applications in your browser:
+Or launch Apple Container PostgreSQL, apply bootstrap DDL, and start the server together:
 
-- **Storefront**: [http://localhost:4100](http://localhost:4100)
-  - Channel switching (`us-retail` USD vs `eu-flagship` EUR).
-  - PostgreSQL 17 GIN `jsonb_path_ops` multi-dimensional facet filtering.
-  - Interactive two-pass cart drawer with pro-rata discount allocation.
-- **Merchant Admin Backoffice**: [http://localhost:4100/admin](http://localhost:4100/admin)
-  - Live Server-Sent Events (SSE) telemetry feed (`/api/admin/events`).
-  - PostgreSQL 17 Dynamic RBAC role configuration and customer credit ledger.
-  - Multi-source inventory (MSI), outbox queues, and Stripe webhook replayers.
-  - Fully responsive across desktop and `375x812` mobile viewports.
+```bash
+./dev.sh
+```
 
-### Production HTTP access
+Visit the running surfaces:
+- **Production Storefront**: [http://localhost:4100](http://localhost:4100) — channel switching (`us-retail` USD / `eu-flagship` EUR), GIN-indexed facet filtering, guest cart token (`X-Super-Guest-Token`), customer login/registration, and checkout.
+- **Admin Studio SPA (React 19 + TanStack)**: [http://localhost:4100/admin-spa](http://localhost:4100/admin-spa) — 9 modular operational views:
+  1. `Overview` (Trial Balance `Debit == Credit`, engine status, SKU analytics)
+  2. `Orders & OMS` (keyset pagination, pre-fulfillment edit, fulfill/cancel, partial RMA)
+  3. `Carts & Payments` (guest/member carts, 3DS2 challenge & manual capture)
+  4. `Inventory & Outbox` (MSI slot adjustment, TTL hold reaper, saga lease recovery, outbox relay)
+  5. `B2B` (companies, cost centers, Net-30 PO approval workflow)
+  6. `Customers & RBAC` (customer store credit, dynamic PostgreSQL roles & audit logs)
+  7. `Discounts` (persisted vouchers & promotions CRUD)
+  8. `PIM Integration` (channel publication status & ingestion audit trail)
+  9. `MCP Copilot` (interactive `/mcp` JSON-RPC 2.0 tool runner)
+- **Legacy SSR Admin Backoffice**: [http://localhost:4100/admin](http://localhost:4100/admin)
+- **API & Telemetry**: `/healthz`, `/openapi.json`, `/metrics`, `/api/admin/events`, `/mcp`, `/graphql`
 
-Expose the production API through an HTTPS reverse proxy that preserves the original `Host`. Rate-limit public sign-in and registration at the proxy. Do not expose the plaintext backend port to clients.
+---
+
+### Production HTTP Access
+
+Expose the production API (`npm run start:api`) through an HTTPS reverse proxy that preserves the original `Host`. Rate-limit public sign-in and registration at the proxy, and do not expose the plaintext backend port directly to public clients.
 
 - **Host process:** `npm run start:api` defaults to `127.0.0.1:4100`. Point a reverse proxy on the same host at that address. Only override `HOST` for a trusted private network.
-- **Docker Compose:** `app:4100` is reachable on the Compose network but has no published host port. Attach the proxy to that network and publish only the proxy's HTTPS ingress. For a proxy running on the Docker host instead, use a deployment override that publishes the backend on `127.0.0.1` only.
+- **Docker Compose:** `app:4100` is reachable on the Compose network (`expose: ["4100"]`) without a published host port. Attach your HTTPS reverse proxy to that network.
 
-The development server and the in-process gateway are intended for local demos and trusted calls.
+The development server (`dev-server.ts`) and in-process gateway are intended for local demos and trusted tests.
 
-| Setting | Enables |
-| --- | --- |
-| `SUPER_ADMIN_SESSION_SECRET` | Production `/admin-spa`, administrator RPC, and MCP. Use a random secret of at least 32 bytes. Only provisioned accounts can sign in; bundled demo accounts are rejected. |
-| `SUPER_CUSTOMER_SESSION_SECRET` | Customer registration, login, and scoped customer RPC. Use a different random secret of at least 32 bytes. |
-| `SUPER_PIM_WEBHOOK_TOKEN` and `SUPER_PIM_WEBHOOK_SOURCE` | `POST /api/pim/webhook`. Use a random token of at least 32 bytes as a Bearer credential, and set the source to the connector's `systemSource`. |
-| `STRIPE_WEBHOOK_SECRET` | Stripe signature verification. `STRIPE_WEBHOOK_PREVIOUS_SECRET` optionally accepts a retiring endpoint secret during rotation. |
+| Setting | Purpose |
+| :--- | :--- |
+| `SUPER_ADMIN_SESSION_SECRET` | Production `/admin-spa`, administrator RPC, `/metrics`, `/api/admin/events`, and `/mcp`. Use a random secret of at least 32 bytes; bundled demo accounts are rejected. |
+| `SUPER_CUSTOMER_SESSION_SECRET` | Customer registration, login, and scoped customer RPC. Use a separate random secret of at least 32 bytes. |
+| `SUPER_PIM_WEBHOOK_TOKEN` & `SUPER_PIM_WEBHOOK_SOURCE` | `POST /api/pim/webhook`. Use a random Bearer token of at least 32 bytes and set the expected connector `systemSource`. |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signature verification (`STRIPE_WEBHOOK_PREVIOUS_SECRET` optionally accepts a retiring secret during rotation). |
 
-A route whose credentials are not configured returns `503`. Public health and catalog operations remain available. Administrator clients may obtain a Bearer session via `POST /api/admin/login`; browsers can sign in from `/admin-spa` using the secure session cookie. Order, PIM, inventory, payment, and diagnostic operations enforce their corresponding PostgreSQL role permissions.
+Routes whose credentials are not configured return `503`. Provision the first production administrator once against your PostgreSQL instance:
 
-Provision the first administrator with `npm run admin:provision` as a one-off command against your configured PostgreSQL instance (`SUPER_PG_USE_WIRE=1`). Inject `SUPER_BOOTSTRAP_ADMIN_EMAIL` and `SUPER_BOOTSTRAP_ADMIN_PASSWORD` through the deployment secret manager for that command only. Provisioning does not replace an existing account or password. With Compose, run the command in a one-off `app` container after PostgreSQL is ready.
+```bash
+SUPER_PG_USE_WIRE=1 \
+SUPER_BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+SUPER_BOOTSTRAP_ADMIN_PASSWORD='<strong-secret>' \
+npm run admin:provision
+```
 
-Customer clients send the `sessionToken` from registration or login as `Authorization: Bearer …` on member cart, address, checkout, and payment requests. A newly created guest cart returns a `cartId` and `guestToken`; send the token as `X-Super-Guest-Token` to read or change that cart or to merge it on login. Guest carts remain available; checkout and payment require a customer session. Avoid logging or sharing session and guest tokens.
+Customer clients authenticate via `Authorization: Bearer <sessionToken>`. Newly created guest carts return a `cartId` and `guestToken` passed in `X-Super-Guest-Token`; guest carts merge automatically upon customer login, while checkout and payment require a customer session.
 
-### Production checkout
+### Production Checkout
 
-Production checkout requires PostgreSQL and a Stripe secret key. Set `SUPER_PG_USE_WIRE=1` for a standalone server. Compose sets it for the API, and API startup applies migrations `0007` and `0008`.
+Production checkout requires PostgreSQL (`SUPER_PG_USE_WIRE=1`) and a Stripe secret key. API startup applies migrations `0007` (`production_checkouts`) and `0008` (`voucher_code`, `voucher_consumed`).
 
 | Setting | Value |
-| --- | --- |
-| `STRIPE_SECRET_KEY` | Stripe server key. Pair it with a client publishable key from the same account and mode. |
-| `SUPER_CHECKOUT_CHANNEL` | Slug of the single active DTC channel that can accept payments. |
-| `SUPER_CHECKOUT_TAX_RATE_BPS` | Fixed rate for merchandise and freight, from `0` to `10000` basis points. Set `0` explicitly for zero tax. |
-| `SUPER_CHECKOUT_SHIPPING_MINOR` | Fixed freight price in the channel's integer minor units. Set `0` explicitly for free shipping. |
+| :--- | :--- |
+| `STRIPE_SECRET_KEY` | Stripe server key paired with a matching client publishable key. |
+| `SUPER_CHECKOUT_CHANNEL` | Slug of the single active DTC channel accepting production payments. |
+| `SUPER_CHECKOUT_TAX_RATE_BPS` | Fixed rate for merchandise and freight (`0`–`10000` basis points). |
+| `SUPER_CHECKOUT_SHIPPING_MINOR` | Fixed freight price in the channel's integer minor units (`0` for free shipping). |
 
-Use catalog variant UUIDs in cart lines and configure allocatable MSI slots keyed by the corresponding catalog SKUs. The server uses each variant's published channel price, any active server-verified order voucher applied to the cart, the channel currency and tax inclusion mode, and the configured tax and freight. The production flow charges the full quote to Stripe and atomically consumes voucher `usage_limit` before payment capture. Quantity-tier discounts and store credit remain outside this flow's scope.
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client as Customer Browser / App
+    participant API as Production API (/rpc/*)
+    participant DB as PostgreSQL (production_checkouts & vouchers)
+    participant MSI as Slotted MSI Inventory
+    participant Stripe as Stripe PaymentIntents API
 
-1. Send `POST /rpc/payments.createIntent` with `{ "cartId": "…", "idempotencyKey": "…" }` and the customer's Bearer session. The response includes `checkoutId`, `paymentIntentId`, `clientSecret`, `pricing`, `amount`, `currencyCode`, and `expiresAt`. Amounts are decimal strings in minor units. Repeating the key returns the frozen quote. Use a fresh key to quote an updated cart.
-2. Confirm the PaymentIntent through Stripe on the client, completing any required authentication. Let Stripe authorize the payment for manual capture.
-3. Send `POST /rpc/checkout.complete` with `{ "checkoutId": "…", "paymentIntentId": "…" }` and the same customer's Bearer session. The server verifies the authorization, allocates stock, captures the exact amount, and checks Stripe's recorded receipt before committing the order. A repeat submission returns the existing order.
+    Client->>API: POST /rpc/payments.createIntent { cartId, idempotencyKey }
+    API->>DB: Resolve published channel prices, server-verified voucher, tax & freight
+    API->>Stripe: Create manual-capture PaymentIntent
+    API->>DB: Persist frozen quote in production_checkouts (15m TTL)
+    API-->>Client: { checkoutId, paymentIntentId, clientSecret, pricing, amount }
 
-Quotes must reach inventory allocation within 15 minutes. If the capture result is uncertain, retry `checkout.complete` with the same IDs. Prepared checkouts currently resume on a completion request. Configure `STRIPE_WEBHOOK_SECRET` and subscribe to `charge.refunded` and `charge.dispute.created` to reconcile refunds and disputes on the bound payment.
+    Client->>Stripe: Confirm PaymentIntent (3DS / card authorization)
+    Stripe-->>Client: Authorized (requires_capture)
+
+    Client->>API: POST /rpc/checkout.complete { checkoutId, paymentIntentId }
+    API->>Stripe: Verify authorization status
+    API->>DB: Atomically consume voucher usage_limit (if applied)
+    API->>MSI: Allocate stock slots (FOR UPDATE SKIP LOCKED)
+    API->>Stripe: Capture authorized amount & verify receipt
+    API->>DB: Commit order + ledger + transactional outbox
+    API-->>Client: Order confirmation (idempotent on retry)
+```
+
+Quotes must reach inventory allocation within 15 minutes. Failed or cancelled preparations release consumed voucher usage and inventory reservations cleanly, and Stripe `charge.refunded` / `charge.dispute.created` webhooks reconcile ledger state.
 
 ---
 
 ## Core Subsystems
 
-### 1. CQRS 0-JOIN Read Projections
-The storefront read path queries `catalog_channel_projections`, a precomputed table updated atomically upon catalog or price changes. The table collapses products, variants, dynamic JSON attributes, prices, and available stock quantities into a single row, achieving sub-millisecond lookups via single index scans:
-
-```sql
-SELECT product_slug, product_name, min_effective_price, total_available_qty, merged_attributes
-FROM catalog_channel_projections
-WHERE channel_slug = 'us-retail' AND is_in_stock = true
-ORDER BY updated_at DESC LIMIT 64;
-```
-
-### 2. Durable Saga Checkout with LIFO Compensation
-Checkout executes across 5 discrete steps in a database-tracked state machine:
-1. `verify-pricing`: Re-validates catalog promotions and voucher precedence.
-2. `allocate-inventory`: Locks multi-warehouse inventory via `SELECT ... FOR UPDATE`.
-3. `redeem-store-credit`: Atomically deducts customer store credit.
-4. `capture-payment`: Communicates with payment provider.
-5. `commit-order-and-outbox`: Atomically persists the order and transactional outbox event.
-
-If payment fails at Step 4, the engine rolls back credit and releases inventory in reverse **LIFO order**. If a failure occurs at Step 5 after payment capture, the engine triggers an automatic Stripe refund (`voidOrRefund`), preventing orphaned customer charges.
-
-### 3. Append-Only Store Credit Ledger
-Customer credit balances are tracked in an append-only ledger (`store_credit_ledger`) with database engine-level invariants:
-- **`CHECK (balance_after >= 0)`**: Enforced at the PostgreSQL engine level to prevent overdrafts.
-- **Row-Level Locking**: `SELECT customer_id FROM customers WHERE customer_id = $1 FOR UPDATE` serializes concurrent mutations.
-- **Monotonic IDs**: Generated via `scl_${timeMs}_${seqStr}_${rand}` ensuring strict chronological ordering (`ORDER BY entry_id DESC`).
-
-### 4. Dynamic RBAC Matrix
-User roles and capability grants are resolved directly from `admin_roles` in PostgreSQL on every request:
-- Grants: `cockpit:read`, `msi:route_and_sync`, `mcp:diagnose`, `saga:execute_checkout`, `configurator:deploy_dag`, `chaos:inject_faults`, `finance:audit_webhooks`.
-- Hot role updates take effect immediately without requiring process restarts or session token re-issuance.
-
-### 5. Model Context Protocol (MCP) Server
-Exposes 4 diagnostic and operational tools under the MCP specification:
-- `diagnose_price_waterfall`: Reconstructs the 3-tier discount waterfall, highlighting suppressed candidate promotions and gift lines.
-- `diagnose_stock_availability_doctor`: Compares channel purchasability vs legacy shipping zone shippability to detect warehouse orphan configurations.
-- `search_catalog_hybrid`: Enables AI shopping agents to execute hybrid text and facet searches against the CQRS read model.
-- `preview_store_config_diff`: Allows autonomous DevOps agents to preview DAG topology changes prior to deployment.
+1. **CQRS 0-JOIN Read Projections (`catalog_channel_projections`)**: Precomputed per-channel rows collapse product metadata, merged attributes, effective prices, and available stock into single-index scans plus hybrid Okapi BM25 + 64D semantic cosine search (Reciprocal Rank Fusion `k=60`).
+2. **Durable Saga Checkout & Recovery Worker (`apps/api/src/worker.ts`)**: `PgWorkflowStateStore` persists step logs and mutual-exclusion leases; `SagaRecoveryWorker` reaps expired reservations, recovers crashed saga leases across checkout/edit/fulfill/cancel workflows, and dispatches HMAC-SHA256 signed Outbox webhooks (`SUPER_OUTBOX_WEBHOOK_URLS`).
+3. **Append-Only Double-Entry Ledger & Store Credit**: Enforces `Debit == Credit` trial balances and `CHECK (balance_after >= 0)` store credit invariants under row-level `FOR UPDATE` locking.
+4. **PostgreSQL Dynamic RBAC (`admin_roles`, `admin_users`, `admin_audit_logs`)**: Evaluates role permissions live per request and records immutable allow/deny audit entries.
+5. **Model Context Protocol (MCP) Server (`POST /mcp` & `npm run mcp`)**: Exposes `diagnose_price_waterfall`, `diagnose_stock_availability_doctor`, `search_catalog_hybrid`, and `preview_store_config_diff`.
 
 ---
 
 ## CLI Tools
 
-### Declarative Commerce-as-Code Configurator
-
-Introspect existing store state, compare differences against desired YAML specifications, and deploy changes via a dependency-ordered Directed Acyclic Graph (DAG):
-
 ```bash
-# Preview differences between local config.yml and PostgreSQL database
+# Declarative Commerce-as-Code Configurator
 npm run configurator diff
-
-# Deploy configuration changes idempotently
 npm run configurator deploy
-```
 
-### Kernel Benchmark Suite
-
-Run the multi-tier pricing and discount allocation benchmark:
-
-```bash
+# Multi-tier Rust N-API + WASM + TS BigInt Benchmark
 npm run bench
+
+# Standalone Background Worker (Saga recovery + Outbox relay)
+npm run start:worker
+
+# Stdio MCP Server
+npm run mcp
 ```
 
 ---
 
 ## Verification & Test Status
 
-- **Rust Kernel Test Suite**: `12 / 12` Passed
-- **TypeScript Full-Stack Test Suite**: `100 / 100` Passed
-- **Total Monorepo Tests**: **`112 / 112` Passed (100% Green)**
-- **Browser QA**: Visual and interactive verification completed on desktop (1280x800) and mobile (375x812).
+Verified locally in `v0.4.2` (including live PostgreSQL via Apple Container `super-postgres`):
+
+- **SPA Build (`npm run build:spa`)**: `tsc --noEmit && vite build` passed (`187 modules transformed`).
+- **Rust Workspace (`npm run test:rust`)**: **`17 / 17` Passed** (`commerce_kernel`: 16, `kernel_wasm`: 1).
+- **TypeScript Full-Stack (`npm run test:ts`)**: **`151 / 151` Passed** across 18 suites (`0` failed, `0` skipped).
+- **Live PostgreSQL Integration (`npm run test:pg-live`)**: **`9 / 9` Passed** across 2 suites (`0` failed, `0` skipped).
+- **Total Verified Automated Tests**: **`177 / 177` Passed**.
 
 ---
 

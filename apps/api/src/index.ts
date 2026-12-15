@@ -1060,7 +1060,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       }
       return jsonResponse({
         status: "ok",
-        version: "0.4.1",
+        version: "0.4.2",
         engine: "super-ecommerce",
         database: "postgres",
         storage: "postgresql",
@@ -1076,7 +1076,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.4.1",
+          version: "0.4.2",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
