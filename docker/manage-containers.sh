@@ -10,8 +10,15 @@ set -eo pipefail
 ACTION=${1:-status}
 CONTAINER_BIN="/opt/homebrew/bin/container"
 
-PG_CONTAINER_NAME="super-postgres"
-PG_VOLUME_NAME="super-postgres-data"
+PG_CONTAINER_NAME="${SUPER_PG_CONTAINER_NAME:-super-postgres}"
+PG_IMAGE="${SUPER_PG_IMAGE:-postgres:16-alpine}"
+if [ -n "${SUPER_PG_VOLUME:-}" ]; then
+  PG_VOLUME_NAME="$SUPER_PG_VOLUME"
+elif [[ "$PG_IMAGE" == *":17"* ]]; then
+  PG_VOLUME_NAME="super-postgres17-data"
+else
+  PG_VOLUME_NAME="super-postgres-data"
+fi
 PG_HOST_PORT="${SUPER_PG_PORT:-5438}"
 PG_USER="${SUPER_PG_USER:-super}"
 PG_PASSWORD="${SUPER_PG_PASSWORD:-superpassword}"
@@ -34,14 +41,14 @@ start_containers() {
   ensure_volume
 
   if ! "$CONTAINER_BIN" list --all | awk '{print $1}' | grep -qx "$PG_CONTAINER_NAME"; then
-    echo "📦 Creating & starting $PG_CONTAINER_NAME ($PG_HOST_PORT:5432) [volume: $PG_VOLUME_NAME]..."
-    "$CONTAINER_BIN" run -d --name "$PG_CONTAINER_NAME" -p "${PG_HOST_PORT}:5432" \
+    echo "📦 Creating & starting $PG_CONTAINER_NAME ($PG_IMAGE on $PG_HOST_PORT:5432) [volume: $PG_VOLUME_NAME]..."
+    "$CONTAINER_BIN" run -d --platform linux/arm64 --name "$PG_CONTAINER_NAME" -p "${PG_HOST_PORT}:5432" \
       -v "${PG_VOLUME_NAME}:/var/lib/postgresql/data" \
       -e PGDATA=/var/lib/postgresql/data/pgdata \
       -e POSTGRES_USER="$PG_USER" \
       -e POSTGRES_PASSWORD="$PG_PASSWORD" \
       -e POSTGRES_DB="$PG_DB" \
-      postgres:16-alpine
+      "$PG_IMAGE"
   elif ! "$CONTAINER_BIN" list | awk '{print $1}' | grep -qx "$PG_CONTAINER_NAME"; then
     echo "🔄 Starting existing $PG_CONTAINER_NAME container..."
     "$CONTAINER_BIN" start "$PG_CONTAINER_NAME"

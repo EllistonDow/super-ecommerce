@@ -1470,7 +1470,11 @@ export function renderProductionStorefrontHtml(
     async function runHybridSearch() {
       var q = searchInput ? searchInput.value.trim() : "";
       var inStockOnly = Boolean(inStockCheck && inStockCheck.checked);
-      setBanner("catalog-search-status", "");
+      var statusEl = document.getElementById("catalog-search-status");
+      if (statusEl) {
+        statusEl.className = "muted-note";
+        statusEl.textContent = "Searching catalog...";
+      }
       try {
         var report = await rpcPost("/rpc/catalog.hybridSearch", {
           channelSlug: CHANNEL.slug,
@@ -1480,13 +1484,15 @@ export function renderProductionStorefrontHtml(
         });
         var hits = Array.isArray(report && report.hits) ? report.hits : [];
         renderCatalogCards(hits.map(function (h) { return h.projection; }));
-        var statusEl = document.getElementById("catalog-search-status");
         if (statusEl) {
+          statusEl.className = "muted-note";
           statusEl.textContent = "Found " + hits.length + " matching product(s) in " + Math.round(Number(report.latencyUs || 0)) + " us.";
         }
       } catch (err) {
-        var statusElErr = document.getElementById("catalog-search-status");
-        if (statusElErr) statusElErr.textContent = "Search failed: " + (err.message || "Unknown error");
+        if (statusEl) {
+          statusEl.className = "muted-note";
+          statusEl.textContent = "Search failed: " + (err.message || "Unknown error");
+        }
       }
     }
 
@@ -1502,7 +1508,10 @@ export function renderProductionStorefrontHtml(
         if (inStockCheck) inStockCheck.checked = false;
         renderCatalogCards(INITIAL_PROJECTIONS);
         var statusEl = document.getElementById("catalog-search-status");
-        if (statusEl) statusEl.textContent = "Showing " + INITIAL_PROJECTIONS.length + " published products for " + CHANNEL.slug + ".";
+        if (statusEl) {
+          statusEl.className = "muted-note";
+          statusEl.textContent = "Showing " + INITIAL_PROJECTIONS.length + " published products for " + CHANNEL.slug + ".";
+        }
       });
     }
 

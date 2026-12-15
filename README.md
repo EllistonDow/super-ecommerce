@@ -7,7 +7,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/EllistonDow/super-ecommerce/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/EllistonDow/super-ecommerce/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/EllistonDow/super-ecommerce?color=blue&style=flat-square)](https://github.com/EllistonDow/super-ecommerce/releases)
-[![Tests](https://img.shields.io/badge/tests-177%2F177%20passing-brightgreen?style=flat-square)](https://github.com/EllistonDow/super-ecommerce)
+[![Tests](https://img.shields.io/badge/tests-178%2F178%20passing-brightgreen?style=flat-square)](https://github.com/EllistonDow/super-ecommerce)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%2F17-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Rust](https://img.shields.io/badge/Rust-Kernel%201.85+-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8+-blue?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -118,11 +118,12 @@ flowchart TB
 
 ```text
 super-ecommerce/
-├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.4.2)
+├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.4.3)
 ├── package.json / tsconfig.base.json    # Node 22 npm workspaces root
 ├── Dockerfile / docker-compose.yml      # Multi-stage Rust + SPA + Node runtime & Compose stack
 ├── dev.sh                               # Apple Container PG + bootstrap + API local launcher
 ├── docker/
+│   ├── Caddyfile                        # Turnkey HTTPS reverse proxy (Host + SSE flush)
 │   └── manage-containers.sh             # Apple Container (`container` CLI) PG lifecycle manager
 │
 ├── crates/                              # Rust Deterministic Core
@@ -249,7 +250,8 @@ Visit the running surfaces:
 Expose the production API (`npm run start:api`) through an HTTPS reverse proxy that preserves the original `Host`. Rate-limit public sign-in and registration at the proxy, and do not expose the plaintext backend port directly to public clients.
 
 - **Host process:** `npm run start:api` defaults to `127.0.0.1:4100`. Point a reverse proxy on the same host at that address. Only override `HOST` for a trusted private network.
-- **Docker Compose:** `app:4100` is reachable on the Compose network (`expose: ["4100"]`) without a published host port. Attach your HTTPS reverse proxy to that network.
+- **Docker Compose:** `app:4100` is reachable on the Compose network (`expose: ["4100"]`) without a published host port. Start the included Caddy HTTPS reverse proxy (`docker/Caddyfile`) with `docker compose --profile proxy up -d` or attach your own ingress proxy to that network.
+- **Built-in Abuse & Payload Guards:** `prod-server.ts` enforces request body size limits (`1 MiB` standard, `5 MiB` webhooks, returning `413`), and `production-access.ts` applies sliding-window rate limiting (`429`) on `/api/admin/login`, `/rpc/customers.login`, and `/rpc/customers.register` plus `nosniff` / `DENY` / `Referrer-Policy` headers.
 
 The development server (`dev-server.ts`) and in-process gateway are intended for local demos and trusted tests.
 
@@ -344,13 +346,13 @@ npm run mcp
 
 ## Verification & Test Status
 
-Verified locally in `v0.4.2` (including live PostgreSQL via Apple Container `super-postgres`):
+Verified locally in `v0.4.3` (including live PostgreSQL via Apple Container `super-postgres` and live Chromium E2E across `/` and all 9 `/admin-spa` routes):
 
 - **SPA Build (`npm run build:spa`)**: `tsc --noEmit && vite build` passed (`187 modules transformed`).
 - **Rust Workspace (`npm run test:rust`)**: **`17 / 17` Passed** (`commerce_kernel`: 16, `kernel_wasm`: 1).
-- **TypeScript Full-Stack (`npm run test:ts`)**: **`151 / 151` Passed** across 18 suites (`0` failed, `0` skipped).
+- **TypeScript Full-Stack (`npm run test:ts`)**: **`152 / 152` Passed** across 18 suites (`0` failed, `0` skipped).
 - **Live PostgreSQL Integration (`npm run test:pg-live`)**: **`9 / 9` Passed** across 2 suites (`0` failed, `0` skipped).
-- **Total Verified Automated Tests**: **`177 / 177` Passed**.
+- **Total Verified Automated Tests**: **`178 / 178` Passed**.
 
 ---
 

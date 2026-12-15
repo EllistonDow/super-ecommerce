@@ -12,6 +12,11 @@ import { ProductionCheckoutError, ProductionCheckoutService, productionCheckoutP
 
 type Gateway = ReturnType<typeof createSuperCommerceGateway>;
 
+export interface AuthRateLimitOptions {
+  readonly maxAttempts?: number;
+  readonly windowMs?: number;
+}
+
 export interface ProductionAccessOptions {
   readonly adminSessionSecret?: string;
   readonly customerSessionSecret?: string;
@@ -19,6 +24,7 @@ export interface ProductionAccessOptions {
   readonly pimWebhookSource?: string;
   readonly stripeWebhookSecrets?: readonly string[];
   readonly checkoutPolicy?: ProductionCheckoutPolicy;
+  readonly authRateLimit?: AuthRateLimitOptions;
 }
 
 export function productionAccessFromEnv(env: NodeJS.ProcessEnv = process.env): ProductionAccessOptions {
@@ -112,6 +118,51 @@ function noStore(response: Response): Response {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+function withSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  if (!headers.has("x-content-type-options")) headers.set("x-content-type-options", "nosniff");
+  if (!headers.has("referrer-policy")) headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  if (!headers.has("x-frame-options")) headers.set("x-frame-options", "DENY");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+class SlidingWindowRateLimiter {
+  private readonly maxAttempts: number;
+  private readonly windowMs: number;
+  private readonly buckets = new Map<string, number[]>();
+
+  constructor(options?: AuthRateLimitOptions) {
+    this.maxAttempts = Math.max(1, options?.maxAttempts ?? 20);
+    this.windowMs = Math.max(1_000, options?.windowMs ?? 60_000);
+  }
+
+  check(key: string, nowMs = Date.now()): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+    const cutoff = nowMs - this.windowMs;
+    if (this.buckets.size > 4_096) {
+      for (const [k, timestamps] of this.buckets) {
+        if (!timestamps.length || timestamps[timestamps.length - 1]! <= cutoff) {
+          this.buckets.delete(k);
+        }
+      }
+    }
+    const existing = (this.buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (existing.length >= this.maxAttempts) {
+      this.buckets.set(key, existing);
+      const retryAfterMs = Math.max(1_000, existing[0]! + this.windowMs - nowMs);
+      return { allowed: false, retryAfterSeconds: Math.ceil(retryAfterMs / 1_000) };
+    }
+    existing.push(nowMs);
+    this.buckets.set(key, existing);
+    return { allowed: true };
+  }
+}
+
+function clientAddressKey(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  return (forwarded || realIp || "direct").slice(0, 128);
+}
+
 function bearer(request: Request): string | undefined {
   return /^Bearer ([^\s,]+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
 }
@@ -162,6 +213,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
   const stripeEnabled = productionStripeSecrets(access).length > 0;
   const customerSecret = configuredSecret(access.customerSessionSecret);
   const customerEnabled = Boolean(customerSecret && customerSecret !== secret);
+  const authLimiter = new SlidingWindowRateLimiter(access.authRateLimit);
   const checkout = core.pgPool instanceof OfflinePgPool && !allowOfflineCheckout
     ? undefined
     : new ProductionCheckoutService({
@@ -190,6 +242,17 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     const guestToken = /^[A-Za-z0-9_-]{43}$/.test(tokenHeader) ? tokenHeader : undefined;
 
     if (procedure === "customers.register" || procedure === "customers.login") {
+      const rate = authLimiter.check(`${procedure}:${clientAddressKey(request)}`);
+      if (!rate.allowed) {
+        return new Response(JSON.stringify({ ok: false, error: "Too many authentication attempts" }), {
+          status: 429,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "retry-after": String(rate.retryAfterSeconds),
+          },
+        });
+      }
       delete body.customerId; // Customer IDs are allocated by the service.
       if (body.guestCartId !== undefined && !await ownedGuestCart(body.guestCartId, guestToken)) {
         return deny(404, "Guest cart not found");
@@ -289,6 +352,17 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     if (!adminAuth) return deny(503, "Production admin authentication is not configured");
     if (request.method === "GET") return loginPage();
     if (!isSameOrigin(request)) return deny(403, "Forbidden origin");
+    const rate = authLimiter.check(`admin.login:${clientAddressKey(request)}`);
+    if (!rate.allowed) {
+      return new Response(JSON.stringify({ ok: false, error: "Too many login attempts" }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(rate.retryAfterSeconds),
+        },
+      });
+    }
     const contentType = request.headers.get("content-type")?.split(";")[0]?.trim();
     const form = contentType === "application/x-www-form-urlencoded";
     let email: unknown;
@@ -324,7 +398,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     return Response.json({ ok: true, data: { sessionToken: result.sessionToken, principal: result.principal } }, { headers });
   }
 
-  return async (request: Request): Promise<Response> => {
+  const handle = async (request: Request): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (request.method === "OPTIONS") return core.fetch(request);
     if (pathname === ADMIN_LOGIN_PATH && (request.method === "GET" || request.method === "POST")) return login(request);
@@ -415,6 +489,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     }
     return deny(404, "Not found");
   };
+  return async (request: Request): Promise<Response> => withSecurityHeaders(await handle(request));
 }
 
 function jsonObject(body: unknown): Record<string, unknown> | undefined {

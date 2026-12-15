@@ -16,10 +16,31 @@ import { OfflinePgPool, PgPool, type PgPoolLike } from "@super-ecommerce/db";
 import { createSuperCommerceGateway, type SuperCommerceGatewayOptions } from "./index.ts";
 import { createProductionHttpAccess, productionAccessFromEnv, productionStripeSecrets, type ProductionAccessOptions } from "./production-access.ts";
 
-async function readNodeRequestBody(req: IncomingMessage): Promise<Buffer> {
+const DEFAULT_MAX_BODY_BYTES = 1_048_576;
+const WEBHOOK_MAX_BODY_BYTES = 5_242_880;
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Request body too large");
+  }
+}
+
+async function readNodeRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const declared = Number(req.headers["content-length"] ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    req.resume();
+    throw new PayloadTooLargeError();
+  }
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      req.resume();
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
@@ -49,7 +70,15 @@ export function createProductionNodeListener(
       }
 
       const hasBody = method !== "GET" && method !== "HEAD";
-      const bodyBuf = hasBody ? await readNodeRequestBody(req) : undefined;
+      const pathname = (req.url ?? "/").split("?")[0] ?? "/";
+      const maxBodyBytes =
+        pathname === "/api/pim/webhook" || pathname === "/webhooks/stripe"
+          ? WEBHOOK_MAX_BODY_BYTES
+          : DEFAULT_MAX_BODY_BYTES;
+      const bodyBuf = hasBody ? await readNodeRequestBody(req, maxBodyBytes) : undefined;
+      if (!headers.has("x-real-ip") && req.socket?.remoteAddress) {
+        headers.set("x-real-ip", req.socket.remoteAddress);
+      }
       const webReq = new Request(url, {
         method,
         headers,
@@ -64,6 +93,14 @@ export function createProductionNodeListener(
       const arrayBuf = await webRes.arrayBuffer();
       res.end(Buffer.from(arrayBuf));
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        res.statusCode = 413;
+        res.setHeader("content-type", "application/json; charset=utf-8");
+        res.setHeader("cache-control", "no-store");
+        res.setHeader("connection", "close");
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+        return;
+      }
       res.statusCode = 500;
       res.setHeader("content-type", "application/json; charset=utf-8");
       res.end(

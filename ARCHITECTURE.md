@@ -214,8 +214,8 @@ Built with **React 19**, **TanStack Router**, **TanStack Query**, **TanStack Tab
 
 ## 8. Infrastructure, Apple Container & CI/CD
 
-- **Local Development (Apple Container)**: `docker/manage-containers.sh` manages the `super-postgres` Apple Container (`127.0.0.1:5438`) with persistent named volume `super-postgres-data`. `dev.sh` orchestrates startup, schema bootstrap, and API boot.
-- **Production Containerization**: Multi-stage `Dockerfile` builds native Rust (`libkernel_napi.so`) and Vite SPA artifacts before copying into a minimal non-root `node:22-bookworm-slim` runtime. `docker-compose.yml` wires `postgres` (`postgres:17-alpine`), `app` (`prod-server.ts`, internal port `4100`), and `worker` (`worker.ts`).
+- **Local Development (Apple Container)**: `docker/manage-containers.sh` manages the `super-postgres` Apple Container (`127.0.0.1:5438`, supporting `SUPER_PG_IMAGE` with `--platform linux/arm64` and isolated volumes for PG 16 vs PG 17). `dev.sh` orchestrates startup, schema bootstrap, and API boot.
+- **Production Containerization & Reverse Proxy**: Multi-stage `Dockerfile` builds native Rust (`libkernel_napi.so`) and Vite SPA artifacts before copying into a minimal non-root `node:22-bookworm-slim` runtime. `docker-compose.yml` wires `postgres` (`postgres:17-alpine`), `app` (`prod-server.ts`, internal port `4100` with `1 MiB`/`5 MiB` body limits and auth rate limiting), `worker` (`worker.ts`), and an optional Caddy HTTPS `proxy` (`docker/Caddyfile`, `--profile proxy`) preserving `Host` and flushing `/api/admin/events` SSE streams.
 - **Continuous Integration (`.github/workflows/ci.yml`)**:
   1. `Rust Kernel (ubuntu-latest, macos-latest)` — `cargo check` and `cargo test --workspace`
   2. `TypeScript Full-Stack Tests (Node 22.x)` — Builds native N-API/WASM, builds SPA, runs `npm run test:ts`, `npm run bench`, and `npm run configurator diff`

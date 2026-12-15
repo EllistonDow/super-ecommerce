@@ -3,7 +3,7 @@ import { it } from "node:test";
 import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
 import { PgAdminAuthRbacService, ROLE_PERMISSION_MATRIX, signStripeWebhookPayload } from "@super-ecommerce/core";
 import { SAMPLE_AKENEO_PIM_EXPORT } from "@super-ecommerce/configurator";
-import { createProductionNodeListener } from "./prod-server.ts";
+import { createProductionNodeListener, startProductionApiServer } from "./prod-server.ts";
 
 function post(path: string, body: unknown = {}, headers?: HeadersInit): Request {
   const requestHeaders = new Headers(headers);
@@ -1111,5 +1111,63 @@ it("applies server-verified vouchers in production checkout and enforces usage_l
     assert.equal(capturedIntents.length, 1);
   } finally {
     await pg.close();
+  }
+});
+
+it("applies security headers, rate-limits auth endpoints, and rejects oversized HTTP bodies with 413", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: "isolated-admin-session-secret-for-tests-only",
+        customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+        authRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+      },
+    });
+    const healthRes = await gateway.fetch(new Request("http://localhost/healthz"));
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(healthRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+    assert.equal(healthRes.headers.get("x-frame-options"), "DENY");
+
+    const clientHeaders = { "x-forwarded-for": "203.0.113.10" };
+    assert.equal((await gateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, clientHeaders))).status, 401);
+    assert.equal((await gateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, clientHeaders))).status, 401);
+    const throttledAdmin = await gateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, clientHeaders));
+    assert.equal(throttledAdmin.status, 429);
+    assert.ok(Number(throttledAdmin.headers.get("retry-after")) >= 1);
+
+    assert.equal((await gateway.fetch(post("/rpc/customers.login", { email: "c@example.test", password: "bad" }, clientHeaders))).status, 401);
+    assert.equal((await gateway.fetch(post("/rpc/customers.login", { email: "c@example.test", password: "bad" }, clientHeaders))).status, 401);
+    assert.equal((await gateway.fetch(post("/rpc/customers.login", { email: "c@example.test", password: "bad" }, clientHeaders))).status, 429);
+  } finally {
+    await pg.close();
+  }
+
+  const serverHandle = await startProductionApiServer({
+    host: "127.0.0.1",
+    port: 0,
+    pgPool: new OfflinePgPool(),
+    access: {
+      adminSessionSecret: "isolated-admin-session-secret-for-tests-only",
+      customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+    },
+  });
+  try {
+    const addr = serverHandle.server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const oversized = "x".repeat(1_100_000);
+    const res = await fetch(`${baseUrl}/rpc/catalog.search`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ queryText: oversized }),
+    });
+    assert.equal(res.status, 413);
+    const payload = (await res.json()) as { ok: boolean; error: string };
+    assert.equal(payload.ok, false);
+  } finally {
+    await serverHandle.close();
   }
 });

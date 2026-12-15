@@ -306,6 +306,7 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
             }}
             style={{
               minBlockSize: "36px",
+              minInlineSize: "240px",
               padding: "0.4rem 0.7rem",
               borderRadius: "0.45rem",
               border: "1px solid var(--border-subtle)",
