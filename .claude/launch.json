@@ -20,6 +20,19 @@
         "apps/api/src/dev-server.ts"
       ],
       "port": 4101
+    },
+    {
+      "name": "super-ecommerce-production-access-preview",
+      "runtimeExecutable": "/usr/bin/env",
+      "runtimeArgs": [
+        "-i",
+        "/Users/austin/.local/bin/node",
+        "--experimental-strip-types",
+        "--input-type=module",
+        "--eval",
+        "import { randomBytes } from 'node:crypto'; import { startProductionApiServer } from './apps/api/src/prod-server.ts'; await startProductionApiServer({ host: '127.0.0.1', port: 4102, access: { adminSessionSecret: randomBytes(32).toString('hex') } });"
+      ],
+      "port": 4102
     }
   ]
 }

@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.4.0");
+    assert.equal(health.version, "0.4.1");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -137,6 +137,56 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const tools = await rpc.mcp.listToolsJsonRpc();
     assert.ok(tools.some((t) => t.name === "diagnose_price_waterfall"));
+
+    const companies = await rpc.b2b.listCompanies();
+    assert.ok(companies.length >= 1);
+    const roles = await rpc.rbac.listRoles();
+    assert.ok(Array.isArray(roles));
+    const upsertedRole = await rpc.rbac.upsertRole({
+      roleSlug: "SPA_TEST_AUDITOR",
+      displayName: "SPA Test Auditor",
+      permissions: ["cockpit:read"],
+    });
+    assert.equal(upsertedRole.roleSlug, "SPA_TEST_AUDITOR");
+    const adjustedSlot = await rpc.inventory.adjustSlot({
+      warehouseId: "WH-SPA-1",
+      variantId: "SKU-SPA-KB",
+      quantityOnHand: 30,
+    });
+    assert.equal(adjustedSlot.quantityOnHand, 30);
+
+    const fulfilled = await rpc.orders.fulfill({
+      idempotencyKey: "spa-fulfill-order-1",
+      input: { orderId, carrier: "DHL", trackingNumber: "DHL-SPA-1" },
+    });
+    assert.equal(fulfilled.status, "COMPLETED");
+    assert.ok(fulfilled.output?.fulfillmentId);
+
+    const channel = await rpc.channels.upsert({
+      slug: "jp-retail",
+      name: "Japan Flagship",
+      currencyCode: "JPY",
+      defaultCountry: "JP",
+      taxInclusionMode: "TAX_INCLUSIVE",
+    });
+    assert.equal(channel.slug, "jp-retail");
+    const listedChannels = await rpc.channels.list(true);
+    assert.ok(listedChannels.some((c) => c.slug === "jp-retail" && c.currencyCode === "JPY"));
+
+    const savedVoucher = await rpc.discounts.upsertVoucher({
+      code: "SPA10",
+      discountType: "PERCENTAGE",
+      discountValue: "1000",
+      channelSlug: "us-retail",
+      minOrderAmount: "0",
+      usageLimit: 5,
+      isActive: true,
+    });
+    assert.equal(savedVoucher.code, "SPA10");
+    const vouchers = await rpc.discounts.listVouchers(10);
+    assert.ok(vouchers.some((v) => v.code === "SPA10"));
+    const metricsText = await rpc.getMetricsText();
+    assert.match(metricsText, /super_commerce_http_requests_total/);
 
     // Verify compiled dist assets & gateway static mounting at /admin-spa
     const distDir = resolve(SPA_ROOT, "dist");
@@ -181,6 +231,10 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       const { OverviewPage } = await vite.ssrLoadModule("/src/routes/OverviewPage.tsx");
       const { OrdersOmsPage } = await vite.ssrLoadModule("/src/routes/OrdersOmsPage.tsx");
       const { McpCopilotPage } = await vite.ssrLoadModule("/src/routes/McpCopilotPage.tsx");
+      const { B2bPage } = await vite.ssrLoadModule("/src/routes/B2bPage.tsx");
+      const { CustomersRbacPage } = await vite.ssrLoadModule("/src/routes/CustomersRbacPage.tsx");
+      const { DiscountsPage } = await vite.ssrLoadModule("/src/routes/DiscountsPage.tsx");
+      const { InventoryOutboxPage } = await vite.ssrLoadModule("/src/routes/InventoryOutboxPage.tsx");
 
       const queryClient = new QueryClient();
       queryClient.setQueryData(["ledger", "trialBalance", "USD"], {
@@ -198,6 +252,20 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
           },
         ],
       });
+      queryClient.setQueryData(["channels", "list"], [
+        {
+          id: "ch_1",
+          slug: "us-retail",
+          name: "US Flagship",
+          currencyCode: "USD",
+          defaultCountry: "US",
+          taxInclusionMode: "TAX_EXCLUSIVE",
+          stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+          allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+          reservationTtlSeconds: 900,
+          isActive: true,
+        },
+      ]);
       queryClient.setQueryData(["orders", "list", "", undefined], {
         items: [
           {
@@ -228,6 +296,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
         )
       );
       assert.match(overviewHtml, /Operations &amp; Double-Entry Subledger/);
+      assert.match(overviewHtml, /Live Telemetry Stream \(SSE\) &amp; Prometheus Metrics/);
       assert.match(overviewHtml, /CASH_CLEARING/);
       assert.match(overviewHtml, /USD 274\.00/);
       assert.match(overviewHtml, /role="region"/);
@@ -252,6 +321,147 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
         )
       );
       assert.match(mcpHtml, /Model Context Protocol \(MCP\) Copilot Inspector/);
+
+      queryClient.setQueryData(["b2b", "listCompanies"], [
+        {
+          companyId: "comp_1",
+          name: "Apex Robotics Corp",
+          taxId: "US-99-1234567",
+          taxExemptVerified: true,
+          paymentTerms: "NET_30",
+          currencyCode: "USD",
+          creditLimit: "5000000",
+          creditUsed: "125000",
+          creditReserved: "0",
+          contractDiscountBps: 500,
+        },
+      ]);
+      queryClient.setQueryData(["b2b", "listPurchaseOrders"], [
+        {
+          poId: "po_spa_1",
+          poNumber: "PO-2026-001",
+          companyId: "comp_1",
+          companyName: "Apex Robotics Corp",
+          costCenterName: "Hardware Lab",
+          buyerName: "Alice Buyer",
+          buyerRole: "BUYER",
+          channelSlug: "b2b-wholesale",
+          status: "PENDING_APPROVAL",
+          approvalReasons: ["Exceeds auto-approve threshold"],
+          netTermsDueDays: 30,
+          pricing: { currencyCode: "USD", totalGrossAmount: "150000" },
+          createdAt: "2026-12-10T00:00:00.000Z",
+        },
+      ]);
+
+      const b2bHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(B2bPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(b2bHtml, /B2B Enterprise Credit &amp; PO Approval Studio/);
+      assert.match(b2bHtml, /Apex Robotics Corp/);
+      assert.match(b2bHtml, /USD 50000\.00/);
+      assert.match(b2bHtml, /Approve PO/);
+
+      queryClient.setQueryData(["customers", "list"], [
+        {
+          customerId: "cust_1",
+          email: "buyer@apex.test",
+          fullName: "Alice Buyer",
+          defaultChannelSlug: "us-retail",
+          currencyCode: "USD",
+          storeCreditBalance: "4500",
+          createdAt: "2026-12-10T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["rbac", "listRoles"], [
+        {
+          roleSlug: "SUPER_ADMIN",
+          displayName: "Super Administrator",
+          description: "Full control",
+          permissions: ["cockpit:read", "configurator:deploy_dag"],
+          isSystem: true,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["rbac", "listUsers"], []);
+      queryClient.setQueryData(["rbac", "listAuditLogs"], []);
+
+      const customersHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(CustomersRbacPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(customersHtml, /Customers, Store Credit &amp; Dynamic RBAC/);
+      assert.match(customersHtml, /Alice Buyer/);
+      assert.match(customersHtml, /USD 45\.00/);
+      assert.match(customersHtml, /SUPER_ADMIN/);
+
+      queryClient.setQueryData(["discounts", "listVouchers"], [
+        {
+          code: "TITANIUM15",
+          discountType: "PERCENTAGE",
+          discountValue: "1500",
+          channelSlug: "us-retail",
+          minOrderAmount: "5000",
+          usageLimit: 100,
+          usedCount: 3,
+          isActive: true,
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["discounts", "listPromotions"], []);
+
+      const discountsHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiscountsPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(discountsHtml, /Discounts, Vouchers &amp; Promotions/);
+      assert.match(discountsHtml, /TITANIUM15/);
+      assert.match(discountsHtml, /15% \(1500 bps\)/);
+      assert.match(discountsHtml, /Create \/ Update Promotion/);
+
+      queryClient.setQueryData(["inventory", "listSlots"], [
+        {
+          warehouseId: "WH-US-1",
+          variantId: "SKU-KB-75",
+          priorityRank: 1,
+          quantityOnHand: 20,
+          quantityReserved: 2,
+          quantityAllocated: 3,
+        },
+      ]);
+      queryClient.setQueryData(["inventory", "listReservations"], [
+        {
+          reservationId: "rsv_live_1",
+          holderId: "po_live_1",
+          warehouseId: "WH-US-1",
+          variantId: "SKU-KB-75",
+          quantity: 2,
+          status: "ACTIVE",
+          expiresAt: "2026-12-11T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["outbox", "listPending"], []);
+
+      const inventoryHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(InventoryOutboxPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(inventoryHtml, /MSI Stock Reservations &amp; TTL Holds/);
+      assert.match(inventoryHtml, /rsv_live_1/);
+      assert.match(inventoryHtml, /15 units/);
     } finally {
       await vite.close();
     }

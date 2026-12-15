@@ -16,4 +16,5 @@ export * from "./slotted-inventory.ts";
 export * from "./customer-carts.ts";
 export * from "./stripe-payment-intent.ts";
 export * from "./order-editing-workflow.ts";
+export * from "./discounts-vouchers.ts";
 

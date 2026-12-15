@@ -146,6 +146,47 @@ Visit the running applications in your browser:
   - Multi-source inventory (MSI), outbox queues, and Stripe webhook replayers.
   - Fully responsive across desktop and `375x812` mobile viewports.
 
+### Production HTTP access
+
+Expose the production API through an HTTPS reverse proxy that preserves the original `Host`. Rate-limit public sign-in and registration at the proxy. Do not expose the plaintext backend port to clients.
+
+- **Host process:** `npm run start:api` defaults to `127.0.0.1:4100`. Point a reverse proxy on the same host at that address. Only override `HOST` for a trusted private network.
+- **Docker Compose:** `app:4100` is reachable on the Compose network but has no published host port. Attach the proxy to that network and publish only the proxy's HTTPS ingress. For a proxy running on the Docker host instead, use a deployment override that publishes the backend on `127.0.0.1` only.
+
+The development server and the in-process gateway are intended for local demos and trusted calls.
+
+| Setting | Enables |
+| --- | --- |
+| `SUPER_ADMIN_SESSION_SECRET` | Production `/admin-spa`, administrator RPC, and MCP. Use a random secret of at least 32 bytes. Only provisioned accounts can sign in; bundled demo accounts are rejected. |
+| `SUPER_CUSTOMER_SESSION_SECRET` | Customer registration, login, and scoped customer RPC. Use a different random secret of at least 32 bytes. |
+| `SUPER_PIM_WEBHOOK_TOKEN` and `SUPER_PIM_WEBHOOK_SOURCE` | `POST /api/pim/webhook`. Use a random token of at least 32 bytes as a Bearer credential, and set the source to the connector's `systemSource`. |
+| `STRIPE_WEBHOOK_SECRET` | Stripe signature verification. `STRIPE_WEBHOOK_PREVIOUS_SECRET` optionally accepts a retiring endpoint secret during rotation. |
+
+A route whose credentials are not configured returns `503`. Public health and catalog operations remain available. Administrator clients may obtain a Bearer session via `POST /api/admin/login`; browsers can sign in from `/admin-spa` using the secure session cookie. Order, PIM, inventory, payment, and diagnostic operations enforce their corresponding PostgreSQL role permissions.
+
+Provision the first administrator with `npm run admin:provision` as a one-off command against your configured PostgreSQL instance (`SUPER_PG_USE_WIRE=1`). Inject `SUPER_BOOTSTRAP_ADMIN_EMAIL` and `SUPER_BOOTSTRAP_ADMIN_PASSWORD` through the deployment secret manager for that command only. Provisioning does not replace an existing account or password. With Compose, run the command in a one-off `app` container after PostgreSQL is ready.
+
+Customer clients send the `sessionToken` from registration or login as `Authorization: Bearer …` on member cart, address, checkout, and payment requests. A newly created guest cart returns a `cartId` and `guestToken`; send the token as `X-Super-Guest-Token` to read or change that cart or to merge it on login. Guest carts remain available; checkout and payment require a customer session. Avoid logging or sharing session and guest tokens.
+
+### Production checkout
+
+Production checkout requires PostgreSQL and a Stripe secret key. Set `SUPER_PG_USE_WIRE=1` for a standalone server. Compose sets it for the API, and API startup applies migrations `0007` and `0008`.
+
+| Setting | Value |
+| --- | --- |
+| `STRIPE_SECRET_KEY` | Stripe server key. Pair it with a client publishable key from the same account and mode. |
+| `SUPER_CHECKOUT_CHANNEL` | Slug of the single active DTC channel that can accept payments. |
+| `SUPER_CHECKOUT_TAX_RATE_BPS` | Fixed rate for merchandise and freight, from `0` to `10000` basis points. Set `0` explicitly for zero tax. |
+| `SUPER_CHECKOUT_SHIPPING_MINOR` | Fixed freight price in the channel's integer minor units. Set `0` explicitly for free shipping. |
+
+Use catalog variant UUIDs in cart lines and configure allocatable MSI slots keyed by the corresponding catalog SKUs. The server uses each variant's published channel price, any active server-verified order voucher applied to the cart, the channel currency and tax inclusion mode, and the configured tax and freight. The production flow charges the full quote to Stripe and atomically consumes voucher `usage_limit` before payment capture. Quantity-tier discounts and store credit remain outside this flow's scope.
+
+1. Send `POST /rpc/payments.createIntent` with `{ "cartId": "…", "idempotencyKey": "…" }` and the customer's Bearer session. The response includes `checkoutId`, `paymentIntentId`, `clientSecret`, `pricing`, `amount`, `currencyCode`, and `expiresAt`. Amounts are decimal strings in minor units. Repeating the key returns the frozen quote. Use a fresh key to quote an updated cart.
+2. Confirm the PaymentIntent through Stripe on the client, completing any required authentication. Let Stripe authorize the payment for manual capture.
+3. Send `POST /rpc/checkout.complete` with `{ "checkoutId": "…", "paymentIntentId": "…" }` and the same customer's Bearer session. The server verifies the authorization, allocates stock, captures the exact amount, and checks Stripe's recorded receipt before committing the order. A repeat submission returns the existing order.
+
+Quotes must reach inventory allocation within 15 minutes. If the capture result is uncertain, retry `checkout.complete` with the same IDs. Prepared checkouts currently resume on a completion request. Configure `STRIPE_WEBHOOK_SECRET` and subscribe to `charge.refunded` and `charge.dispute.created` to reconcile refunds and disputes on the bound payment.
+
 ---
 
 ## Core Subsystems

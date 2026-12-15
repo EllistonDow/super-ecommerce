@@ -32,14 +32,25 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 4100
+      SUPER_ADMIN_SESSION_SECRET: ${SUPER_ADMIN_SESSION_SECRET:-}
+      SUPER_CUSTOMER_SESSION_SECRET: ${SUPER_CUSTOMER_SESSION_SECRET:-}
+      SUPER_PIM_WEBHOOK_TOKEN: ${SUPER_PIM_WEBHOOK_TOKEN:-}
+      SUPER_PIM_WEBHOOK_SOURCE: ${SUPER_PIM_WEBHOOK_SOURCE:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_WEBHOOK_PREVIOUS_SECRET: ${STRIPE_WEBHOOK_PREVIOUS_SECRET:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      SUPER_CHECKOUT_CHANNEL: ${SUPER_CHECKOUT_CHANNEL:-}
+      SUPER_CHECKOUT_TAX_RATE_BPS: ${SUPER_CHECKOUT_TAX_RATE_BPS:-}
+      SUPER_CHECKOUT_SHIPPING_MINOR: ${SUPER_CHECKOUT_SHIPPING_MINOR:-}
       SUPER_PG_USE_WIRE: "1"
       SUPER_PG_HOST: postgres
       SUPER_PG_PORT: "5432"
       SUPER_PG_USER: ${SUPER_PG_USER:-super}
       SUPER_PG_PASSWORD: ${SUPER_PG_PASSWORD:-superpassword}
       SUPER_PG_DB: ${SUPER_PG_DB:-super_ecommerce}
-    ports:
-      - "${PORT:-4100}:4100"
+    # Keep the plaintext backend on the Compose network; publish only the HTTPS proxy.
+    expose:
+      - "4100"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 15s
@@ -59,6 +70,9 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      SUPER_OUTBOX_SIGNING_SECRET: ${SUPER_OUTBOX_SIGNING_SECRET:-}
+      SUPER_OUTBOX_WEBHOOK_URLS: ${SUPER_OUTBOX_WEBHOOK_URLS:-}
       SUPER_PG_USE_WIRE: "1"
       SUPER_PG_HOST: postgres
       SUPER_PG_PORT: "5432"

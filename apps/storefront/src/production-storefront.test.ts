@@ -1,0 +1,235 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { renderProductionStorefrontHtml } from "./production-storefront.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+const US_CHANNEL = {
+  id: "ch-us",
+  slug: "us-retail",
+  name: "US Flagship",
+  currencyCode: "USD",
+  defaultCountry: "US",
+  taxInclusionMode: "TAX_EXCLUSIVE" as const,
+  stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES" as const,
+  allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK" as const,
+  reservationTtlSeconds: 900,
+  isActive: true,
+};
+
+const EU_CHANNEL = {
+  id: "ch-eu",
+  slug: "eu-retail",
+  name: "EU Flagship",
+  currencyCode: "EUR",
+  defaultCountry: "DE",
+  taxInclusionMode: "TAX_INCLUSIVE" as const,
+  stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES" as const,
+  allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK" as const,
+  reservationTtlSeconds: 900,
+  isActive: true,
+};
+
+const VARIANT_ID_1 = "11111111-1111-4111-8111-111111111111";
+const VARIANT_ID_2 = "22222222-2222-4222-8222-222222222222";
+const VARIANT_ID_3 = "33333333-3333-4333-8333-333333333333";
+
+const SAMPLE_PROJECTIONS = [
+  {
+    channelSlug: "us-retail",
+    productId: "prod-1",
+    productSlug: "kronos-field-75",
+    productName: "Kronos Field 75 CNC Keyboard",
+    currencyCode: "USD",
+    minEffectivePrice: 35_100n,
+    maxEffectivePrice: 37_900n,
+    isInStock: true,
+    totalAvailableQty: 18,
+    mergedAttributes: {
+      chassis: ["grade-5-titanium"],
+      switch_feel: ["linear-45g", "tactile-55g"],
+    },
+    variantsSnapshot: [
+      {
+        variantId: VARIANT_ID_1,
+        sku: "KR-KB75-TI",
+        name: "Raw Titanium / Linear 45g",
+        effectivePrice: 35_100n,
+        compareAtAmount: 39_000n,
+        availableQuantity: 12,
+        isInStock: true,
+        attributes: { switch_feel: "linear-45g" },
+      },
+      {
+        variantId: VARIANT_ID_2,
+        sku: "KR-KB75-BLK",
+        name: "Stealth Obsidian / Tactile 55g",
+        effectivePrice: 37_900n,
+        availableQuantity: 6,
+        isInStock: true,
+        attributes: { switch_feel: "tactile-55g" },
+      },
+    ],
+  },
+  {
+    channelSlug: "us-retail",
+    productId: "prod-2",
+    productSlug: "kronos-chrono-v2",
+    productName: "Kronos Chrono V2",
+    currencyCode: "USD",
+    minEffectivePrice: 125_000n,
+    maxEffectivePrice: 125_000n,
+    isInStock: false,
+    totalAvailableQty: 0,
+    mergedAttributes: { case: ["titanium"] },
+    variantsSnapshot: [
+      {
+        variantId: VARIANT_ID_3,
+        sku: "KR-CHR-V2",
+        name: "Brushed Titanium",
+        effectivePrice: 125_000n,
+        availableQuantity: 0,
+        isInStock: false,
+        attributes: { case: "titanium" },
+      },
+    ],
+  },
+];
+
+describe("production-storefront", () => {
+  it("renders valid production HTML with product cards, variant UUIDs, channel switcher, and cart/auth/checkout controls", () => {
+    const html = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+    });
+
+    assert.match(html, /^<!doctype html>/i);
+    assert.match(html, /<html lang="en">/);
+    assert.match(html, /<main class="page-shell">/);
+
+    // Channel switcher links
+    assert.match(html, /href="\/\?channel=us-retail"/);
+    assert.match(html, /href="\/\?channel=eu-retail"/);
+
+    // Product cards, variant UUIDs, BigInt minor unit prices, stock badges, and Add to Cart
+    assert.match(html, /Kronos Field 75 CNC Keyboard/);
+    assert.match(html, new RegExp(`value="${VARIANT_ID_1}"`));
+    assert.match(html, new RegExp(`value="${VARIANT_ID_2}"`));
+    assert.match(html, new RegExp(`value="${VARIANT_ID_3}"`));
+    assert.match(html, /data-price-minor="35100"/);
+    assert.match(html, /data-price-minor="37900"/);
+    assert.match(html, /\$351\.00/);
+    assert.match(html, /\$379\.00/);
+    assert.match(html, /In Stock \(12\)/);
+    assert.match(html, /Out of Stock/);
+    assert.match(html, /data-add-to-cart/);
+
+    // Search, Cart Drawer, Voucher, Auth, Orders, and Production Checkout controls
+    assert.match(html, /id="catalog-search-form"/);
+    assert.match(html, /id="catalog-search-input"/);
+    assert.match(html, /id="cart-drawer"/);
+    assert.match(html, /id="voucher-form"/);
+    assert.match(html, /id="voucher-code-input"/);
+    assert.match(html, /id="customer-login-form"/);
+    assert.match(html, /id="customer-register-form"/);
+    assert.match(html, /id="customer-orders-list"/);
+    assert.match(html, /id="production-checkout-panel"/);
+    assert.match(html, /id="checkout-prepare-btn"/);
+    assert.match(html, /id="checkout-complete-btn"/);
+    assert.match(html, /id="stripe-payment-element"/);
+  });
+
+  it("contains zero /api/demo/ references anywhere in source or rendered HTML", () => {
+    const source = readFileSync(
+      resolve(__dirname, "production-storefront.ts"),
+      "utf8"
+    );
+    assert.equal(source.includes("/api/demo/"), false);
+
+    const html = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+      stripePublishableKey: "pk_test_12345",
+    });
+    assert.equal(html.includes("/api/demo/"), false);
+  });
+
+  it("contains zero em-dashes and zero en-dashes in source and rendered HTML", () => {
+    const source = readFileSync(
+      resolve(__dirname, "production-storefront.ts"),
+      "utf8"
+    );
+    assert.equal(source.includes("—"), false, "Source must contain zero em-dashes");
+    assert.equal(source.includes("–"), false, "Source must contain zero en-dashes");
+
+    const html = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+      stripePublishableKey: "pk_test_12345",
+    });
+    assert.equal(html.includes("—"), false, "Rendered HTML must contain zero em-dashes");
+    assert.equal(html.includes("–"), false, "Rendered HTML must contain zero en-dashes");
+  });
+
+  it("wires all required production RPC endpoints and guest cart token header", () => {
+    const html = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+      stripePublishableKey: "pk_test_production_key",
+    });
+
+    const requiredEndpoints = [
+      "/rpc/catalog.hybridSearch",
+      "/rpc/carts.createOrGet",
+      "/rpc/carts.upsertLine",
+      "/rpc/carts.applyVoucher",
+      "/rpc/customers.register",
+      "/rpc/customers.login",
+      "/rpc/payments.createIntent",
+      "/rpc/checkout.complete",
+      "/rpc/customers.listOrders",
+      "x-super-guest-token",
+    ];
+    for (const token of requiredEndpoints) {
+      assert.ok(html.includes(token), `Missing required production RPC/header: ${token}`);
+    }
+
+    assert.match(html, /https:\/\/js\.stripe\.com\/v3\//);
+    assert.match(html, /pk_test_production_key/);
+  });
+
+  it("escapes untrusted HTML and script sequences in product and channel inputs", () => {
+    const html = renderProductionStorefrontHtml({
+      activeChannel: {
+        ...US_CHANNEL,
+        name: 'US <script>alert("xss")</script>',
+      },
+      channels: [US_CHANNEL],
+      projections: [
+        {
+          ...SAMPLE_PROJECTIONS[0]!,
+          productName: 'Probe <img src=x onerror=alert(1)>',
+          variantsSnapshot: [
+            {
+              ...SAMPLE_PROJECTIONS[0]!.variantsSnapshot[0]!,
+              effectivePrice: 99_999_999_999_999n,
+            },
+          ],
+        },
+      ],
+    });
+
+    assert.equal(html.includes('<script>alert("xss")</script>'), false);
+    assert.equal(html.includes("<img src=x onerror=alert(1)>"), false);
+    assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(html, /\$999999999999\.99/);
+    assert.match(html, /entry && entry\.order \? entry\.order : entry/);
+  });
+});

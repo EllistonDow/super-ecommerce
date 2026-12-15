@@ -6,6 +6,7 @@ import { formatMinorUnits } from "../lib/money.ts";
 export function PimIntegrationPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const queryClient = useQueryClient();
   const [outputJson, setOutputJson] = useState<string>("");
+  const [customPayloadText, setCustomPayloadText] = useState<string>("");
 
   const statusQuery = useQuery({
     queryKey: ["pim", "status"],
@@ -19,14 +20,58 @@ export function PimIntegrationPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       setOutputJson(JSON.stringify(res, null, 2));
       void queryClient.invalidateQueries({ queryKey: ["pim", "status"] });
     },
+    onError: (err) => {
+      setOutputJson(
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }, null, 2)
+      );
+    },
+  });
+
+  const customIngestMutation = useMutation({
+    mutationFn: (payload: Record<string, unknown>) => rpc.pim.ingestPayload(payload),
+    onSuccess: (res) => {
+      setOutputJson(JSON.stringify(res, null, 2));
+      void queryClient.invalidateQueries({ queryKey: ["pim", "status"] });
+    },
+    onError: (err) => {
+      setOutputJson(
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }, null, 2)
+      );
+    },
   });
 
   const previewMutation = useMutation({
-    mutationFn: () => rpc.pim.preview(),
+    mutationFn: (payload?: Record<string, unknown>) => rpc.pim.preview(payload),
     onSuccess: (res) => {
       setOutputJson(JSON.stringify(res, null, 2));
     },
+    onError: (err) => {
+      setOutputJson(
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }, null, 2)
+      );
+    },
   });
+
+  function parseCustomPayload(): Record<string, unknown> | null {
+    if (!customPayloadText.trim()) return null;
+    try {
+      const parsed = JSON.parse(customPayloadText) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setOutputJson(JSON.stringify({ ok: false, error: "PIM payload must be a JSON object" }, null, 2));
+        return null;
+      }
+      return parsed as Record<string, unknown>;
+    } catch (err) {
+      setOutputJson(
+        JSON.stringify(
+          { ok: false, error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}` },
+          null,
+          2
+        )
+      );
+      return null;
+    }
+  }
 
   const statusData = statusQuery.data;
   const projections = statusData?.materializedProjections ?? [];
@@ -99,7 +144,7 @@ export function PimIntegrationPage({ rpc }: { readonly rpc: AdminRpcClient }) {
             type="button"
             className="btn"
             disabled={previewMutation.isPending}
-            onClick={() => previewMutation.mutate()}
+            onClick={() => previewMutation.mutate(undefined)}
           >
             Preview Topological Diff
           </button>
@@ -112,6 +157,42 @@ export function PimIntegrationPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           >
             Simulate Broken PIM Payload (Pre-Flight Rejection Guard)
           </button>
+        </div>
+
+        <div className="field" style={{ marginTop: "1rem" }}>
+          <label htmlFor="pim-custom-json">Custom Akeneo / Salsify JSON Export Payload</label>
+          <textarea
+            id="pim-custom-json"
+            rows={5}
+            placeholder='{"systemSource":"akeneo","exportId":"exp_custom_1","families":[...],"products":[...]}'
+            value={customPayloadText}
+            onChange={(e) => setCustomPayloadText(e.target.value)}
+            className="mono"
+          />
+          <div className="btn-row" style={{ marginTop: "0.5rem" }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={previewMutation.isPending || !customPayloadText.trim()}
+              onClick={() => {
+                const payload = parseCustomPayload();
+                if (payload) previewMutation.mutate(payload);
+              }}
+            >
+              Preview Custom JSON Diff
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={customIngestMutation.isPending || !customPayloadText.trim()}
+              onClick={() => {
+                const payload = parseCustomPayload();
+                if (payload) customIngestMutation.mutate(payload);
+              }}
+            >
+              Ingest Custom JSON Payload
+            </button>
+          </div>
         </div>
       </section>
 

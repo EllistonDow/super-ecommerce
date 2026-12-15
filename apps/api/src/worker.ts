@@ -12,12 +12,18 @@ import { pathToFileURL } from "node:url";
 import { OfflinePgPool, PgPool, runMigrations, type PgPoolLike } from "@super-ecommerce/db";
 import { PgWorkflowStateStore, SagaRecoveryWorker } from "@super-ecommerce/workflow";
 import {
+  buildCancelOrderWorkflow,
   buildCompleteCheckoutWorkflow,
+  buildEditOrderWorkflow,
+  buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
   OutboxRelayWorker,
   PgB2bOrganizationService,
+  PgCustomersService,
   PgMsiInventoryService,
+  PgOrdersRepository,
   PgReservationTtlReaperService,
+  PgStripePaymentIntentService,
   PgTransactionalOutboxService,
   type OutboxDrainSummary,
   type OutboxSubscriber,
@@ -30,13 +36,64 @@ export interface BackgroundDaemonOptions {
   readonly pollIntervalMs?: number;
   readonly outboxSigningSecret?: string;
   readonly outboxSubscribers?: readonly OutboxSubscriber[];
+  readonly outboxWebhookUrls?: readonly string[];
+  readonly outboxWebhookTimeoutMs?: number;
+  readonly outboxFetchImpl?: typeof fetch;
   readonly paymentGateway?: PaymentGatewayStrategy;
+  readonly stripeSecretKey?: string;
+  readonly stripeApiBaseUrl?: string;
+  readonly stripeFetchImpl?: typeof fetch;
 }
 
 export interface BackgroundCycleSummary {
   readonly outbox: OutboxDrainSummary;
   readonly reservationsReaped: ReapReservationsResult;
   readonly sagasRecoveredCount: number;
+}
+
+function parseWebhookUrls(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Builds signed HTTP webhook subscribers for `OutboxRelayWorker` so production worker
+ * deployments deliver `transactional_outbox_events` with HMAC signatures and backoff.
+ */
+export function createHttpOutboxSubscribers(params: {
+  readonly urls: readonly string[];
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}): OutboxSubscriber[] {
+  const timeoutMs = Math.max(500, params.timeoutMs ?? 5_000);
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+
+  return params.urls.map((rawUrl, idx) => {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error(`Unsupported outbox webhook protocol '${parsed.protocol}'`);
+    }
+    const targetUrl = parsed.toString();
+
+    return {
+      name: `http-webhook-${idx + 1}`,
+      eventPattern: "*",
+      async handle(envelope) {
+        const res = await fetchFn(targetUrl, {
+          method: "POST",
+          headers: envelope.headers,
+          body: envelope.rawPayloadJson,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) {
+          throw new Error(`Outbox webhook '${targetUrl}' responded with HTTP ${res.status}`);
+        }
+      },
+    };
+  });
 }
 
 export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptions = {}) {
@@ -48,6 +105,14 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
   const inventoryService = new PgMsiInventoryService(pgPool);
   const outboxService = new PgTransactionalOutboxService(pgPool);
   const workflowStore = new PgWorkflowStateStore(pgPool);
+  const ordersRepository = new PgOrdersRepository(pgPool);
+  const customersService = new PgCustomersService(pgPool);
+  const paymentIntentService = new PgStripePaymentIntentService({
+    pool: pgPool,
+    stripeSecretKey: options.stripeSecretKey,
+    stripeApiBaseUrl: options.stripeApiBaseUrl,
+    fetchImpl: options.stripeFetchImpl,
+  });
   const b2bService = new PgB2bOrganizationService({
     pool: pgPool,
     inventoryService,
@@ -56,35 +121,58 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
   });
 
   const defaultPaymentGateway: PaymentGatewayStrategy =
-    options.paymentGateway ?? {
-      async capture({ checkoutId, amount }) {
-        return {
-          transactionId: `tx_${checkoutId}`,
-          provider: "super-pay",
-          capturedAmount: amount,
-        };
-      },
-      async voidOrRefund() {},
-    };
+    options.paymentGateway ?? paymentIntentService.asPaymentGatewayStrategy();
 
   const checkoutWf = buildCompleteCheckoutWorkflow({
     inventoryService,
     paymentGateway: defaultPaymentGateway,
     outboxService,
+    storeCreditLedger: customersService,
     pgPool,
   });
   const rmaWf = buildProcessReturnRefundWorkflow({
     inventoryService,
     paymentGateway: defaultPaymentGateway,
     outboxService,
+    storeCreditLedger: customersService,
     pgPool,
   });
+  const orderEditWf = buildEditOrderWorkflow({
+    pgPool,
+    inventoryService,
+    paymentGateway: defaultPaymentGateway,
+    outboxService,
+  });
+  const fulfillmentWf = buildFulfillmentDispatchWorkflow({
+    inventoryService,
+    outboxService,
+    ordersRepository,
+    pgPool,
+  });
+  const cancelOrderWf = buildCancelOrderWorkflow({
+    inventoryService,
+    paymentGateway: defaultPaymentGateway,
+    outboxService,
+    storeCreditLedger: customersService,
+    ordersRepository,
+    pgPool,
+  });
+
+  const webhookUrls =
+    options.outboxWebhookUrls ?? parseWebhookUrls(process.env["SUPER_OUTBOX_WEBHOOK_URLS"]);
+  const subscribers =
+    options.outboxSubscribers ??
+    createHttpOutboxSubscribers({
+      urls: webhookUrls,
+      timeoutMs: options.outboxWebhookTimeoutMs,
+      fetchImpl: options.outboxFetchImpl,
+    });
 
   const outboxWorker = new OutboxRelayWorker({
     outboxService,
     signingSecret:
       options.outboxSigningSecret ?? process.env["SUPER_OUTBOX_SIGNING_SECRET"],
-    subscribers: options.outboxSubscribers ?? [],
+    subscribers,
   });
   const reaperService = new PgReservationTtlReaperService({
     pool: pgPool,
@@ -94,7 +182,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
   });
   const sagaRecovery = new SagaRecoveryWorker({
     store: workflowStore,
-    workflows: [checkoutWf, rmaWf],
+    workflows: [checkoutWf, rmaWf, orderEditWf, fulfillmentWf, cancelOrderWf],
   });
 
   let initialized = false;
@@ -115,7 +203,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
 
     return {
       outbox,
-      reservationsReaped: reapReport.msiReapResult,
+      reservationsReaped: reapReport.stockReap,
       sagasRecoveredCount: sagaReport.recoveredCount,
     };
   }

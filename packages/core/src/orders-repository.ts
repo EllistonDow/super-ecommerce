@@ -267,12 +267,15 @@ export class PgOrdersRepository {
       readonly cancelledAt?: string;
       readonly cancelReason?: string;
       readonly ignoreConflict?: boolean;
+      readonly insertOnly?: boolean;
     },
     tx?: PgTxClient
   ): Promise<void> {
     const fulfillmentStatus =
       options?.fulfillmentStatus ?? order.fulfillmentStatus ?? "UNFULFILLED";
-    const conflictClause = options?.ignoreConflict
+    const conflictClause = options?.insertOnly
+      ? ""
+      : options?.ignoreConflict
       ? "ON CONFLICT (id) DO NOTHING"
       : `ON CONFLICT (id) DO UPDATE SET
            payment_status = excluded.payment_status,

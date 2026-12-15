@@ -1,0 +1,1115 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
+import { PgAdminAuthRbacService, ROLE_PERMISSION_MATRIX, signStripeWebhookPayload } from "@super-ecommerce/core";
+import { SAMPLE_AKENEO_PIM_EXPORT } from "@super-ecommerce/configurator";
+import { createProductionNodeListener } from "./prod-server.ts";
+
+function post(path: string, body: unknown = {}, headers?: HeadersInit): Request {
+  const requestHeaders = new Headers(headers);
+  requestHeaders.set("content-type", "application/json");
+  return new Request(`http://localhost${path}`, {
+    method: "POST",
+    headers: requestHeaders,
+    body: JSON.stringify(body),
+  });
+}
+
+it("keeps public catalog available while unconfigured production operations are disabled", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: {} });
+    assert.equal((await gateway.fetch(post("/rpc/catalog.search", { channelSlug: "us-retail" }))).status, 200);
+    assert.equal((await gateway.fetch(post("/rpc/orders.list"))).status, 503);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("authorizes production order access with current admin permissions", async () => {
+  const pg = new OfflinePgPool();
+  const adminSessionSecret = "isolated-admin-session-secret-for-tests-only";
+  const password = "test-only auditor password";
+  try {
+    await runMigrations(pg);
+    const auth = new PgAdminAuthRbacService(pg, { signingSecret: adminSessionSecret });
+    await auth.createOrUpdateRole({
+      roleSlug: "FINANCE_AUDITOR", displayName: "Auditor", permissions: ROLE_PERMISSION_MATRIX.FINANCE_AUDITOR,
+    });
+    const admin = await auth.createAdminUser({
+      email: "auditor@example.test", displayName: "Test auditor", roleSlug: "FINANCE_AUDITOR", passwordPlain: password,
+    });
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: { adminSessionSecret } });
+    assert.equal((await gateway.fetch(post("/rpc/orders.list"))).status, 401);
+    const login = await gateway.fetch(post("/api/admin/login", { email: admin.email, password }));
+    assert.equal(login.status, 200);
+    assert.match(login.headers.get("set-cookie") ?? "", /HttpOnly; Secure; SameSite=Strict/);
+    const token = (await login.json() as { data: { sessionToken: string } }).data.sessionToken;
+    const headers = { authorization: `Bearer ${token}` };
+    assert.equal((await gateway.fetch(post("/rpc/orders.list", {}, headers))).status, 200);
+    assert.equal((await gateway.fetch(post("/rpc/orders.edit", {}, headers))).status, 403);
+
+    await auth.createOrUpdateRole({ roleSlug: "FINANCE_AUDITOR", displayName: "Auditor", permissions: [] });
+    assert.equal((await gateway.fetch(post("/rpc/orders.list", {}, headers))).status, 403);
+    await auth.createOrUpdateRole({ roleSlug: "FINANCE_AUDITOR", displayName: "Auditor", permissions: ROLE_PERMISSION_MATRIX.FINANCE_AUDITOR });
+    await pg.query("UPDATE admin_users SET is_active = false WHERE admin_id = $1", [admin.adminId]);
+    assert.equal((await gateway.fetch(post("/rpc/orders.list", {}, headers))).status, 401);
+    assert.equal((await gateway.fetch(post("/api/admin/login", { email: admin.email, password }))).status, 401);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("enables production webhooks only with configured source credentials", async () => {
+  const pg = new OfflinePgPool();
+  const pimWebhookToken = "isolated-pim-webhook-token-for-tests-only";
+  const stripeSecret = "whsec_isolated_fixture_only";
+  try {
+    const unconfigured = createProductionNodeListener({ pgPool: pg, access: {} }).gateway;
+    assert.equal((await unconfigured.fetch(post("/api/pim/webhook", null))).status, 503);
+    assert.equal((await unconfigured.fetch(post("/webhooks/stripe", null))).status, 503);
+
+    const payload = { ...SAMPLE_AKENEO_PIM_EXPORT, systemSource: "fixture-pim" };
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: {
+      pimWebhookToken, pimWebhookSource: payload.systemSource, stripeWebhookSecrets: [stripeSecret],
+    } });
+    assert.equal((await gateway.fetch(post("/api/pim/webhook", null))).status, 401);
+    const pimHeaders = { authorization: `Bearer ${pimWebhookToken}` };
+    assert.equal((await gateway.fetch(post("/api/pim/webhook", { systemSource: "different-pim" }, pimHeaders))).status, 403);
+    assert.equal((await gateway.fetch(post("/api/pim/webhook", payload, pimHeaders))).status, 200);
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const event = { id: "evt_fixture", type: "payment_intent.succeeded", created: timestamp,
+      data: { object: { id: "pi_fixture", amount: 100, currency: "usd" } } };
+    assert.equal((await gateway.fetch(post("/webhooks/stripe", event))).status, 401);
+    const signature = signStripeWebhookPayload({ rawBody: JSON.stringify(event), secret: stripeSecret, timestampSeconds: timestamp });
+    assert.equal((await gateway.fetch(post("/webhooks/stripe", event, { "stripe-signature": signature }))).status, 200);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("scopes production customer addresses and carts to the authenticated customer", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: {
+      customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+    } });
+    async function register(email: string) {
+      const result = await gateway.fetch(post("/rpc/customers.register", {
+        email, password: "fixture password", fullName: "Fixture buyer",
+      }));
+      assert.equal(result.status, 200);
+      return (await result.json() as { data: { customer: { customerId: string }; sessionToken: string } }).data;
+    }
+    const buyer = await register("buyer@example.test");
+    const other = await register("other@example.test");
+    const auth = { authorization: `Bearer ${buyer.sessionToken}` };
+    const otherAuth = { authorization: `Bearer ${other.sessionToken}` };
+    const address = { recipientName: "Fixture buyer", line1: "1 Test Way", city: "Fixture", postalCode: "10101", countryCode: "US" };
+    assert.equal((await gateway.fetch(post("/rpc/customers.saveAddress", address, auth))).status, 200);
+    const mine = await gateway.fetch(post("/rpc/customers.listAddresses", {}, auth));
+    assert.equal(mine.status, 200);
+    assert.equal((await mine.json() as { data: unknown[] }).data.length, 1);
+    assert.equal((await gateway.fetch(post("/rpc/customers.listAddresses", {}, undefined))).status, 401);
+    assert.equal((await gateway.fetch(post("/rpc/customers.listAddresses", { customerId: buyer.customer.customerId }, otherAuth))).status, 403);
+
+    const created = await gateway.fetch(post("/rpc/carts.createOrGet", { channelSlug: "us-retail" }, auth));
+    assert.equal(created.status, 200);
+    const { cartId } = (await created.json() as { data: { cartId: string } }).data;
+    assert.equal((await gateway.fetch(post("/rpc/carts.get", { cartId }, auth))).status, 200);
+    assert.equal((await gateway.fetch(post("/rpc/carts.get", { cartId }, otherAuth))).status, 404);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("requires guest cart proof before reads and sign-in merges", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: {
+      customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+    } });
+    const created = await gateway.fetch(post("/rpc/carts.createOrGet", { channelSlug: "us-retail" }));
+    assert.equal(created.status, 200);
+    const { cartId, guestToken } = (await created.json() as { data: { cartId: string; guestToken: string } }).data;
+    assert.match(guestToken, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal((await gateway.fetch(post("/rpc/carts.get", { cartId }))).status, 401);
+    const headers = { "x-super-guest-token": guestToken };
+    assert.equal((await gateway.fetch(post("/rpc/carts.get", { cartId }, headers))).status, 200);
+
+    const register = { email: "new-buyer@example.test", password: "fixture password", fullName: "Fixture buyer", guestCartId: cartId };
+    assert.equal((await gateway.fetch(post("/rpc/customers.register", register))).status, 404);
+    const registered = await gateway.fetch(post("/rpc/customers.register", register, headers));
+    assert.equal(registered.status, 200);
+    assert.ok((await registered.json() as { data: { mergedCart?: unknown } }).data.mergedCart);
+    assert.equal((await gateway.fetch(post("/rpc/carts.get", { cartId }, headers))).status, 404);
+  } finally {
+    await pg.close();
+  }
+});
+
+const fixtureVariantId = "00000000-0000-4000-8000-000000000004";
+const fixtureSku = "SKU-SETTLEMENT";
+const fixtureCheckoutPolicy = { channelSlug: "us-retail", taxRateBps: 1000, shippingMinor: 500n };
+const fixtureWebhookSecret = "whsec_settlement_fixture";
+
+type FixtureQuote = { checkoutId: string; paymentIntentId: string; amount: string; currencyCode: string };
+
+function fixtureStripe(paymentIntentId = "pi_fixture_settlement") {
+  let captured = false;
+  let amount = 3300;
+  let currency = "usd";
+  let dropCaptureResponse = false;
+  let afterCapturedRead: (() => Promise<void>) | undefined;
+  let refunded = 0;
+  let reportedReceived: number | undefined;
+  const payment = () => ({
+    id: paymentIntentId, amount, currency, capture_method: "manual",
+    status: captured ? "succeeded" : "requires_capture",
+    amount_received: captured ? reportedReceived ?? amount : 0, amount_capturable: captured ? 0 : amount,
+    latest_charge: captured ? {
+      payment_intent: paymentIntentId, captured: true, paid: true, disputed: false,
+      currency, amount_captured: amount, amount_refunded: refunded,
+    } : null,
+  });
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/v1/payment_intents" && init?.method === "POST") {
+      return Response.json({ ...payment(), status: "requires_payment_method", amount_capturable: 0, client_secret: `${paymentIntentId}_secret_fixture` });
+    }
+    if (path === `/v1/payment_intents/${paymentIntentId}` && init?.method === "GET") {
+      const response = Response.json(payment());
+      if (captured && afterCapturedRead) {
+        const deliver = afterCapturedRead;
+        afterCapturedRead = undefined;
+        await deliver();
+      }
+      return response;
+    }
+    if (path === `/v1/payment_intents/${paymentIntentId}/capture` && init?.method === "POST") {
+      assert.equal(new URLSearchParams(String(init.body)).get("amount_to_capture"), "3300");
+      assert.equal(new Headers(init.headers).get("idempotency-key"), `production-capture:${paymentIntentId}`);
+      assert.equal(captured, false, "A captured payment must not be captured again");
+      captured = true;
+      if (dropCaptureResponse) throw new Error("Fixture provider response lost after capture");
+      return Response.json(payment());
+    }
+    throw new Error("Unexpected fixture provider request");
+  };
+  return {
+    options: { stripeSecretKey: "sk_test_settlement_fixture", fetchImpl },
+    setAuthorization: (nextAmount: number, nextCurrency: string) => { amount = nextAmount; currency = nextCurrency; },
+    loseCaptureResponse: () => { dropCaptureResponse = true; },
+    refund: (amount: number) => { refunded = amount; },
+    reportReceived: (amount: number) => { reportedReceived = amount; },
+    hasCaptured: () => captured,
+    afterCapturedRead: (deliver: () => Promise<void>) => { afterCapturedRead = deliver; },
+  };
+}
+
+async function settlementFixture(pg: OfflinePgPool, quantityOnHand = 2) {
+  const stripe = fixtureStripe();
+  const options = { pgPool: pg, stripe: stripe.options, access: {
+    customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+    checkoutPolicy: fixtureCheckoutPolicy,
+    stripeWebhookSecrets: [fixtureWebhookSecret],
+  } };
+  const { gateway } = createProductionNodeListener(options);
+  await gateway.ready();
+  await seedCheckoutCatalog(pg);
+  await gateway.inventoryService.upsertExternalSlots([{
+    warehouseId: "settlement-fixture", variantId: fixtureSku, priorityRank: 1, linkedToChannel: true,
+    supportsShippingZone: true, quantityOnHand, quantityReserved: 0, quantityAllocated: 0,
+  }]);
+  const buyer = await buyerCart(gateway, "settlement-buyer@example.test");
+  const response = await gateway.fetch(post("/rpc/payments.createIntent", { cartId: buyer.cartId, idempotencyKey: "settlement-1" }, buyer.headers));
+  assert.equal(response.status, 200);
+  const { data: quote } = await response.json() as { data: FixtureQuote };
+  const complete = (target = gateway, overrides: object = {}, headers: HeadersInit = buyer.headers) => target.fetch(post("/rpc/checkout.complete", {
+    checkoutId: quote.checkoutId, paymentIntentId: quote.paymentIntentId, ...overrides,
+  }, headers));
+  return { stripe, options, gateway, quote, complete, buyer };
+}
+
+function stripeEvent(
+  id: string, type: string, object: object,
+): Request {
+  const created = Math.floor(Date.now() / 1000);
+  const event = { id, type, created, data: { object } };
+  const signature = signStripeWebhookPayload({
+    rawBody: JSON.stringify(event), secret: fixtureWebhookSecret, timestampSeconds: created,
+  });
+  return post("/webhooks/stripe", event, { "stripe-signature": signature });
+}
+
+it("requires provider authorization for the exact quoted amount and currency", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { stripe, complete, gateway, quote } = await settlementFixture(pg);
+    stripe.setAuthorization(1, "usd");
+    assert.equal((await complete()).status, 409);
+    stripe.setAuthorization(3300, "eur");
+    assert.equal((await complete()).status, 409);
+    assert.equal(await gateway.ordersRepo.getOrder(`ord_${quote.checkoutId}`), null);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("requires full receipt and an unrefunded charge even when Stripe reports success", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { stripe, complete, gateway, quote } = await settlementFixture(pg);
+    stripe.reportReceived(3299);
+    assert.equal((await complete()).status, 409);
+    assert.equal(stripe.hasCaptured(), true);
+    stripe.reportReceived(3300);
+    stripe.refund(300);
+    assert.equal((await complete()).status, 409);
+    assert.equal(await gateway.ordersRepo.getOrder(`ord_${quote.checkoutId}`), null);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("keeps a payment uncaptured when the quoted items are out of stock", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { stripe, complete, gateway, quote } = await settlementFixture(pg, 1);
+    const response = await complete();
+    assert.equal(response.status, 409);
+    assert.equal((await response.json() as { error: string }).error, "Insufficient stock for this checkout");
+    assert.equal(stripe.hasCaptured(), false);
+    assert.equal(await gateway.ordersRepo.getOrder(`ord_${quote.checkoutId}`), null);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("completes one order after a lost capture response and returns it on retries", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { stripe, complete, gateway, options, quote, buyer } = await settlementFixture(pg);
+    const other = await buyerCart(gateway, "settlement-other@example.test");
+    assert.equal((await complete(gateway, {}, other.headers)).status, 404);
+    assert.equal((await complete(gateway, { checkoutId: `pc_${"0".repeat(64)}` })).status, 404);
+    stripe.loseCaptureResponse();
+    assert.equal((await complete()).status, 502);
+
+    const anotherStripe = fixtureStripe("pi_fixture_other_quote");
+    const { gateway: competing } = createProductionNodeListener({ ...options, stripe: anotherStripe.options });
+    const secondQuote = await competing.fetch(post("/rpc/payments.createIntent", {
+      cartId: buyer.cartId, idempotencyKey: "settlement-2",
+    }, buyer.headers));
+    assert.equal(secondQuote.status, 200);
+    const { data: next } = await secondQuote.json() as { data: FixtureQuote };
+    assert.equal((await complete(competing, { checkoutId: next.checkoutId, paymentIntentId: next.paymentIntentId })).status, 409);
+    assert.equal(anotherStripe.hasCaptured(), false);
+
+    const { gateway: restarted } = createProductionNodeListener(options);
+    const retries = await Promise.all([complete(restarted), complete(gateway)]);
+    const orders = await Promise.all(retries.map(async (response) => {
+      assert.equal(response.status, 200);
+      return (await response.json() as { data: { orderId: string; paymentCapturedAmount: string; pricing: { totalGrossAmount: string } } }).data;
+    }));
+    assert.deepEqual(orders[1], orders[0]);
+    assert.equal(orders[0]?.paymentCapturedAmount, "3300");
+    assert.equal(orders[0]?.pricing.totalGrossAmount, "3300");
+    const balance = await gateway.rpcClient.ledger.getTrialBalance({ currencyCode: "USD" });
+    assert.equal(balance.grandTotalDebits, 3300n);
+    assert.equal(balance.grandTotalCredits, 3300n);
+    assert.equal((await gateway.rpcClient.outbox.listPending()).filter((event) => event.eventType === "order.created").length, 1);
+    assert.equal((await gateway.paymentIntentService.getPaymentIntent(quote.paymentIntentId))?.orderId, orders[0]?.orderId);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("rejects a captured payment refunded before the order transaction commits", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { stripe, complete, gateway, quote, buyer } = await settlementFixture(pg);
+    const refund = stripeEvent("evt_checkout_refund_before_order", "charge.refunded", {
+      id: "ch_fixture_refunded", payment_intent: quote.paymentIntentId, amount: 3300, currency: "usd", amount_refunded: 3300,
+    });
+    let refundResponse: Response | undefined;
+    stripe.afterCapturedRead(async () => {
+      stripe.refund(3300);
+      refundResponse = await gateway.fetch(refund.clone());
+    });
+    const settled = await complete();
+    assert.equal(refundResponse?.status, 200);
+    assert.equal(settled.status, 409);
+    assert.equal((await settled.json() as { error: string }).error, "Payment is no longer available for checkout");
+    assert.equal((await complete()).status, 409);
+    assert.equal((await gateway.fetch(post("/rpc/payments.createIntent", {
+      cartId: buyer.cartId, idempotencyKey: "settlement-1",
+    }, buyer.headers))).status, 409);
+    assert.equal(await gateway.ordersRepo.getOrder(`ord_${quote.checkoutId}`), null);
+    assert.equal((await gateway.paymentIntentService.getPaymentIntent(quote.paymentIntentId))?.orderId, undefined);
+    const slots = await gateway.rpcClient.inventory.listSlots();
+    assert.equal(slots.find((slot) => slot.variantId === fixtureSku)?.quantityAllocated, 0);
+    assert.equal((await gateway.rpcClient.outbox.listPending()).some((event) => event.eventType === "order.created"), false);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("reconciles only the bound payment and preserves order status on later stale events", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { complete, gateway, quote } = await settlementFixture(pg);
+    const settled = await complete();
+    assert.equal(settled.status, 200);
+    const { data: { orderId } } = await settled.json() as { data: { orderId: string } };
+    const refundObject = {
+      id: "ch_fixture_partial", amount: 3300, currency: "usd", amount_refunded: 400,
+    };
+    const unbound = await gateway.fetch(stripeEvent("evt_unbound", "charge.refunded", {
+      ...refundObject, payment_intent: "pi_unrelated_fixture", metadata: { orderId, checkoutId: quote.checkoutId },
+    }));
+    assert.equal(unbound.status, 200);
+    const audit = await gateway.stripeWebhookService.listProcessedEvents();
+    const unboundAudit = audit.find((event) => event.eventId === "evt_unbound");
+    assert.ok(unboundAudit);
+    assert.equal(unboundAudit?.orderId, undefined);
+    assert.equal((await gateway.ordersRepo.getOrder(orderId))?.order.paymentStatus, "CAPTURED");
+
+    const refund = stripeEvent("evt_bound_refund", "charge.refunded", {
+      ...refundObject, payment_intent: quote.paymentIntentId,
+    });
+    assert.equal((await gateway.fetch(refund.clone())).status, 200);
+    assert.equal((await gateway.ordersRepo.getOrder(orderId))?.order.paymentStatus, "PARTIALLY_REFUNDED");
+    const replay = await gateway.fetch(refund);
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json() as { data: { duplicate: boolean } }).data.duplicate, true);
+    const dispute = await gateway.fetch(stripeEvent("evt_bound_dispute", "charge.dispute.created", {
+      id: "dp_fixture", payment_intent: quote.paymentIntentId, amount: 2900, currency: "usd",
+    }));
+    assert.equal(dispute.status, 200);
+    const lateSuccess = await gateway.fetch(stripeEvent("evt_late_success", "payment_intent.succeeded", {
+      id: quote.paymentIntentId, amount: 3300, currency: "usd",
+    }));
+    assert.equal(lateSuccess.status, 200);
+    const order = (await gateway.ordersRepo.getOrder(orderId))?.order;
+    assert.equal(order?.paymentStatus, "DISPUTED");
+    assert.equal(order?.paymentTransactionId, quote.paymentIntentId);
+    const events = await gateway.rpcClient.outbox.listPending();
+    assert.equal(events.filter((event) => event.eventType === "payment.refunded").length, 1);
+    assert.equal(events.filter((event) => event.eventType === "payment.disputed").length, 1);
+  } finally {
+    await pg.close();
+  }
+});
+
+async function seedCheckoutCatalog(pg: OfflinePgPool) {
+  const channelId = "00000000-0000-4000-8000-000000000001";
+  const typeId = "00000000-0000-4000-8000-000000000002";
+  const productId = "00000000-0000-4000-8000-000000000003";
+  await pg.query(`INSERT INTO channels (id, slug, name, currency_code, default_country)
+                  VALUES ($1, 'us-retail', 'Fixture retail', 'USD', 'US')`, [channelId]);
+  await pg.query(`INSERT INTO product_types (id, slug, name) VALUES ($1, 'fixture', 'Fixture')`, [typeId]);
+  await pg.query(`INSERT INTO products (id, product_type_id, slug, name)
+                  VALUES ($1, $2, 'fixture-product', 'Fixture product')`, [productId, typeId]);
+  await pg.query(`INSERT INTO product_variants (id, product_id, sku, name)
+                  VALUES ($1, $2, $3, 'Fixture variant')`, [fixtureVariantId, productId, fixtureSku]);
+  await pg.query(`INSERT INTO variant_channel_listings (id, variant_id, channel_id, is_published, price_amount)
+                  VALUES ('00000000-0000-4000-8000-000000000005', $1, $2, true, 1250)`, [fixtureVariantId, channelId]);
+}
+
+async function buyerCart(gateway: ReturnType<typeof createProductionNodeListener>["gateway"], email: string) {
+  const registered = await gateway.fetch(post("/rpc/customers.register", { email, password: "fixture password", fullName: "Fixture buyer" }));
+  assert.equal(registered.status, 200);
+  const { data } = await registered.json() as { data: { sessionToken: string } };
+  const headers = { authorization: `Bearer ${data.sessionToken}` };
+  const created = await gateway.fetch(post("/rpc/carts.createOrGet", {
+    channelSlug: "us-retail", currencyCode: "EUR", shippingBaseAmount: "1", taxMode: "TAX_INCLUSIVE",
+  }, headers));
+  assert.equal(created.status, 200);
+  const { data: { cartId } } = await created.json() as { data: { cartId: string } };
+  assert.equal((await gateway.fetch(post("/rpc/carts.upsertLine", {
+    cartId, variantId: fixtureVariantId, sku: "untrusted-alias", quantity: 2, baseUnitPrice: "1", taxRateBps: 0,
+  }, headers))).status, 200);
+  return { headers, cartId };
+}
+
+it("requires durable storage for production checkout using the default Stripe transport", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: {
+      customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+      checkoutPolicy: fixtureCheckoutPolicy,
+    }, stripe: { stripeSecretKey: "sk_test_disabled_checkout_fixture" } });
+    const buyer = await buyerCart(gateway, "ephemeral-payer@example.test");
+    const attempt = await gateway.fetch(post("/rpc/payments.createIntent", {
+      cartId: buyer.cartId, idempotencyKey: "ephemeral-1",
+    }, buyer.headers));
+    assert.equal(attempt.status, 503);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("uses the published variant price and configured tax and freight for a production payment", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: {
+      customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+      checkoutPolicy: fixtureCheckoutPolicy,
+    }, stripe: {
+      stripeSecretKey: "sk_test_settlement_fixture",
+      fetchImpl: async (_url, init) => {
+        const form = new URLSearchParams(String(init?.body));
+        assert.equal(form.get("amount"), "3300");
+        assert.equal(form.get("currency"), "usd");
+        assert.equal(form.get("capture_method"), "manual");
+        assert.equal(form.has("payment_method"), false);
+        return Response.json({ id: "pi_fixture_priced", client_secret: "pi_fixture_priced_secret", status: "requires_payment_method", amount: 3300, currency: "usd", capture_method: "manual" });
+      },
+    } });
+    await gateway.ready();
+    await seedCheckoutCatalog(pg);
+    const buyer = await buyerCart(gateway, "payer@example.test");
+    const other = await buyerCart(gateway, "other-payer@example.test");
+    const intent = { cartId: buyer.cartId, idempotencyKey: "retry-1", amount: "1", currencyCode: "EUR" };
+    assert.equal((await gateway.fetch(post("/rpc/payments.createIntent", intent))).status, 401);
+    assert.equal((await gateway.fetch(post("/rpc/payments.createIntent", intent, other.headers))).status, 404);
+    const response = await gateway.fetch(post("/rpc/payments.createIntent", intent, buyer.headers));
+    assert.equal(response.status, 200);
+    const { data: quote } = await response.json() as { data: { checkoutId: string; paymentIntentId: string; amount: string; currencyCode: string } };
+    assert.equal(quote.amount, "3300");
+    assert.equal(quote.currencyCode, "USD");
+    await pg.query("UPDATE variant_channel_listings SET is_published = false WHERE variant_id = $1", [fixtureVariantId]);
+    const repeated = await gateway.fetch(post("/rpc/payments.createIntent", intent, buyer.headers));
+    assert.equal(repeated.status, 200);
+    assert.deepEqual((await repeated.json() as { data: unknown }).data, quote);
+    assert.equal((await gateway.fetch(post("/rpc/payments.createIntent", {
+      ...intent, idempotencyKey: "new-quote",
+    }, buyer.headers))).status, 422);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("enforces RBAC permissions on production rbac.* inspection and role mutation RPCs", async () => {
+  const pg = new OfflinePgPool();
+  const adminSessionSecret = "isolated-admin-session-secret-for-rbac-rpc";
+  const password = "test-only super admin password";
+  try {
+    await runMigrations(pg);
+    const auth = new PgAdminAuthRbacService(pg, { signingSecret: adminSessionSecret });
+    await auth.createOrUpdateRole({
+      roleSlug: "SUPER_ADMIN",
+      displayName: "Super Admin",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    await auth.createOrUpdateRole({
+      roleSlug: "FINANCE_AUDITOR",
+      displayName: "Finance Auditor",
+      permissions: ROLE_PERMISSION_MATRIX.FINANCE_AUDITOR,
+    });
+    const superAdmin = await auth.createAdminUser({
+      email: "root@example.test",
+      displayName: "Root Admin",
+      roleSlug: "SUPER_ADMIN",
+      passwordPlain: password,
+    });
+    const auditor = await auth.createAdminUser({
+      email: "audit@example.test",
+      displayName: "Auditor",
+      roleSlug: "FINANCE_AUDITOR",
+      passwordPlain: password,
+    });
+
+    const { gateway } = createProductionNodeListener({ pgPool: pg, access: { adminSessionSecret } });
+
+    const auditorLogin = await gateway.fetch(post("/api/admin/login", { email: auditor.email, password }));
+    const auditorToken = ((await auditorLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const auditorHeaders = { authorization: `Bearer ${auditorToken}` };
+
+    assert.equal((await gateway.fetch(post("/rpc/rbac.listRoles", {}, auditorHeaders))).status, 200);
+    assert.equal((await gateway.fetch(post("/rpc/rbac.listAuditLogs", { limit: 10 }, auditorHeaders))).status, 200);
+    assert.equal(
+      (await gateway.fetch(post("/rpc/rbac.upsertRole", {
+        roleSlug: "CATALOG_EDITOR",
+        displayName: "Catalog Editor",
+        permissions: ["cockpit:read"],
+      }, auditorHeaders))).status,
+      403
+    );
+
+    const superLogin = await gateway.fetch(post("/api/admin/login", { email: superAdmin.email, password }));
+    const superToken = ((await superLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const superHeaders = { authorization: `Bearer ${superToken}` };
+
+    const upsertRes = await gateway.fetch(post("/rpc/rbac.upsertRole", {
+      roleSlug: "CATALOG_EDITOR",
+      displayName: "Catalog Editor",
+      description: "Manages PIM and catalog listings",
+      permissions: ["cockpit:read", "configurator:deploy_dag"],
+    }, superHeaders));
+    assert.equal(upsertRes.status, 200);
+    const rolesRes = await gateway.fetch(post("/rpc/rbac.listRoles", {}, superHeaders));
+    assert.equal(rolesRes.status, 200);
+    const rolesBody = (await rolesRes.json()) as { data: { roleSlug: string }[] };
+    assert.ok(rolesBody.data.some((r) => r.roleSlug === "CATALOG_EDITOR"));
+
+    assert.equal(
+      (await gateway.fetch(post("/rpc/inventory.adjustSlot", {
+        warehouseId: "WH-PROD-1",
+        variantId: "SKU-PROD-1",
+        quantityOnHand: 25,
+      }, auditorHeaders))).status,
+      403
+    );
+    const adjustRes = await gateway.fetch(post("/rpc/inventory.adjustSlot", {
+      warehouseId: "WH-PROD-1",
+      variantId: "SKU-PROD-1",
+      quantityOnHand: 25,
+    }, superHeaders));
+    assert.equal(adjustRes.status, 200);
+    assert.equal(((await adjustRes.json()) as { data: { quantityOnHand: number } }).data.quantityOnHand, 25);
+    assert.equal(
+      (await gateway.fetch(post("/rpc/inventory.adjustSlot", {
+        warehouseId: "WH-PROD-1",
+        variantId: "SKU-PROD-1",
+        quantityOnHand: -1,
+      }, superHeaders))).status,
+      400
+    );
+  } finally {
+    await pg.close();
+  }
+});
+
+it("scopes customer profile/order history and rejects forged client voucher discounts in production", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        customerSessionSecret: "isolated-customer-session-secret-for-orders-scope",
+      },
+    });
+    await gateway.ready();
+
+    const buyerReg = await gateway.fetch(post("/rpc/customers.register", {
+      email: "orders-buyer@example.test",
+      password: "fixture password",
+      fullName: "Orders Buyer",
+    }));
+    const otherReg = await gateway.fetch(post("/rpc/customers.register", {
+      email: "orders-other@example.test",
+      password: "fixture password",
+      fullName: "Orders Other",
+    }));
+    const buyer = ((await buyerReg.json()) as { data: { customer: { customerId: string }; sessionToken: string } }).data;
+    const other = ((await otherReg.json()) as { data: { customer: { customerId: string }; sessionToken: string } }).data;
+    const buyerHeaders = { authorization: `Bearer ${buyer.sessionToken}` };
+    const otherHeaders = { authorization: `Bearer ${other.sessionToken}` };
+
+    const meRes = await gateway.fetch(post("/rpc/customers.me", {}, buyerHeaders));
+    assert.equal(meRes.status, 200);
+    assert.equal(((await meRes.json()) as { data: { customerId: string } }).data.customerId, buyer.customer.customerId);
+    assert.equal((await gateway.fetch(post("/rpc/customers.me", { customerId: other.customer.customerId }, buyerHeaders))).status, 403);
+
+    await gateway.ordersRepo.upsertOrder({
+      orderId: "ord_cust_scope_1",
+      checkoutId: "chk_cust_scope_1",
+      customerId: buyer.customer.customerId,
+      channelSlug: "us-retail",
+      currencyCode: "USD",
+      paymentStatus: "CAPTURED",
+      fulfillmentStatus: "UNFULFILLED",
+      paymentTransactionId: "pi_cust_scope_1",
+      paymentCapturedAmount: 5000n,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      shipments: [],
+      pricing: {
+        currencyCode: "USD",
+        taxMode: "TAX_EXCLUSIVE",
+        lines: [],
+        subtotalNetAmount: 5000n,
+        totalDiscountAmount: 0n,
+        shippingNetAmount: 0n,
+        shippingTaxAmount: 0n,
+        shippingGrossAmount: 0n,
+        totalTaxAmount: 0n,
+        totalGrossAmount: 5000n,
+        appliedDiscounts: [],
+        suppressedDiscounts: [],
+      },
+    });
+
+    const listRes = await gateway.fetch(post("/rpc/customers.listOrders", { limit: 10 }, buyerHeaders));
+    assert.equal(listRes.status, 200);
+    assert.equal(((await listRes.json()) as { data: { items: unknown[] } }).data.items.length, 1);
+    assert.equal((await gateway.fetch(post("/rpc/customers.getOrder", { orderId: "ord_cust_scope_1" }, buyerHeaders))).status, 200);
+    assert.equal((await gateway.fetch(post("/rpc/customers.getOrder", { orderId: "ord_cust_scope_1" }, otherHeaders))).status, 404);
+
+    const cartRes = await gateway.fetch(post("/rpc/carts.createOrGet", { channelSlug: "us-retail" }, buyerHeaders));
+    const { cartId } = ((await cartRes.json()) as { data: { cartId: string } }).data;
+    const forgedVoucher = await gateway.fetch(post("/rpc/carts.applyVoucher", {
+      cartId,
+      voucherCode: "FREE-MONEY",
+      discount: { value: { type: "FIXED", amount: "99999" } },
+    }, buyerHeaders));
+    assert.equal(forgedVoucher.status, 422);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("enforces RBAC on production orders.fulfill and orders.cancel and executes full lifecycle", async () => {
+  const pg = new OfflinePgPool();
+  const adminSessionSecret = "isolated-admin-session-secret-for-fulfill-cancel";
+  const password = "test-only ops admin password";
+  try {
+    await runMigrations(pg);
+    const auth = new PgAdminAuthRbacService(pg, { signingSecret: adminSessionSecret });
+    await auth.createOrUpdateRole({
+      roleSlug: "MERCHANT_OPS",
+      displayName: "Merchant Ops",
+      permissions: ROLE_PERMISSION_MATRIX.MERCHANT_OPS,
+    });
+    await auth.createOrUpdateRole({
+      roleSlug: "FINANCE_AUDITOR",
+      displayName: "Finance Auditor",
+      permissions: ROLE_PERMISSION_MATRIX.FINANCE_AUDITOR,
+    });
+    const ops = await auth.createAdminUser({
+      email: "ops-fulfill@example.test",
+      displayName: "Ops Manager",
+      roleSlug: "MERCHANT_OPS",
+      passwordPlain: password,
+    });
+    const auditor = await auth.createAdminUser({
+      email: "audit-fulfill@example.test",
+      displayName: "Auditor",
+      roleSlug: "FINANCE_AUDITOR",
+      passwordPlain: password,
+    });
+
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: { adminSessionSecret },
+    });
+    await gateway.ready();
+
+    await gateway.inventoryService.upsertExternalSlots([
+      {
+        warehouseId: "WH-FUL-1",
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        variantId: "SKU-FUL-1",
+        quantityOnHand: 10,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+    ]);
+
+    const checkoutA = await gateway.rpcClient.checkout.complete({
+      idempotencyKey: "prod-ful-chk-a",
+      input: {
+        checkoutId: "chk_prod_ful_a",
+        channelSlug: "us-retail",
+        stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+        allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+        paymentToken: "pm_card_visa",
+        cart: {
+          currencyCode: "USD",
+          taxMode: "TAX_EXCLUSIVE",
+          shippingBaseAmount: 0n,
+          shippingTaxRateBps: 0,
+          lines: [{ lineId: "L1", variantId: "SKU-FUL-1", quantity: 2, baseUnitPrice: 5000n, taxRateBps: 0 }],
+        },
+      },
+    });
+    const checkoutB = await gateway.rpcClient.checkout.complete({
+      idempotencyKey: "prod-ful-chk-b",
+      input: {
+        checkoutId: "chk_prod_ful_b",
+        channelSlug: "us-retail",
+        stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+        allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+        paymentToken: "pm_card_visa",
+        cart: {
+          currencyCode: "USD",
+          taxMode: "TAX_EXCLUSIVE",
+          shippingBaseAmount: 0n,
+          shippingTaxRateBps: 0,
+          lines: [{ lineId: "L1", variantId: "SKU-FUL-1", quantity: 3, baseUnitPrice: 5000n, taxRateBps: 0 }],
+        },
+      },
+    });
+    const orderA = checkoutA.output!.orderId;
+    const orderB = checkoutB.output!.orderId;
+
+    const auditorLogin = await gateway.fetch(post("/api/admin/login", { email: auditor.email, password }));
+    const auditorToken = ((await auditorLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const auditorHeaders = { authorization: `Bearer ${auditorToken}` };
+
+    assert.equal(
+      (await gateway.fetch(post("/rpc/orders.fulfill", { idempotencyKey: "f-deny", input: { orderId: orderA } }, auditorHeaders))).status,
+      403
+    );
+    assert.equal(
+      (await gateway.fetch(post("/rpc/orders.cancel", { idempotencyKey: "c-deny", input: { orderId: orderB } }, auditorHeaders))).status,
+      403
+    );
+
+    const opsLogin = await gateway.fetch(post("/api/admin/login", { email: ops.email, password }));
+    const opsToken = ((await opsLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const opsHeaders = { authorization: `Bearer ${opsToken}` };
+
+    const fulfillRes = await gateway.fetch(post("/rpc/orders.fulfill", {
+      idempotencyKey: "f-allow-a",
+      input: { orderId: orderA, carrier: "FedEx", trackingNumber: "FX-123" },
+    }, opsHeaders));
+    assert.equal(fulfillRes.status, 200);
+    assert.equal(((await fulfillRes.json()) as { data: { status: string } }).data.status, "COMPLETED");
+
+    const cancelRes = await gateway.fetch(post("/rpc/orders.cancel", {
+      idempotencyKey: "c-allow-b",
+      input: { orderId: orderB, reason: "Out of SLA" },
+    }, opsHeaders));
+    assert.equal(cancelRes.status, 200);
+    const cancelData = ((await cancelRes.json()) as { data: { status: string; output: { releasedStockUnits: number } } }).data;
+    assert.equal(cancelData.status, "COMPLETED");
+    assert.equal(cancelData.output.releasedStockUnits, 3);
+
+    const slot = await gateway.inventoryService.getSlot("WH-FUL-1", "SKU-FUL-1");
+    assert.equal(slot?.quantityOnHand, 8);
+    assert.equal(slot?.quantityAllocated, 0);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("exposes active channels publicly while enforcing RBAC on channels.upsert and custom pim.sync", async () => {
+  const pg = new OfflinePgPool();
+  const adminSessionSecret = "isolated-admin-session-secret-for-channels-pim";
+  const password = "test-only super admin password";
+  try {
+    await runMigrations(pg);
+    const auth = new PgAdminAuthRbacService(pg, { signingSecret: adminSessionSecret });
+    await auth.createOrUpdateRole({
+      roleSlug: "SUPER_ADMIN",
+      displayName: "Super Admin",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    await auth.createOrUpdateRole({
+      roleSlug: "MERCHANT_OPS",
+      displayName: "Merchant Ops",
+      permissions: ROLE_PERMISSION_MATRIX.MERCHANT_OPS,
+    });
+    const superAdmin = await auth.createAdminUser({
+      email: "super-ch@example.test",
+      displayName: "Super Admin",
+      roleSlug: "SUPER_ADMIN",
+      passwordPlain: password,
+    });
+    const ops = await auth.createAdminUser({
+      email: "ops-ch@example.test",
+      displayName: "Ops",
+      roleSlug: "MERCHANT_OPS",
+      passwordPlain: password,
+    });
+
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: { adminSessionSecret },
+    });
+
+    assert.equal((await gateway.fetch(post("/rpc/channels.upsert", {
+      slug: "uk-retail", name: "UK Retail", currencyCode: "GBP", defaultCountry: "GB",
+    }))).status, 401);
+
+    const opsLogin = await gateway.fetch(post("/api/admin/login", { email: ops.email, password }));
+    const opsToken = ((await opsLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    assert.equal((await gateway.fetch(post("/rpc/channels.upsert", {
+      slug: "uk-retail", name: "UK Retail", currencyCode: "GBP", defaultCountry: "GB",
+    }, { authorization: `Bearer ${opsToken}` }))).status, 403);
+
+    const superLogin = await gateway.fetch(post("/api/admin/login", { email: superAdmin.email, password }));
+    const superToken = ((await superLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const superHeaders = { authorization: `Bearer ${superToken}` };
+
+    const upsertActive = await gateway.fetch(post("/rpc/channels.upsert", {
+      slug: "uk-retail", name: "UK Retail", currencyCode: "GBP", defaultCountry: "GB", isActive: true,
+    }, superHeaders));
+    assert.equal(upsertActive.status, 200);
+    await gateway.fetch(post("/rpc/channels.upsert", {
+      slug: "staging-hidden", name: "Hidden", currencyCode: "USD", defaultCountry: "US", isActive: false,
+    }, superHeaders));
+
+    const publicChannels = await gateway.fetch(post("/rpc/channels.list", { includeInactive: true }));
+    assert.equal(publicChannels.status, 200);
+    const chList = ((await publicChannels.json()) as { data: { slug: string }[] }).data;
+    assert.ok(chList.some((c) => c.slug === "uk-retail"));
+    assert.equal(chList.some((c) => c.slug === "staging-hidden"), false);
+
+    const customPimRes = await gateway.fetch(post("/rpc/pim.sync", {
+      payload: { ...SAMPLE_AKENEO_PIM_EXPORT, exportId: "exp_prod_custom_01" },
+    }, superHeaders));
+    assert.equal(customPimRes.status, 200);
+    const customPimData = ((await customPimRes.json()) as { data: { ok: boolean } }).data;
+    assert.equal(customPimData.ok, true);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("serves production storefront publicly, gates /metrics & SSE behind RBAC, and resolves server-side vouchers", async () => {
+  const pg = new OfflinePgPool();
+  const adminSessionSecret = "isolated-admin-session-secret-for-telemetry-vouchers";
+  const customerSessionSecret = "isolated-customer-session-secret-for-vouchers";
+  const password = "test-only super admin password";
+  try {
+    await runMigrations(pg);
+    const auth = new PgAdminAuthRbacService(pg, { signingSecret: adminSessionSecret });
+    await auth.createOrUpdateRole({
+      roleSlug: "SUPER_ADMIN",
+      displayName: "Super Admin",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    await auth.createOrUpdateRole({
+      roleSlug: "FINANCE_AUDITOR",
+      displayName: "Finance Auditor",
+      permissions: ROLE_PERMISSION_MATRIX.FINANCE_AUDITOR,
+    });
+    const superAdmin = await auth.createAdminUser({
+      email: "super-obs@example.test",
+      displayName: "Super Obs",
+      roleSlug: "SUPER_ADMIN",
+      passwordPlain: password,
+    });
+    const auditor = await auth.createAdminUser({
+      email: "audit-obs@example.test",
+      displayName: "Audit Obs",
+      roleSlug: "FINANCE_AUDITOR",
+      passwordPlain: password,
+    });
+
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: { adminSessionSecret, customerSessionSecret },
+    });
+
+    // Public Production Storefront (GET /)
+    const storefrontRes = await gateway.fetch(new Request("http://localhost/"));
+    assert.equal(storefrontRes.status, 200);
+    const storefrontHtml = await storefrontRes.text();
+    assert.match(storefrontHtml, /\/rpc\/payments\.createIntent/);
+    assert.equal(storefrontHtml.includes("/api/demo/"), false);
+
+    // /metrics and /api/admin/events must deny unauthenticated requests
+    assert.equal((await gateway.fetch(new Request("http://localhost/metrics"))).status, 401);
+    assert.equal((await gateway.fetch(new Request("http://localhost/api/admin/events"))).status, 401);
+
+    const auditorLogin = await gateway.fetch(post("/api/admin/login", { email: auditor.email, password }));
+    const auditorToken = ((await auditorLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const auditorHeaders = { authorization: `Bearer ${auditorToken}` };
+
+    assert.equal(
+      (await gateway.fetch(post("/rpc/discounts.upsertVoucher", {
+        code: "SAVE20",
+        discountType: "PERCENTAGE",
+        discountValue: "2000",
+      }, auditorHeaders))).status,
+      403
+    );
+
+    const superLogin = await gateway.fetch(post("/api/admin/login", { email: superAdmin.email, password }));
+    const superToken = ((await superLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const superHeaders = { authorization: `Bearer ${superToken}` };
+
+    const upsertVoucherRes = await gateway.fetch(post("/rpc/discounts.upsertVoucher", {
+      code: "SAVE20",
+      discountType: "PERCENTAGE",
+      discountValue: "2000",
+      channelSlug: "us-retail",
+      minOrderAmount: "1000",
+      usageLimit: 10,
+      isActive: true,
+    }, superHeaders));
+    assert.equal(upsertVoucherRes.status, 200);
+
+    // Customer applies server-side voucherCode (without forged client discount payload)
+    const buyer = await buyerCart(gateway, "voucher-buyer@example.test");
+    const applyRes = await gateway.fetch(post("/rpc/carts.applyVoucher", {
+      cartId: buyer.cartId,
+      voucherCode: "SAVE20",
+    }, buyer.headers));
+    assert.equal(applyRes.status, 200);
+    const appliedCart = ((await applyRes.json()) as { data: { voucherCode: string } }).data;
+    assert.equal(appliedCart.voucherCode, "SAVE20");
+
+    // /metrics returns Prometheus text metrics for authorized admin
+    const metricsRes = await gateway.fetch(new Request("http://localhost/metrics", { headers: auditorHeaders }));
+    assert.equal(metricsRes.status, 200);
+    const metricsText = await metricsRes.text();
+    assert.match(metricsText, /super_commerce_http_requests_total/);
+    assert.match(metricsText, /super_commerce_rpc_calls_total/);
+
+    // /api/admin/events streams SSE frames and cleans up on abort
+    const ac = new AbortController();
+    const sseRes = await gateway.fetch(
+      new Request("http://localhost/api/admin/events", { headers: auditorHeaders, signal: ac.signal })
+    );
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+    gateway.adminSseBus.publish({ type: "test.ping", channel: "us-retail", summary: "ok" });
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const chunk1 = decoder.decode((await reader.read()).value);
+    const chunk2 = decoder.decode((await reader.read()).value);
+    assert.match(chunk1 + chunk2, /event: rpc\.discounts\.upsertVoucher/);
+    assert.match(chunk1 + chunk2, /event: test\.ping/);
+    ac.abort();
+    await reader.cancel();
+  } finally {
+    await pg.close();
+  }
+});
+
+it("applies server-verified vouchers in production checkout and enforces usage_limit before Stripe capture", async () => {
+  const pg = new OfflinePgPool();
+  const capturedIntents: string[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/v1/payment_intents" && init?.method === "POST") {
+      const form = new URLSearchParams(String(init.body));
+      const idx = form.get("metadata[checkoutId]")?.slice(-4) ?? "x";
+      const piId = `pi_voucher_${idx}`;
+      return Response.json({
+        id: piId,
+        amount: Number(form.get("amount")),
+        currency: "usd",
+        capture_method: "manual",
+        status: "requires_payment_method",
+        amount_capturable: 0,
+        amount_received: 0,
+        client_secret: `${piId}_secret`,
+      });
+    }
+    const getMatch = /^\/v1\/payment_intents\/([^/]+)$/.exec(path);
+    if (getMatch && init?.method === "GET") {
+      const piId = getMatch[1]!;
+      const isCaptured = capturedIntents.includes(piId);
+      return Response.json({
+        id: piId,
+        amount: 2750,
+        currency: "usd",
+        capture_method: "manual",
+        status: isCaptured ? "succeeded" : "requires_capture",
+        amount_capturable: isCaptured ? 0 : 2750,
+        amount_received: isCaptured ? 2750 : 0,
+        latest_charge: isCaptured
+          ? {
+              payment_intent: piId,
+              captured: true,
+              paid: true,
+              disputed: false,
+              currency: "usd",
+              amount_captured: 2750,
+              amount_refunded: 0,
+            }
+          : null,
+      });
+    }
+    const capMatch = /^\/v1\/payment_intents\/([^/]+)\/capture$/.exec(path);
+    if (capMatch && init?.method === "POST") {
+      const piId = capMatch[1]!;
+      capturedIntents.push(piId);
+      return Response.json({ id: piId, status: "succeeded" });
+    }
+    throw new Error(`Unexpected Stripe call: ${path}`);
+  };
+
+  try {
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      stripe: { stripeSecretKey: "sk_test_voucher_settlement", fetchImpl },
+      access: {
+        customerSessionSecret: "isolated-customer-session-secret-for-voucher-checkout",
+        checkoutPolicy: fixtureCheckoutPolicy,
+      },
+    });
+    await gateway.ready();
+    await seedCheckoutCatalog(pg);
+    await gateway.inventoryService.upsertExternalSlots([
+      {
+        warehouseId: "wh-voucher",
+        variantId: fixtureSku,
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        quantityOnHand: 10,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+    ]);
+
+    await gateway.discountsService.upsertVoucher({
+      code: "SAVE20",
+      discountType: "PERCENTAGE",
+      discountValue: 2_000n,
+      channelSlug: "us-retail",
+      minOrderAmount: 1_000n,
+      usageLimit: 1,
+      isActive: true,
+    });
+
+    const buyer1 = await buyerCart(gateway, "v-buyer1@example.test");
+    const buyer2 = await buyerCart(gateway, "v-buyer2@example.test");
+    assert.equal(
+      (await gateway.fetch(post("/rpc/carts.applyVoucher", { cartId: buyer1.cartId, voucherCode: "SAVE20" }, buyer1.headers))).status,
+      200
+    );
+    assert.equal(
+      (await gateway.fetch(post("/rpc/carts.applyVoucher", { cartId: buyer2.cartId, voucherCode: "SAVE20" }, buyer2.headers))).status,
+      200
+    );
+
+    const intent1Res = await gateway.fetch(
+      post("/rpc/payments.createIntent", { cartId: buyer1.cartId, idempotencyKey: "v-quote-1" }, buyer1.headers)
+    );
+    const intent2Res = await gateway.fetch(
+      post("/rpc/payments.createIntent", { cartId: buyer2.cartId, idempotencyKey: "v-quote-2" }, buyer2.headers)
+    );
+    assert.equal(intent1Res.status, 200);
+    assert.equal(intent2Res.status, 200);
+
+    const quote1 = ((await intent1Res.json()) as { data: FixtureQuote & { voucherCode?: string } }).data;
+    const quote2 = ((await intent2Res.json()) as { data: FixtureQuote & { voucherCode?: string } }).data;
+    // 2500 - 20% (500) = 2000 net + 500 shipping = 2500 net + 10% tax (250) = 2750 gross
+    assert.equal(quote1.amount, "2750");
+    assert.equal(quote1.voucherCode, "SAVE20");
+    assert.equal(quote2.amount, "2750");
+
+    // Buyer 1 settles first: succeeds, records balanced ledger, consumes usage_limit=1
+    const complete1 = await gateway.fetch(
+      post("/rpc/checkout.complete", { checkoutId: quote1.checkoutId, paymentIntentId: quote1.paymentIntentId }, buyer1.headers)
+    );
+    assert.equal(complete1.status, 200);
+    assert.equal(capturedIntents.length, 1);
+
+    const voucherAfter = await gateway.discountsService.getVoucher("SAVE20");
+    assert.equal(voucherAfter?.usedCount, 1);
+    const trialBalance = await gateway.subledger.getTrialBalance("USD");
+    assert.equal(trialBalance.isBalanced, true);
+    assert.equal(trialBalance.grandTotalDebits, 2_750n);
+
+    // Buyer 2 attempts completion: rejected at prepare() with 409 BEFORE capturing Buyer 2's card
+    const complete2 = await gateway.fetch(
+      post("/rpc/checkout.complete", { checkoutId: quote2.checkoutId, paymentIntentId: quote2.paymentIntentId }, buyer2.headers)
+    );
+    assert.equal(complete2.status, 409);
+    assert.equal(capturedIntents.length, 1);
+  } finally {
+    await pg.close();
+  }
+});

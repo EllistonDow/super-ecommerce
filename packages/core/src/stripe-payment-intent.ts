@@ -103,21 +103,21 @@ export class PgStripePaymentIntentService {
 
   private async callStripeFormApi(params: {
     path: string;
-    idempotencyKey: string;
-    formFields: Record<string, string>;
+    idempotencyKey?: string;
+    formFields?: Record<string, string>;
   }): Promise<Record<string, unknown>> {
     if (!this.stripeSecretKey) {
       throw new Error("STRIPE_SECRET_KEY is not configured");
     }
-    const body = new URLSearchParams(params.formFields).toString();
+    const body = params.formFields ? new URLSearchParams(params.formFields).toString() : undefined;
+    const headers = new Headers({ authorization: `Bearer ${this.stripeSecretKey}` });
+    if (body !== undefined) headers.set("content-type", "application/x-www-form-urlencoded");
+    if (params.idempotencyKey) headers.set("idempotency-key", params.idempotencyKey);
     const res = await this.fetchImpl(`${this.stripeApiBaseUrl}${params.path}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${this.stripeSecretKey}`,
-        "content-type": "application/x-www-form-urlencoded",
-        "idempotency-key": params.idempotencyKey,
-      },
+      method: body === undefined ? "GET" : "POST",
+      headers,
       body,
+      signal: AbortSignal.timeout(10_000),
     });
     const json = (await res.json()) as Record<string, unknown>;
     if (!res.ok) {
@@ -128,6 +128,34 @@ export class PgStripePaymentIntentService {
       );
     }
     return json;
+  }
+
+  /** Read the provider, not the simulator or a local cached status, for checkout settlement. */
+  async readCheckoutPayment(paymentIntentId: string) {
+    const raw = await this.callStripeFormApi({
+      path: `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand%5B%5D=latest_charge`,
+    });
+    if (raw["id"] !== paymentIntentId) throw new Error("Stripe returned a different payment intent");
+    const money = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : undefined;
+    const charge = raw["latest_charge"] as Record<string, unknown> | null | undefined;
+    const amount = money(raw["amount"]);
+    const currency = raw["currency"];
+    const matchingCharge = charge?.["payment_intent"] === paymentIntentId && charge["paid"] === true &&
+      charge["captured"] === true && charge["disputed"] === false && charge["currency"] === currency &&
+      money(charge["amount_captured"]) === amount && money(charge["amount_refunded"]) === 0n;
+    return {
+      status: raw["status"], captureMethod: raw["capture_method"], amount,
+      currencyCode: typeof currency === "string" ? currency.toUpperCase() : undefined,
+      capturable: money(raw["amount_capturable"]), received: money(raw["amount_received"]), matchingCharge,
+    };
+  }
+
+  async captureCheckoutPayment(paymentIntentId: string, amount: MinorUnits): Promise<void> {
+    await this.callStripeFormApi({
+      path: `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}/capture`,
+      idempotencyKey: `production-capture:${paymentIntentId}`,
+      formFields: { amount_to_capture: amount.toString() },
+    });
   }
 
   async createPaymentIntent(
@@ -231,7 +259,7 @@ export class PgStripePaymentIntentService {
          $6, $7, $8, $9, $10,
          0, $11, $12, $13, $14,
          $15, $16, $17::jsonb, $18::timestamptz, $18::timestamptz
-       )`,
+       ) ON CONFLICT DO NOTHING`,
       [
         paymentIntentId,
         input.idempotencyKey,
@@ -254,7 +282,9 @@ export class PgStripePaymentIntentService {
       ]
     );
 
-    return (await this.getPaymentIntent(paymentIntentId))!;
+    const saved = await this.getByIdempotencyKey(input.idempotencyKey);
+    if (!saved) throw new Error("PaymentIntent was not persisted for this idempotency key");
+    return saved;
   }
 
   /**

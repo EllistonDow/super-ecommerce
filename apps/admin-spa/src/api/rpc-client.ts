@@ -200,6 +200,16 @@ export interface InventorySlotDto {
   readonly quantityAllocated: number;
 }
 
+export interface InventoryReservationDto {
+  readonly reservationId: string;
+  readonly holderId: string;
+  readonly warehouseId: string;
+  readonly variantId: string;
+  readonly quantity: number;
+  readonly status: string;
+  readonly expiresAt: string;
+}
+
 export interface OutboxEventDto {
   readonly id: string;
   readonly eventType: string;
@@ -276,6 +286,115 @@ export interface PimSyncStatusDto {
   readonly materializedProjections: readonly PimMaterializedCatalogProjectionDto[];
 }
 
+export interface B2bCompanyDto {
+  readonly companyId: string;
+  readonly name: string;
+  readonly taxId: string;
+  readonly taxExemptVerified: boolean;
+  readonly paymentTerms: string;
+  readonly currencyCode: string;
+  readonly creditLimit: string;
+  readonly creditUsed: string;
+  readonly creditReserved: string;
+  readonly contractDiscountBps: number;
+}
+
+export interface B2bPurchaseOrderDto {
+  readonly poId: string;
+  readonly poNumber: string;
+  readonly companyId: string;
+  readonly companyName: string;
+  readonly costCenterName: string;
+  readonly buyerName: string;
+  readonly buyerRole: string;
+  readonly approverName?: string;
+  readonly orderId?: string;
+  readonly channelSlug: string;
+  readonly status: string;
+  readonly approvalReasons: readonly string[];
+  readonly netTermsDueDays: number;
+  readonly pricing: {
+    readonly currencyCode: string;
+    readonly totalGrossAmount: string;
+  };
+  readonly reservationExpiresAt?: string;
+  readonly createdAt: string;
+}
+
+export interface CustomerSummaryDto {
+  readonly customerId: string;
+  readonly email: string;
+  readonly fullName: string;
+  readonly defaultChannelSlug: string;
+  readonly currencyCode: string;
+  readonly storeCreditBalance: string;
+  readonly createdAt: string;
+}
+
+export interface AdminRoleDto {
+  readonly roleSlug: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly permissions: readonly string[];
+  readonly isSystem: boolean;
+  readonly updatedAt: string;
+}
+
+export interface AdminUserDto {
+  readonly adminId: string;
+  readonly email: string;
+  readonly displayName: string;
+  readonly roleSlug: string;
+  readonly isActive: boolean;
+  readonly permissions: readonly string[];
+}
+
+export interface AdminAuditLogDto {
+  readonly id: string;
+  readonly actorEmail: string;
+  readonly action: string;
+  readonly targetType: string;
+  readonly targetId: string;
+  readonly details: Record<string, unknown>;
+  readonly createdAt: string;
+}
+
+export interface ChannelConfigDto {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly currencyCode: string;
+  readonly defaultCountry: string;
+  readonly taxInclusionMode: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
+  readonly stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
+  readonly allocationStrategy: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
+  readonly reservationTtlSeconds: number;
+  readonly isActive: boolean;
+}
+
+export interface VoucherDto {
+  readonly code: string;
+  readonly discountType: "PERCENTAGE" | "FIXED";
+  readonly discountValue: string;
+  readonly channelSlug: string | null;
+  readonly minOrderAmount: string;
+  readonly usageLimit: number | null;
+  readonly usedCount: number;
+  readonly isActive: boolean;
+  readonly updatedAt: string;
+}
+
+export interface PromotionDto {
+  readonly id: string;
+  readonly name: string;
+  readonly type: "CATALOGUE" | "ORDER";
+  readonly discountType: "PERCENTAGE" | "FIXED";
+  readonly discountValue: string;
+  readonly channelSlugs: readonly string[];
+  readonly minSubtotalAmount: string;
+  readonly isActive: boolean;
+}
+
 export function createAdminRpcClient(options?: {
   readonly baseUrl?: string;
   readonly fetchImpl?: FetchLike;
@@ -301,6 +420,11 @@ export function createAdminRpcClient(options?: {
       const res = await fetchFn(`${baseUrl}/healthz`);
       if (!res.ok) throw new Error(`Health check failed: HTTP ${res.status}`);
       return (await res.json()) as HealthProbeDto;
+    },
+    getMetricsText: async (): Promise<string> => {
+      const res = await fetchFn(`${baseUrl}/metrics`);
+      if (!res.ok) throw new Error(`Metrics fetch failed: HTTP ${res.status}`);
+      return await res.text();
     },
     ledger: {
       getTrialBalance: (currencyCode = "USD") =>
@@ -355,6 +479,29 @@ export function createAdminRpcClient(options?: {
         };
       }) =>
         callRpc<{ status: string; output?: OrderEditDto; error?: string }>("orders.edit", params),
+      fulfill: (params: {
+        idempotencyKey: string;
+        input: {
+          orderId: string;
+          trackingNumber?: string;
+          carrier?: string;
+        };
+      }) =>
+        callRpc<{ status: string; output?: { fulfillmentId: string }; error?: string }>(
+          "orders.fulfill",
+          params
+        ),
+      cancel: (params: {
+        idempotencyKey: string;
+        input: {
+          orderId: string;
+          reason?: string;
+        };
+      }) =>
+        callRpc<{ status: string; output?: { status: string; releasedStockUnits: number }; error?: string }>(
+          "orders.cancel",
+          params
+        ),
     },
     rma: {
       processReturn: (params: {
@@ -385,6 +532,17 @@ export function createAdminRpcClient(options?: {
     inventory: {
       listSlots: (limit = 50) =>
         callRpc<readonly InventorySlotDto[]>("inventory.listSlots", { limit }),
+      listReservations: (status?: string) =>
+        callRpc<readonly InventoryReservationDto[]>(
+          "inventory.listReservations",
+          status ? { status } : {}
+        ),
+      adjustSlot: (params: {
+        warehouseId: string;
+        variantId: string;
+        quantityOnHand: number;
+        priorityRank?: number;
+      }) => callRpc<InventorySlotDto>("inventory.adjustSlot", params),
       reapExpired: () =>
         callRpc<{
           stockReap: { reapedReservationCount: number; totalUnitsReleased: number };
@@ -432,17 +590,101 @@ export function createAdminRpcClient(options?: {
           audit: PimIngestionAuditEntryDto;
           materializedProjections: readonly PimMaterializedCatalogProjectionDto[];
         }>("pim.sync", { simulateFault }),
-      preview: () =>
+      ingestPayload: (payload: Record<string, unknown>) =>
+        callRpc<{
+          ok: boolean;
+          audit: PimIngestionAuditEntryDto;
+          materializedProjections: readonly PimMaterializedCatalogProjectionDto[];
+        }>("pim.sync", { payload }),
+      preview: (payload?: Record<string, unknown>) =>
         callRpc<{
           ok: boolean;
           issues: readonly string[];
           plan?: { totalChanges: number };
           durationUs: number;
-        }>("pim.preview"),
+        }>("pim.preview", payload ? { payload } : {}),
       listLogs: (limit = 10) =>
         callRpc<readonly PimIngestionAuditEntryDto[]>("pim.listLogs", { limit }),
       listProjections: () =>
         callRpc<readonly PimMaterializedCatalogProjectionDto[]>("pim.listProjections"),
+    },
+    b2b: {
+      listCompanies: () => callRpc<readonly B2bCompanyDto[]>("b2b.listCompanies"),
+      listPurchaseOrders: (limit = 30) =>
+        callRpc<readonly B2bPurchaseOrderDto[]>("b2b.listPurchaseOrders", { limit }),
+      decidePo: (params: {
+        idempotencyKey: string;
+        poId: string;
+        approverId: string;
+        decision: "APPROVE" | "REJECT";
+      }) =>
+        callRpc<{ purchaseOrder: B2bPurchaseOrderDto; order?: { orderId: string } }>(
+          "b2b.decidePo",
+          params
+        ),
+    },
+    customers: {
+      list: (limit = 50) => callRpc<readonly CustomerSummaryDto[]>("customers.list", { limit }),
+      addStoreCredit: (params: {
+        customerId: string;
+        amount: string;
+        currencyCode?: string;
+        reason: string;
+      }) => callRpc<{ balanceAfter: string }>("customers.addStoreCredit", params),
+    },
+    rbac: {
+      listRoles: () => callRpc<readonly AdminRoleDto[]>("rbac.listRoles"),
+      listUsers: () => callRpc<readonly AdminUserDto[]>("rbac.listUsers"),
+      listAuditLogs: (limit = 30) =>
+        callRpc<readonly AdminAuditLogDto[]>("rbac.listAuditLogs", { limit }),
+      upsertRole: (params: {
+        roleSlug: string;
+        displayName: string;
+        description?: string;
+        permissions: readonly string[];
+      }) => callRpc<AdminRoleDto>("rbac.upsertRole", params),
+    },
+    channels: {
+      list: (includeInactive = false) =>
+        callRpc<readonly ChannelConfigDto[]>("channels.list", { includeInactive }),
+      upsert: (params: {
+        slug: string;
+        name: string;
+        currencyCode: string;
+        defaultCountry: string;
+        taxInclusionMode?: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
+        stockAvailabilityMode?: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
+        allocationStrategy?: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
+        reservationTtlSeconds?: number;
+        isActive?: boolean;
+      }) => callRpc<ChannelConfigDto>("channels.upsert", params),
+    },
+    discounts: {
+      listVouchers: (limit = 50) =>
+        callRpc<readonly VoucherDto[]>("discounts.listVouchers", { limit }),
+      upsertVoucher: (params: {
+        code: string;
+        discountType: "PERCENTAGE" | "FIXED";
+        discountValue: string;
+        channelSlug?: string | null;
+        minOrderAmount?: string;
+        usageLimit?: number | null;
+        isActive?: boolean;
+      }) => callRpc<VoucherDto>("discounts.upsertVoucher", params),
+      toggleVoucher: (code: string) =>
+        callRpc<VoucherDto>("discounts.toggleVoucher", { code }),
+      listPromotions: (limit = 50) =>
+        callRpc<readonly PromotionDto[]>("discounts.listPromotions", { limit }),
+      upsertPromotion: (params: {
+        id: string;
+        name: string;
+        type: "CATALOGUE" | "ORDER";
+        discountType: "PERCENTAGE" | "FIXED";
+        discountValue: string;
+        channelSlugs?: readonly string[];
+        minSubtotalAmount?: string;
+        isActive?: boolean;
+      }) => callRpc<PromotionDto>("discounts.upsertPromotion", params),
     },
   };
 }

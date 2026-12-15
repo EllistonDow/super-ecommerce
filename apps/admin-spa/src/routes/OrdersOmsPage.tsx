@@ -31,6 +31,9 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const [targetQty, setTargetQty] = useState("1");
   const [targetUnitPriceMajor, setTargetUnitPriceMajor] = useState("25.00");
   const [editReason, setEditReason] = useState("Pre-fulfillment customer line modification");
+  const [carrier, setCarrier] = useState("DHL Express");
+  const [trackingNumber, setTrackingNumber] = useState("TRK-2026-0001");
+  const [cancelReason, setCancelReason] = useState("Customer requested cancellation before dispatch");
 
   const ordersQuery = useQuery({
     queryKey: ["orders", "list", searchText, cursor],
@@ -116,6 +119,60 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       setEditingOrderId(null);
       void queryClient.invalidateQueries({ queryKey: ["orders"] });
       void queryClient.invalidateQueries({ queryKey: ["ledger"] });
+    },
+    onError: (err) => {
+      setMutationBanner(`RMA failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  const fulfillMutation = useMutation({
+    mutationFn: async (orderId: string) =>
+      rpc.orders.fulfill({
+        idempotencyKey: `spa-fulfill-${orderId}-${Date.now()}`,
+        input: {
+          orderId,
+          carrier: carrier.trim() || undefined,
+          trackingNumber: trackingNumber.trim() || undefined,
+        },
+      }),
+    onSuccess: (res) => {
+      setMutationBanner(
+        res.status === "COMPLETED" && res.output
+          ? `Fulfillment dispatched (${res.output.fulfillmentId})`
+          : `Fulfillment finished with status: ${res.status}`
+      );
+      setEditingOrderId(null);
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+      void queryClient.invalidateQueries({ queryKey: ["inventory"] });
+      void queryClient.invalidateQueries({ queryKey: ["outbox"] });
+    },
+    onError: (err) => {
+      setMutationBanner(`Fulfillment failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: async (orderId: string) =>
+      rpc.orders.cancel({
+        idempotencyKey: `spa-cancel-${orderId}-${Date.now()}`,
+        input: {
+          orderId,
+          reason: cancelReason.trim() || "Admin cancellation",
+        },
+      }),
+    onSuccess: (res) => {
+      setMutationBanner(
+        res.status === "COMPLETED" && res.output
+          ? `Order cancelled (${res.output.releasedStockUnits} allocated units released)`
+          : `Cancel finished with status: ${res.status}`
+      );
+      setEditingOrderId(null);
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+      void queryClient.invalidateQueries({ queryKey: ["inventory"] });
+      void queryClient.invalidateQueries({ queryKey: ["outbox"] });
+    },
+    onError: (err) => {
+      setMutationBanner(`Order cancel failed: ${err instanceof Error ? err.message : String(err)}`);
     },
   });
 
@@ -412,19 +469,24 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                 <td colSpan={4}>No OMS pre-fulfillment edits recorded yet.</td>
               </tr>
             ) : (
-              editsQuery.data!.map((ed) => (
-                <tr key={ed.editId}>
-                  <th scope="row" className="mono">
-                    {ed.editId}
-                  </th>
-                  <td className="mono">{ed.orderId}</td>
-                  <td className="mono">{formatMinorUnits(ed.deltaGrossAmount, "USD")}</td>
-                  <td>
-                    <span className="badge badge-ok">{ed.settlementKind}</span>
-                  </td>
-                  <td>{ed.reason}</td>
-                </tr>
-              ))
+              editsQuery.data!.map((ed) => {
+                const orderCurrency =
+                  ordersQuery.data?.items.find((o) => o.orderId === ed.orderId)?.currencyCode ??
+                  "USD";
+                return (
+                  <tr key={ed.editId}>
+                    <th scope="row" className="mono">
+                      {ed.editId}
+                    </th>
+                    <td className="mono">{ed.orderId}</td>
+                    <td className="mono">{formatMinorUnits(ed.deltaGrossAmount, orderCurrency)}</td>
+                    <td>
+                      <span className="badge badge-ok">{ed.settlementKind}</span>
+                    </td>
+                    <td>{ed.reason}</td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -464,6 +526,61 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                     Trigger 1u RMA ({ln.lineId}: {ln.variantId})
                   </button>
                 ))}
+              </div>
+            ) : null}
+
+            {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
+              <div
+                style={{
+                  marginTop: "0.9rem",
+                  paddingTop: "0.9rem",
+                  borderTop: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="oms-carrier">Carrier</label>
+                    <input
+                      id="oms-carrier"
+                      value={carrier}
+                      onChange={(e) => setCarrier(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="oms-tracking">Tracking Number</label>
+                    <input
+                      id="oms-tracking"
+                      value={trackingNumber}
+                      onChange={(e) => setTrackingNumber(e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ gridColumn: "1 / -1" }}>
+                    <label htmlFor="oms-cancel-reason">Cancellation Reason</label>
+                    <input
+                      id="oms-cancel-reason"
+                      value={cancelReason}
+                      onChange={(e) => setCancelReason(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="btn-row" style={{ marginTop: "0.75rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={fulfillMutation.isPending}
+                    onClick={() => fulfillMutation.mutate(selectedOrderQuery.data!.orderId)}
+                  >
+                    {fulfillMutation.isPending ? "Dispatching..." : "Dispatch Fulfillment"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={cancelMutation.isPending}
+                    onClick={() => cancelMutation.mutate(selectedOrderQuery.data!.orderId)}
+                  >
+                    {cancelMutation.isPending ? "Cancelling..." : "Cancel Order"}
+                  </button>
+                </div>
               </div>
             ) : null}
           </div>

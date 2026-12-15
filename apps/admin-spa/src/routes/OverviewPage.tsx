@@ -1,11 +1,70 @@
-import { useId, type CSSProperties } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient } from "../api/rpc-client.ts";
+import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
 import { formatMinorUnits } from "../lib/money.ts";
 
+interface LiveSseItem {
+  readonly id: string;
+  readonly type: string;
+  readonly channel: string;
+  readonly summary: string;
+  readonly timestampIso: string;
+}
+
 export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+  const queryClient = useQueryClient();
   const ledgerCaptionId = useId();
   const skuCaptionId = useId();
+  const channelsCaptionId = useId();
+  const sseCaptionId = useId();
+
+  const [currencyCode, setCurrencyCode] = useState("USD");
+  const [channelDialogOpen, setChannelDialogOpen] = useState(false);
+  const [channelSlug, setChannelSlug] = useState("us-retail");
+  const [channelName, setChannelName] = useState("US Retail Store");
+  const [channelCurrency, setChannelCurrency] = useState("USD");
+  const [channelCountry, setChannelCountry] = useState("US");
+  const [channelTaxMode, setChannelTaxMode] = useState<"TAX_EXCLUSIVE" | "TAX_INCLUSIVE">(
+    "TAX_EXCLUSIVE"
+  );
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [sseEnabled, setSseEnabled] = useState(false);
+  const [sseEvents, setSseEvents] = useState<LiveSseItem[]>([]);
+  const [metricsSnapshot, setMetricsSnapshot] = useState<string>("");
+
+  useEffect(() => {
+    if (!sseEnabled || typeof EventSource === "undefined") return;
+    const source = new EventSource("/api/admin/events");
+    const onMessage = (event: MessageEvent<string>) => {
+      try {
+        const parsed = JSON.parse(event.data) as LiveSseItem;
+        setSseEvents((prev) => [parsed, ...prev.filter((item) => item.id !== parsed.id)].slice(0, 20));
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+    source.onmessage = onMessage;
+    source.addEventListener("rpc.checkout.complete", onMessage);
+    source.addEventListener("rpc.orders.edit", onMessage);
+    source.addEventListener("rpc.orders.fulfill", onMessage);
+    source.addEventListener("rpc.orders.cancel", onMessage);
+    source.addEventListener("rpc.b2b.decidePo", onMessage);
+    source.addEventListener("rpc.pim.sync", onMessage);
+    source.addEventListener("rpc.discounts.upsertVoucher", onMessage);
+    source.addEventListener("webhook.stripe", onMessage);
+    return () => {
+      source.close();
+    };
+  }, [sseEnabled]);
+
+  const metricsMutation = useMutation({
+    mutationFn: () => rpc.getMetricsText(),
+    onSuccess: (text) => setMetricsSnapshot(text),
+    onError: (err) => {
+      setStatusMessage(`Metrics fetch failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
 
   const healthQuery = useQuery({
     queryKey: ["healthz"],
@@ -13,8 +72,8 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   });
 
   const trialBalanceQuery = useQuery({
-    queryKey: ["ledger", "trialBalance", "USD"],
-    queryFn: () => rpc.ledger.getTrialBalance("USD"),
+    queryKey: ["ledger", "trialBalance", currencyCode],
+    queryFn: () => rpc.ledger.getTrialBalance(currencyCode),
   });
 
   const skuAnalyticsQuery = useQuery({
@@ -22,8 +81,42 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     queryFn: () => rpc.orders.analyticsBySku(),
   });
 
+  const channelsQuery = useQuery({
+    queryKey: ["channels", "list"],
+    queryFn: () => rpc.channels.list(true),
+  });
+
+  const upsertChannelMutation = useMutation({
+    mutationFn: () =>
+      rpc.channels.upsert({
+        slug: channelSlug,
+        name: channelName,
+        currencyCode: channelCurrency,
+        defaultCountry: channelCountry,
+        taxInclusionMode: channelTaxMode,
+      }),
+    onSuccess: (ch) => {
+      setStatusMessage(
+        `Saved sales channel ${ch.slug} (${ch.currencyCode}, ${ch.taxInclusionMode})`
+      );
+      setChannelDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["channels"] });
+    },
+    onError: (err) => {
+      setStatusMessage(
+        `Channel update failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    },
+  });
+
+  function handleChannelSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    upsertChannelMutation.mutate();
+  }
+
   const tb = trialBalanceQuery.data;
   const skuRows = skuAnalyticsQuery.data ?? [];
+  const channels = channelsQuery.data ?? [];
 
   return (
     <div>
@@ -36,9 +129,31 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </p>
         </div>
         <div className="btn-row">
+          <label htmlFor="overview-currency-select" className="visually-hidden">
+            Subledger Currency
+          </label>
+          <select
+            id="overview-currency-select"
+            className="btn"
+            value={currencyCode}
+            onChange={(e) => setCurrencyCode(e.target.value)}
+          >
+            <option value="USD">USD Ledger</option>
+            <option value="EUR">EUR Ledger</option>
+            <option value="GBP">GBP Ledger</option>
+            <option value="JPY">JPY Ledger</option>
+            <option value="KWD">KWD Ledger</option>
+          </select>
           <span className={`badge ${tb?.isBalanced !== false ? "badge-ok" : "badge-danger"}`}>
             {tb?.isBalanced !== false ? "Subledger Balanced (Dr == Cr)" : "Ledger Out of Balance"}
           </span>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setChannelDialogOpen(true)}
+          >
+            Configure Channel
+          </button>
           <button
             type="button"
             className="btn"
@@ -46,6 +161,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
               void healthQuery.refetch();
               void trialBalanceQuery.refetch();
               void skuAnalyticsQuery.refetch();
+              void channelsQuery.refetch();
             }}
           >
             Refresh Telemetry
@@ -53,10 +169,16 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         </div>
       </header>
 
+      {statusMessage ? (
+        <div className="card" role="status" style={{ marginTop: "1rem" }}>
+          {statusMessage}
+        </div>
+      ) : null}
+
       <section className="kpi-grid" aria-label="Key Financial and Engine Indicators" style={{ marginTop: "1.25rem" }}>
         <div className="card">
           <div className="kpi-label">Engine & Storage</div>
-          <div className="kpi-value">{healthQuery.data?.version ?? "0.4.0"}</div>
+          <div className="kpi-value">{healthQuery.data?.version ?? "0.4.1"}</div>
           <div className="kpi-meta">
             DB: {healthQuery.data?.database ?? "loading"} ({healthQuery.data?.pgVersion ?? "Offline AST / PG17"})
           </div>
@@ -94,7 +216,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
             } as CSSProperties
           }
         >
-          <caption id={ledgerCaptionId}>Double-Entry Subledger Trial Balance (USD)</caption>
+          <caption id={ledgerCaptionId}>Double-Entry Subledger Trial Balance ({currencyCode})</caption>
           <thead>
             <tr>
               <th scope="col">Account Code</th>
@@ -177,6 +299,229 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      <div style={{ marginTop: "1.5rem" }} className="table-wrapper" tabIndex={0} role="region" aria-labelledby={channelsCaptionId}>
+        <table
+          className="data-table"
+          style={
+            {
+              "--col-2": '"Name"',
+              "--col-3": '"Currency / Tax"',
+              "--col-4": '"MSI Mode"',
+              "--col-5": '"Status"',
+            } as CSSProperties
+          }
+        >
+          <caption id={channelsCaptionId}>Channel-First Storefronts &amp; Financial Policies</caption>
+          <thead>
+            <tr>
+              <th scope="col">Channel Slug</th>
+              <th scope="col">Name</th>
+              <th scope="col">Currency &amp; Tax</th>
+              <th scope="col">Stock &amp; Allocation</th>
+              <th scope="col">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {channels.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_CHANNELS
+                </th>
+                <td colSpan={4}>No sales channels configured yet.</td>
+              </tr>
+            ) : (
+              channels.map((ch) => (
+                <tr key={ch.slug}>
+                  <th scope="row" className="mono">
+                    {ch.slug}
+                  </th>
+                  <td>{ch.name}</td>
+                  <td className="mono">
+                    {ch.currencyCode} ({ch.defaultCountry}) · {ch.taxInclusionMode}
+                  </td>
+                  <td className="mono">{ch.stockAvailabilityMode}</td>
+                  <td>
+                    <span className={`badge ${ch.isActive ? "badge-ok" : "badge-warn"}`}>
+                      {ch.isActive ? "ACTIVE" : "INACTIVE"}
+                    </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <section className="card" style={{ marginTop: "1.5rem" }}>
+        <div className="page-header">
+          <div>
+            <h2 style={{ margin: 0, fontSize: "1.1rem" }}>
+              Live Telemetry Stream (SSE) &amp; Prometheus Metrics
+            </h2>
+            <p>
+              Real-time <code>/api/admin/events</code> operational stream and{" "}
+              <code>/metrics</code> Prometheus exposition diagnostics.
+            </p>
+          </div>
+          <div className="btn-row">
+            <button
+              type="button"
+              className={`btn ${sseEnabled ? "btn-primary" : ""}`}
+              onClick={() => setSseEnabled((prev) => !prev)}
+            >
+              {sseEnabled ? "Disconnect SSE Stream" : "Connect SSE Stream"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={metricsMutation.isPending}
+              onClick={() => metricsMutation.mutate()}
+            >
+              Fetch /metrics Snapshot
+            </button>
+          </div>
+        </div>
+
+        <div
+          style={{ marginTop: "1rem" }}
+          className="table-wrapper"
+          tabIndex={0}
+          role="region"
+          aria-labelledby={sseCaptionId}
+        >
+          <table
+            className="data-table"
+            style={
+              {
+                "--col-2": '"Channel"',
+                "--col-3": '"Summary"',
+                "--col-4": '"Timestamp"',
+                "--col-5": '"ID"',
+              } as CSSProperties
+            }
+          >
+            <caption id={sseCaptionId}>Live Admin SSE Event Stream</caption>
+            <thead>
+              <tr>
+                <th scope="col">Event Type</th>
+                <th scope="col">Channel</th>
+                <th scope="col">Summary</th>
+                <th scope="col">Timestamp</th>
+                <th scope="col">Event ID</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sseEvents.length === 0 ? (
+                <tr>
+                  <th scope="row" className="mono">
+                    {sseEnabled ? "LISTENING" : "IDLE"}
+                  </th>
+                  <td colSpan={4}>
+                    {sseEnabled
+                      ? "Connected to /api/admin/events; waiting for live commerce mutations."
+                      : "Click Connect SSE Stream to watch live checkouts, OMS edits, and webhooks."}
+                  </td>
+                </tr>
+              ) : (
+                sseEvents.map((ev) => (
+                  <tr key={ev.id}>
+                    <th scope="row" className="mono">
+                      {ev.type}
+                    </th>
+                    <td className="mono">{ev.channel}</td>
+                    <td>{ev.summary}</td>
+                    <td className="mono">{ev.timestampIso}</td>
+                    <td className="mono">{ev.id}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {metricsSnapshot ? (
+          <pre className="code-block" style={{ marginTop: "1rem", maxBlockSize: "240px" }}>
+            <code>{metricsSnapshot}</code>
+          </pre>
+        ) : null}
+      </section>
+
+      <LightDismissDialog
+        open={channelDialogOpen}
+        title="Configure Sales Channel"
+        onClose={() => setChannelDialogOpen(false)}
+      >
+        <form onSubmit={handleChannelSubmit} className="form-grid">
+          <div className="field">
+            <label htmlFor="ch-slug">Channel Slug</label>
+            <input
+              id="ch-slug"
+              value={channelSlug}
+              onChange={(e) => setChannelSlug(e.target.value.toLowerCase())}
+              required
+              pattern="[a-z0-9][a-z0-9-]{1,62}"
+            />
+            <span className="error-msg">Lowercase letters, numbers, and hyphens only.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="ch-name">Channel Name</label>
+            <input
+              id="ch-name"
+              value={channelName}
+              onChange={(e) => setChannelName(e.target.value)}
+              required
+              minLength={2}
+            />
+            <span className="error-msg">Channel name is required.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="ch-currency">Currency (ISO-4217)</label>
+            <input
+              id="ch-currency"
+              value={channelCurrency}
+              onChange={(e) => setChannelCurrency(e.target.value.toUpperCase())}
+              required
+              pattern="[A-Z]{3}"
+            />
+            <span className="error-msg">3-letter ISO-4217 code (e.g. USD, EUR).</span>
+          </div>
+          <div className="field">
+            <label htmlFor="ch-country">Country (ISO-3166)</label>
+            <input
+              id="ch-country"
+              value={channelCountry}
+              onChange={(e) => setChannelCountry(e.target.value.toUpperCase())}
+              required
+              pattern="[A-Z]{2}"
+            />
+            <span className="error-msg">2-letter country code (e.g. US, DE).</span>
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="ch-tax-mode">Tax Inclusion Mode</label>
+            <select
+              id="ch-tax-mode"
+              value={channelTaxMode}
+              onChange={(e) =>
+                setChannelTaxMode(
+                  e.target.value === "TAX_INCLUSIVE" ? "TAX_INCLUSIVE" : "TAX_EXCLUSIVE"
+                )
+              }
+            >
+              <option value="TAX_EXCLUSIVE">TAX_EXCLUSIVE (US / B2B)</option>
+              <option value="TAX_INCLUSIVE">TAX_INCLUSIVE (EU VAT)</option>
+            </select>
+          </div>
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={upsertChannelMutation.isPending}
+            >
+              Save Channel Configuration
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
     </div>
   );
 }

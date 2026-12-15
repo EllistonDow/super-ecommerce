@@ -9,9 +9,11 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type { PimIngestionPayload, PimIngestionResult } from "@super-ecommerce/configurator";
+import { PgAdminAuthRbacService, ROLE_PERMISSION_MATRIX } from "@super-ecommerce/core";
 import { PgPool, runMigrations } from "@super-ecommerce/db";
 import { createAppRequestHandler } from "./dev-server.ts";
 import { createSuperCommerceGateway } from "./index.ts";
+import { createProductionNodeListener } from "./prod-server.ts";
 
 describe("Full-Stack HTTP Server against Real PostgreSQL 17", () => {
   let pool: PgPool;
@@ -157,5 +159,93 @@ describe("Full-Stack HTTP Server against Real PostgreSQL 17", () => {
     const detail = await handle(new Request(`http://localhost/products/${slug}?channel=eu-flagship`));
     assert.equal(detail.status, 200);
     assert.match(await detail.text(), /Studio &lt;Reference&gt; DAC/);
+  });
+
+  it("enforces production RBAC, channels, vouchers, metrics, and migrations 0007/0008 on real PostgreSQL 17", async () => {
+    const suffix = randomUUID().slice(0, 8);
+    const adminSessionSecret = `pg17-admin-session-secret-${suffix}-32bytes`;
+    const customerSessionSecret = `pg17-customer-session-secret-${suffix}-32bytes`;
+    const adminPassword = `Pg17!AdminPass_${suffix}`;
+
+    const auth = new PgAdminAuthRbacService(pool, { signingSecret: adminSessionSecret });
+    await auth.createOrUpdateRole({
+      roleSlug: "SUPER_ADMIN",
+      displayName: "Super Admin",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    const adminUser = await auth.createAdminUser({
+      email: `pg17-admin-${suffix}@example.test`,
+      displayName: "PG17 Prod Admin",
+      roleSlug: "SUPER_ADMIN",
+      passwordPlain: adminPassword,
+    });
+
+    const { gateway } = createProductionNodeListener({
+      pgPool: pool,
+      access: { adminSessionSecret, customerSessionSecret },
+    });
+    await gateway.ready();
+
+    // Public production storefront and unauthenticated guards
+    const storefrontRes = await gateway.fetch(new Request("http://localhost/"));
+    assert.equal(storefrontRes.status, 200);
+    assert.equal((await gateway.fetch(new Request("http://localhost/metrics"))).status, 401);
+
+    const loginRes = await gateway.fetch(
+      new Request("http://localhost/api/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: adminUser.email, password: adminPassword }),
+      })
+    );
+    assert.equal(loginRes.status, 200);
+    const adminToken = ((await loginRes.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const adminHeaders = { "content-type": "application/json", authorization: `Bearer ${adminToken}` };
+
+    const channelSlug = `pg17-ch-${suffix}`;
+    const chRes = await gateway.fetch(
+      new Request("http://localhost/rpc/channels.upsert", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          slug: channelSlug,
+          name: "PG17 Live Channel",
+          currencyCode: "USD",
+          defaultCountry: "US",
+        }),
+      })
+    );
+    assert.equal(chRes.status, 200);
+
+    const voucherCode = `PG17_${suffix.toUpperCase()}`;
+    const vRes = await gateway.fetch(
+      new Request("http://localhost/rpc/discounts.upsertVoucher", {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          code: voucherCode,
+          discountType: "PERCENTAGE",
+          discountValue: "1000",
+          channelSlug,
+          usageLimit: 2,
+          isActive: true,
+        }),
+      })
+    );
+    assert.equal(vRes.status, 200);
+
+    const metricsRes = await gateway.fetch(
+      new Request("http://localhost/metrics", { headers: { authorization: `Bearer ${adminToken}` } })
+    );
+    assert.equal(metricsRes.status, 200);
+    assert.match(await metricsRes.text(), /super_commerce_http_requests_total/);
+
+    // Verify migration 0007 + 0008 columns exist in real PostgreSQL 17 information_schema
+    const colRes = await pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_name = 'production_checkouts'
+         AND column_name IN ('checkout_id', 'voucher_code', 'voucher_consumed')`
+    );
+    assert.equal(colRes.rows.length, 3);
   });
 });

@@ -1,0 +1,433 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { OfflinePgPool } from "@super-ecommerce/db";
+import {
+  parseCookieHeader,
+  PgAdminAuthRbacService,
+  SEEDED_ADMIN_ACCOUNTS,
+  type AdminPermission,
+  type AdminPrincipal,
+} from "@super-ecommerce/core";
+import { jsonResponse, type createSuperCommerceGateway } from "./index.ts";
+import { ProductionCheckoutError, ProductionCheckoutService, productionCheckoutPolicyFromEnv, type ProductionCheckoutPolicy } from "./production-checkout.ts";
+
+type Gateway = ReturnType<typeof createSuperCommerceGateway>;
+
+export interface ProductionAccessOptions {
+  readonly adminSessionSecret?: string;
+  readonly customerSessionSecret?: string;
+  readonly pimWebhookToken?: string;
+  readonly pimWebhookSource?: string;
+  readonly stripeWebhookSecrets?: readonly string[];
+  readonly checkoutPolicy?: ProductionCheckoutPolicy;
+}
+
+export function productionAccessFromEnv(env: NodeJS.ProcessEnv = process.env): ProductionAccessOptions {
+  return {
+    adminSessionSecret: env["SUPER_ADMIN_SESSION_SECRET"],
+    customerSessionSecret: env["SUPER_CUSTOMER_SESSION_SECRET"],
+    pimWebhookToken: env["SUPER_PIM_WEBHOOK_TOKEN"],
+    pimWebhookSource: env["SUPER_PIM_WEBHOOK_SOURCE"],
+    stripeWebhookSecrets: [env["STRIPE_WEBHOOK_SECRET"], env["STRIPE_WEBHOOK_PREVIOUS_SECRET"]]
+      .filter((secret): secret is string => Boolean(secret?.trim())),
+    checkoutPolicy: productionCheckoutPolicyFromEnv(env),
+  };
+}
+
+export function productionStripeSecrets(access: ProductionAccessOptions): string[] {
+  return (access.stripeWebhookSecrets ?? []).map((secret) => secret.trim()).filter(Boolean);
+}
+
+function equalToken(expected: string, presented: string | undefined): boolean {
+  if (!presented) return false;
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  return timingSafeEqual(digest(expected), digest(presented));
+}
+
+const PUBLIC_RPC = new Set(["catalog.search", "catalog.hybridSearch", "channels.list", "pricing.calculate"]);
+const CUSTOMER_RPC = new Set([
+  "customers.register", "customers.login", "customers.me",
+  "customers.saveAddress", "customers.listAddresses", "customers.listOrders", "customers.getOrder",
+  "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.applyVoucher", "carts.mergeGuestCart",
+  "checkout.complete", "payments.createIntent",
+]);
+const ADMIN_RPC = new Map<string, AdminPermission>([
+  ["orders.list", "cockpit:read"],
+  ["orders.get", "cockpit:read"],
+  ["orders.analyticsBySku", "cockpit:read"],
+  ["orders.listEdits", "cockpit:read"],
+  ["orders.edit", "saga:execute_checkout"],
+  ["orders.fulfill", "msi:route_and_sync"],
+  ["orders.cancel", "saga:execute_checkout"],
+  ["rma.processReturn", "saga:execute_checkout"],
+  ["inventory.listSlots", "cockpit:read"],
+  ["inventory.adjustSlot", "msi:route_and_sync"],
+  ["inventory.listReservations", "cockpit:read"],
+  ["inventory.reapExpiredReservations", "msi:route_and_sync"],
+  ["workflow.recoverOrphans", "chaos:inject_faults"],
+  ["outbox.listPending", "cockpit:read"],
+  ["ledger.getTrialBalance", "cockpit:read"],
+  ["carts.listRecent", "cockpit:read"],
+  ["payments.listRecent", "cockpit:read"],
+  ["customers.list", "cockpit:read"],
+  ["customers.addStoreCredit", "configurator:deploy_dag"],
+  ["pim.getSyncStatus", "cockpit:read"],
+  ["pim.listLogs", "cockpit:read"],
+  ["pim.listProjections", "cockpit:read"],
+  ["pim.preview", "configurator:deploy_dag"],
+  ["pim.sync", "configurator:deploy_dag"],
+  ["channels.upsert", "configurator:deploy_dag"],
+  ["mcp.listTools", "mcp:diagnose"],
+  ["mcp.listLogs", "mcp:diagnose"],
+  ["mcp.diagnoseWaterfall", "mcp:diagnose"],
+  ["b2b.listCompanies", "cockpit:read"],
+  ["b2b.listPurchaseOrders", "cockpit:read"],
+  ["b2b.submitPo", "saga:execute_checkout"],
+  ["b2b.decidePo", "saga:execute_checkout"],
+  ["rbac.listRoles", "cockpit:read"],
+  ["rbac.listUsers", "cockpit:read"],
+  ["rbac.listAuditLogs", "cockpit:read"],
+  ["rbac.upsertRole", "configurator:deploy_dag"],
+  ["discounts.listVouchers", "cockpit:read"],
+  ["discounts.listPromotions", "cockpit:read"],
+  ["discounts.upsertVoucher", "msi:route_and_sync"],
+  ["discounts.toggleVoucher", "msi:route_and_sync"],
+  ["discounts.upsertPromotion", "msi:route_and_sync"],
+]);
+
+const ADMIN_COOKIE = "__Host-super_admin_session";
+const ADMIN_LOGIN_PATH = "/api/admin/login";
+
+function configuredSecret(value: string | undefined): string | undefined {
+  const secret = value?.trim();
+  return secret && Buffer.byteLength(secret) >= 32 ? secret : undefined;
+}
+
+function deny(status: number, error: string): Response {
+  return Response.json({ ok: false, error }, { status, headers: { "cache-control": "no-store" } });
+}
+
+function noStore(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", "no-store");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function bearer(request: Request): string | undefined {
+  return /^Bearer ([^\s,]+)$/i.exec(request.headers.get("authorization") ?? "")?.[1];
+}
+
+function cookie(token: string, maxAge: number): string {
+  return `${ADMIN_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function isSameOrigin(request: Request): boolean {
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+  const origin = request.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === new URL(request.url).host;
+  } catch {
+    return false;
+  }
+}
+
+function demoAdmin(email: string, id?: string): boolean {
+  return SEEDED_ADMIN_ACCOUNTS.some((account) => account.email === email || account.userId === id);
+}
+
+function loginPage(status = 200): Response {
+  const message = status === 401 ? '<p role="alert">Email or password is incorrect.</p>' : "";
+  return new Response(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Admin Studio</title></head><body><main><h1>Sign in to Admin Studio</h1>${message}
+<form method="post" action="${ADMIN_LOGIN_PATH}">
+<p><label>Email <input type="email" name="email" autocomplete="username" required></label></p>
+<p><label>Password <input type="password" name="password" autocomplete="current-password" required></label></p>
+<button type="submit">Sign in</button></form></main></body></html>`, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+    },
+  });
+}
+
+export function createProductionHttpAccess(core: Gateway, access: ProductionAccessOptions, allowOfflineCheckout = false) {
+  const secret = configuredSecret(access.adminSessionSecret);
+  const adminAuth = secret && new PgAdminAuthRbacService(core.pgPool, { signingSecret: secret });
+  const pimToken = configuredSecret(access.pimWebhookToken);
+  const pimSource = access.pimWebhookSource?.trim();
+  const stripeEnabled = productionStripeSecrets(access).length > 0;
+  const customerSecret = configuredSecret(access.customerSessionSecret);
+  const customerEnabled = Boolean(customerSecret && customerSecret !== secret);
+  const checkout = core.pgPool instanceof OfflinePgPool && !allowOfflineCheckout
+    ? undefined
+    : new ProductionCheckoutService({
+        pool: core.pgPool, payments: core.paymentIntentService, inventory: core.inventoryService,
+        orders: core.ordersRepo, ledger: core.subledger, outbox: core.outboxService,
+        discounts: core.discountsService,
+      }, access.checkoutPolicy);
+
+  async function activeCart(id: unknown) {
+    const cart = typeof id === "string" ? await core.rpcClient.carts.get(id) : undefined;
+    return cart?.status === "ACTIVE" ? cart : undefined;
+  }
+
+  async function ownedGuestCart(id: unknown, token: string | undefined) {
+    if (!token) return undefined;
+    const cart = await activeCart(id);
+    return cart?.guestToken && !cart.customerId && equalToken(cart.guestToken, token) ? cart : undefined;
+  }
+
+  async function customerRpc(request: Request, procedure: string): Promise<Response> {
+    if (!customerEnabled) return deny(503, "Production customer authentication is not configured");
+    const body = await readJsonObject(request);
+    if (!body) return deny(400, "Invalid request body");
+    const dispatch = () => core.fetch(withJsonBody(request, body)).then(noStore);
+    const tokenHeader = request.headers.get("x-super-guest-token") ?? "";
+    const guestToken = /^[A-Za-z0-9_-]{43}$/.test(tokenHeader) ? tokenHeader : undefined;
+
+    if (procedure === "customers.register" || procedure === "customers.login") {
+      delete body.customerId; // Customer IDs are allocated by the service.
+      if (body.guestCartId !== undefined && !await ownedGuestCart(body.guestCartId, guestToken)) {
+        return deny(404, "Guest cart not found");
+      }
+      return dispatch();
+    }
+
+    const session = core.customerCartService.verifyCustomerSessionToken(bearer(request));
+    const customerId = session.valid ? session.claims?.sub : undefined;
+    if (!customerId && request.headers.has("authorization")) return deny(401, "Customer session required");
+    if (body.customerId !== undefined && body.customerId !== customerId) return deny(403, "Customer ownership required");
+    if (customerId) body.customerId = customerId;
+
+    if (procedure.startsWith("carts.") && procedure !== "carts.mergeGuestCart") {
+      delete body.guestToken;
+      if (procedure === "carts.createOrGet" && body.cartId === undefined) {
+        if (!customerId) body.guestToken = randomBytes(32).toString("base64url");
+        return dispatch();
+      }
+      if (!customerId && !guestToken) return deny(401, "Cart ownership proof required");
+      const cart = customerId ? await activeCart(body.cartId) : await ownedGuestCart(body.cartId, guestToken);
+      if (!cart || cart.customerId !== customerId) return deny(404, "Cart not found");
+      if (!customerId && procedure === "carts.createOrGet") body.guestToken = guestToken;
+      if (procedure === "carts.applyVoucher" && (body.discount !== undefined && body.discount !== null ||
+          body.voucherDiscount !== undefined && body.voucherDiscount !== null)) {
+        return deny(422, "Client-supplied voucher discounts are not accepted in production");
+      }
+      return dispatch();
+    }
+
+    if (!customerId) return deny(401, "Customer session required");
+    await core.ready();
+    if (procedure === "carts.mergeGuestCart" && !await ownedGuestCart(body.guestCartId, guestToken)) {
+      return deny(404, "Guest cart not found");
+    }
+    if (procedure === "customers.saveAddress" && body.addressId !== undefined) {
+      const addresses = await core.customerCartService.listAddresses(customerId);
+      if (!addresses.some((address) => address.addressId === body.addressId)) return deny(404, "Address not found");
+    }
+    try {
+      if (procedure === "payments.createIntent") {
+        const { idempotencyKey: retryKey, cartId } = body;
+        if (typeof retryKey !== "string" || !retryKey.trim() || retryKey.length > 200 || typeof cartId !== "string" || !cartId) {
+          return deny(400, "Valid cartId and idempotencyKey required");
+        }
+        if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
+        return noStore(jsonResponse({ ok: true, data: await checkout.createIntent({ customerId, cartId, retryKey }) }));
+      }
+      if (procedure === "checkout.complete") {
+        const { checkoutId, paymentIntentId } = body;
+        if (typeof checkoutId !== "string" || !/^pc_[0-9a-f]{64}$/.test(checkoutId) ||
+            typeof paymentIntentId !== "string" || !/^pi_[A-Za-z0-9_]{1,128}$/.test(paymentIntentId)) {
+          return deny(400, "Valid checkoutId and paymentIntentId required");
+        }
+        if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
+        return noStore(jsonResponse({ ok: true, data: await checkout.complete({ customerId, checkoutId, paymentIntentId }) }));
+      }
+    } catch (error) {
+      if (error instanceof ProductionCheckoutError) return deny(error.status, error.message);
+      throw error;
+    }
+    return dispatch();
+  }
+
+  async function pimWebhook(request: Request): Promise<Response> {
+    if (!pimToken || !pimSource) return deny(503, "Production PIM webhook is not configured");
+    if (!equalToken(pimToken, bearer(request))) return deny(401, "PIM webhook credential required");
+    let payload: { systemSource?: unknown } | null;
+    try {
+      payload = await request.clone().json() as typeof payload;
+    } catch {
+      return deny(400, "Invalid PIM webhook payload");
+    }
+    if (payload?.systemSource !== pimSource) return deny(403, "Unexpected PIM webhook source");
+    return noStore(await core.fetch(request));
+  }
+
+  async function requireAdmin(request: Request, permission: AdminPermission): Promise<AdminPrincipal | Response> {
+    if (!adminAuth) return deny(503, "Production admin authentication is not configured");
+    const header = request.headers.get("authorization");
+    const token = header !== null ? bearer(request) : parseCookieHeader(request.headers.get("cookie"))[ADMIN_COOKIE];
+    if (header === null && request.method !== "GET" && !isSameOrigin(request)) return deny(403, "Forbidden origin");
+    const verified = adminAuth.verifySessionToken(token);
+    if (!verified.valid || !verified.claims || demoAdmin(verified.claims.email, verified.claims.sub)) {
+      return deny(401, "Administrator session required");
+    }
+    await core.ready();
+    const decision = await adminAuth.authorizeAction({
+      token, requiredPermission: permission, actionLabel: `${request.method} ${new URL(request.url).pathname}`,
+    });
+    return decision.allowed && decision.principal
+      ? decision.principal
+      : deny(decision.httpStatus === 403 ? 403 : 401, "Administrator permission required");
+  }
+
+  async function login(request: Request): Promise<Response> {
+    if (!adminAuth) return deny(503, "Production admin authentication is not configured");
+    if (request.method === "GET") return loginPage();
+    if (!isSameOrigin(request)) return deny(403, "Forbidden origin");
+    const contentType = request.headers.get("content-type")?.split(";")[0]?.trim();
+    const form = contentType === "application/x-www-form-urlencoded";
+    let email: unknown;
+    let password: unknown;
+    try {
+      if (form) {
+        const fields = await request.formData();
+        email = fields.get("email");
+        password = fields.get("password");
+      } else if (contentType === "application/json") {
+        ({ email, password } = await request.json() as { email?: unknown; password?: unknown });
+      } else {
+        return deny(415, "Unsupported login content type");
+      }
+    } catch {
+      return deny(400, "Invalid login request");
+    }
+    if (typeof email !== "string" || typeof password !== "string" || email.length > 254 || password.length > 1024) {
+      return deny(400, "Invalid login request");
+    }
+    const rejected = () => form ? loginPage(401) : deny(401, "Invalid credentials");
+    if (demoAdmin(email.trim().toLowerCase())) return rejected();
+    await core.ready();
+    const result = await adminAuth.authenticateWithPassword(email, password);
+    if (!result.ok || !result.sessionToken || !result.principal || demoAdmin(result.principal.email, result.principal.userId)) {
+      return rejected();
+    }
+    const headers = new Headers({ "set-cookie": cookie(result.sessionToken, 8 * 3600), "cache-control": "no-store" });
+    if (form) {
+      headers.set("location", "/admin-spa");
+      return new Response(null, { status: 303, headers });
+    }
+    return Response.json({ ok: true, data: { sessionToken: result.sessionToken, principal: result.principal } }, { headers });
+  }
+
+  return async (request: Request): Promise<Response> => {
+    const { pathname } = new URL(request.url);
+    if (request.method === "OPTIONS") return core.fetch(request);
+    if (pathname === ADMIN_LOGIN_PATH && (request.method === "GET" || request.method === "POST")) return login(request);
+    if (request.method === "GET" && pathname === "/") {
+      return noStore(await core.fetch(request));
+    }
+    if (request.method === "GET" && pathname === "/metrics") {
+      const admin = await requireAdmin(request, "cockpit:read");
+      return admin instanceof Response ? admin : noStore(await core.fetch(request));
+    }
+    if (request.method === "GET" && pathname === "/api/admin/events") {
+      const admin = await requireAdmin(request, "cockpit:read");
+      return admin instanceof Response ? admin : await core.fetch(request);
+    }
+    if (request.method === "GET" && (["/health", "/healthz", "/openapi.json"].includes(pathname) || pathname.startsWith("/admin-spa/assets/"))) {
+      return core.fetch(request);
+    }
+    if (pathname === "/api/admin/logout" && request.method === "POST") {
+      if (!isSameOrigin(request)) return deny(403, "Forbidden origin");
+      return new Response(null, { status: 303, headers: {
+        "set-cookie": cookie("", 0), "cache-control": "no-store", location: ADMIN_LOGIN_PATH,
+      } });
+    }
+    if (request.method === "GET" && (pathname === "/admin-spa" || pathname.startsWith("/admin-spa/")) && !pathname.startsWith("/admin-spa/assets/")) {
+      const admin = await requireAdmin(request, "cockpit:read");
+      if (admin instanceof Response) {
+        return admin.status === 401 ? new Response(null, {
+          status: 303, headers: { location: ADMIN_LOGIN_PATH, "cache-control": "no-store" },
+        }) : admin;
+      }
+      return noStore(await core.fetch(request));
+    }
+    if (request.method === "POST") {
+      if (pathname === "/graphql") return core.fetch(request);
+      if (pathname === "/api/pim/webhook") return pimWebhook(request);
+      if (pathname === "/webhooks/stripe") {
+        return stripeEnabled ? noStore(await core.fetch(request)) : deny(503, "Production Stripe webhook is not configured");
+      }
+      if (pathname === "/mcp") {
+        const admin = await requireAdmin(request, "mcp:diagnose");
+        return admin instanceof Response ? admin : noStore(await core.fetch(request));
+      }
+      if (pathname.startsWith("/rpc/")) {
+        const procedure = pathname.slice(5);
+        if (PUBLIC_RPC.has(procedure)) {
+          if (procedure === "channels.list") {
+            return noStore(await core.fetch(withJsonBody(request, { includeInactive: false })));
+          }
+          return core.fetch(request);
+        }
+        if (CUSTOMER_RPC.has(procedure)) {
+          return customerRpc(request, procedure);
+        }
+        const permission = ADMIN_RPC.get(procedure);
+        if (!permission) return deny(404, "Unknown production operation");
+        const admin = await requireAdmin(request, permission);
+        if (admin instanceof Response) return admin;
+        if (procedure === "orders.edit") {
+          const body = await readJsonObject(request);
+          const input = jsonObject(body?.input);
+          if (!input || !Array.isArray(input.lineMutations)) return deny(400, "Invalid order edit input");
+          if (typeof input.paymentTokenForIncrementalCapture === "string" && input.paymentTokenForIncrementalCapture.startsWith("pi_")) {
+            return deny(400, "Order edits cannot reuse a checkout payment intent");
+          }
+          input.editedBy = admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        if (procedure === "orders.fulfill") {
+          const body = await readJsonObject(request);
+          const input = jsonObject(body?.input);
+          if (!input || typeof input.orderId !== "string" || !input.orderId.trim()) {
+            return deny(400, "Invalid fulfillment dispatch input");
+          }
+          input.createdBy = admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        if (procedure === "orders.cancel") {
+          const body = await readJsonObject(request);
+          const input = jsonObject(body?.input);
+          if (!input || typeof input.orderId !== "string" || !input.orderId.trim()) {
+            return deny(400, "Invalid order cancellation input");
+          }
+          input.cancelledBy = admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        return noStore(await core.fetch(request));
+      }
+    }
+    return deny(404, "Not found");
+  };
+}
+
+function jsonObject(body: unknown): Record<string, unknown> | undefined {
+  return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
+}
+
+async function readJsonObject(request: Request): Promise<Record<string, unknown> | undefined> {
+  return jsonObject(await request.json().catch(() => undefined));
+}
+
+function withJsonBody(request: Request, body: unknown): Request {
+  const headers = new Headers(request.headers);
+  headers.delete("content-length");
+  return new Request(request.url, { method: request.method, headers, body: JSON.stringify(body) });
+}
+

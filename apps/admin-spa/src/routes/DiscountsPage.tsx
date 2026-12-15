@@ -1,0 +1,477 @@
+import { useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { AdminRpcClient } from "../api/rpc-client.ts";
+import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
+import { formatMinorUnits, parseDecimalToMinorUnits } from "../lib/money.ts";
+
+export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+  const queryClient = useQueryClient();
+  const vouchersCaptionId = useId();
+  const promosCaptionId = useId();
+
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [voucherDialogOpen, setVoucherDialogOpen] = useState(false);
+  const [code, setCode] = useState("SAVE15");
+  const [discountType, setDiscountType] = useState<"PERCENTAGE" | "FIXED">("PERCENTAGE");
+  const [valueInput, setValueInput] = useState("1500");
+  const [channelSlug, setChannelSlug] = useState("us-retail");
+  const [minOrderMajor, setMinOrderMajor] = useState("50.00");
+  const [usageLimit, setUsageLimit] = useState("100");
+  const [promoDialogOpen, setPromoDialogOpen] = useState(false);
+  const [promoId, setPromoId] = useState("promo_holiday_10");
+  const [promoName, setPromoName] = useState("Holiday 10% Off");
+  const [promoType, setPromoType] = useState<"CATALOGUE" | "ORDER">("ORDER");
+  const [promoDiscountType, setPromoDiscountType] = useState<"PERCENTAGE" | "FIXED">(
+    "PERCENTAGE"
+  );
+  const [promoValueInput, setPromoValueInput] = useState("1000");
+  const [promoChannels, setPromoChannels] = useState("us-retail, eu-flagship");
+
+  const vouchersQuery = useQuery({
+    queryKey: ["discounts", "listVouchers"],
+    queryFn: () => rpc.discounts.listVouchers(50),
+  });
+
+  const promosQuery = useQuery({
+    queryKey: ["discounts", "listPromotions"],
+    queryFn: () => rpc.discounts.listPromotions(50),
+  });
+
+  const upsertVoucherMutation = useMutation({
+    mutationFn: () => {
+      const discountValue =
+        discountType === "PERCENTAGE"
+          ? String(Math.max(0, Math.min(10_000, Number.parseInt(valueInput, 10) || 0)))
+          : parseDecimalToMinorUnits(valueInput, "USD").toString();
+      const minOrderAmount = parseDecimalToMinorUnits(minOrderMajor, "USD").toString();
+      const parsedLimit = usageLimit.trim() ? Number.parseInt(usageLimit, 10) : null;
+      return rpc.discounts.upsertVoucher({
+        code: code.trim().toUpperCase(),
+        discountType,
+        discountValue,
+        channelSlug: channelSlug.trim() || null,
+        minOrderAmount,
+        usageLimit: parsedLimit && parsedLimit > 0 ? parsedLimit : null,
+        isActive: true,
+      });
+    },
+    onSuccess: (v) => {
+      setStatusMessage(`Saved voucher ${v.code} (${v.discountType})`);
+      setVoucherDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["discounts"] });
+    },
+    onError: (err) => {
+      setStatusMessage(`Voucher save blocked: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  const toggleMutation = useMutation({
+    mutationFn: (voucherCode: string) => rpc.discounts.toggleVoucher(voucherCode),
+    onSuccess: (v) => {
+      setStatusMessage(`Voucher ${v.code} is now ${v.isActive ? "ACTIVE" : "PAUSED"}`);
+      void queryClient.invalidateQueries({ queryKey: ["discounts"] });
+    },
+    onError: (err) => {
+      setStatusMessage(`Toggle blocked: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  function handleVoucherSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    upsertVoucherMutation.mutate();
+  }
+
+  const upsertPromoMutation = useMutation({
+    mutationFn: () => {
+      const discountValue =
+        promoDiscountType === "PERCENTAGE"
+          ? String(Math.max(0, Math.min(10_000, Number.parseInt(promoValueInput, 10) || 0)))
+          : parseDecimalToMinorUnits(promoValueInput, "USD").toString();
+      return rpc.discounts.upsertPromotion({
+        id: promoId.trim(),
+        name: promoName.trim(),
+        type: promoType,
+        discountType: promoDiscountType,
+        discountValue,
+        channelSlugs: promoChannels
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        minSubtotalAmount: "0",
+        isActive: true,
+      });
+    },
+    onSuccess: (p) => {
+      setStatusMessage(`Saved promotion ${p.id} (${p.type})`);
+      setPromoDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["discounts"] });
+    },
+    onError: (err) => {
+      setStatusMessage(
+        `Promotion save blocked: ${err instanceof Error ? err.message : String(err)}`
+      );
+    },
+  });
+
+  function handlePromoSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    upsertPromoMutation.mutate();
+  }
+
+  const vouchers = vouchersQuery.data ?? [];
+  const promotions = promosQuery.data ?? [];
+
+  return (
+    <div>
+      <header className="page-header">
+        <div>
+          <h1>Discounts, Vouchers &amp; Promotions</h1>
+          <p>
+            Server-authoritative PostgreSQL voucher eligibility, atomic usage-limit enforcement,
+            and catalog/order promotion policies.
+          </p>
+        </div>
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setVoucherDialogOpen(true)}
+          >
+            Create / Update Voucher
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setPromoDialogOpen(true)}
+          >
+            Create / Update Promotion
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              void vouchersQuery.refetch();
+              void promosQuery.refetch();
+            }}
+          >
+            Refresh Registry
+          </button>
+        </div>
+      </header>
+
+      {statusMessage ? (
+        <div className="card" role="status" style={{ marginTop: "1rem" }}>
+          {statusMessage}
+        </div>
+      ) : null}
+
+      <div
+        style={{ marginTop: "1.25rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={vouchersCaptionId}
+      >
+        <table
+          className="data-table"
+          style={
+            {
+              "--col-2": '"Rule"',
+              "--col-3": '"Channel / Min"',
+              "--col-4": '"Usage"',
+              "--col-5": '"Action"',
+            } as CSSProperties
+          }
+        >
+          <caption id={vouchersCaptionId}>Order Voucher Registry (PostgreSQL Atomic Usage Guard)</caption>
+          <thead>
+            <tr>
+              <th scope="col">Voucher Code</th>
+              <th scope="col">Discount Rule</th>
+              <th scope="col">Channel &amp; Min Order</th>
+              <th scope="col">Redemptions</th>
+              <th scope="col">Status &amp; Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {vouchers.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_VOUCHERS
+                </th>
+                <td colSpan={4}>No vouchers configured yet.</td>
+              </tr>
+            ) : (
+              vouchers.map((v) => (
+                <tr key={v.code}>
+                  <th scope="row" className="mono">
+                    {v.code}
+                  </th>
+                  <td className="mono">
+                    {v.discountType === "PERCENTAGE"
+                      ? `${Number(v.discountValue) / 100}% (${v.discountValue} bps)`
+                      : formatMinorUnits(v.discountValue, "USD")}
+                  </td>
+                  <td className="mono">
+                    {v.channelSlug ?? "ALL"} · min {formatMinorUnits(v.minOrderAmount, "USD")}
+                  </td>
+                  <td className="mono">
+                    {v.usedCount} / {v.usageLimit ?? "∞"}
+                  </td>
+                  <td>
+                    <div className="btn-row">
+                      <span className={`badge ${v.isActive ? "badge-ok" : "badge-warn"}`}>
+                        {v.isActive ? "ACTIVE" : "PAUSED"}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={toggleMutation.isPending}
+                        onClick={() => toggleMutation.mutate(v.code)}
+                      >
+                        {v.isActive ? "Pause" : "Activate"}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div
+        style={{ marginTop: "1.5rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={promosCaptionId}
+      >
+        <table
+          className="data-table"
+          style={
+            {
+              "--col-2": '"Scope"',
+              "--col-3": '"Rule"',
+              "--col-4": '"Channels"',
+              "--col-5": '"Status"',
+            } as CSSProperties
+          }
+        >
+          <caption id={promosCaptionId}>Catalogue &amp; Order Promotions</caption>
+          <thead>
+            <tr>
+              <th scope="col">Promotion</th>
+              <th scope="col">Scope</th>
+              <th scope="col">Discount Rule</th>
+              <th scope="col">Channels</th>
+              <th scope="col">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {promotions.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_PROMOTIONS
+                </th>
+                <td colSpan={4}>No promotions configured yet.</td>
+              </tr>
+            ) : (
+              promotions.map((p) => (
+                <tr key={p.id}>
+                  <th scope="row">
+                    <div>{p.name}</div>
+                    <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75 }}>
+                      {p.id}
+                    </div>
+                  </th>
+                  <td>
+                    <span className="badge">{p.type}</span>
+                  </td>
+                  <td className="mono">
+                    {p.discountType === "PERCENTAGE"
+                      ? `${Number(p.discountValue) / 100}%`
+                      : formatMinorUnits(p.discountValue, "USD")}
+                  </td>
+                  <td className="mono">{p.channelSlugs.join(", ") || "ALL"}</td>
+                  <td>
+                    <span className={`badge ${p.isActive ? "badge-ok" : "badge-warn"}`}>
+                      {p.isActive ? "ACTIVE" : "PAUSED"}
+                    </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <LightDismissDialog
+        open={voucherDialogOpen}
+        title="Create or Update Order Voucher"
+        onClose={() => setVoucherDialogOpen(false)}
+      >
+        <form onSubmit={handleVoucherSubmit} className="form-grid">
+          <div className="field">
+            <label htmlFor="v-code">Voucher Code</label>
+            <input
+              id="v-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value.toUpperCase())}
+              required
+              pattern="[A-Z0-9_-]{2,40}"
+            />
+            <span className="error-msg">2-40 uppercase alphanumeric, _ or - characters.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="v-type">Discount Type</label>
+            <select
+              id="v-type"
+              value={discountType}
+              onChange={(e) =>
+                setDiscountType(e.target.value === "FIXED" ? "FIXED" : "PERCENTAGE")
+              }
+            >
+              <option value="PERCENTAGE">PERCENTAGE (bps)</option>
+              <option value="FIXED">FIXED (major units)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="v-val">
+              {discountType === "PERCENTAGE" ? "Basis Points (0-10000)" : "Fixed Amount (Major)"}
+            </label>
+            <input
+              id="v-val"
+              value={valueInput}
+              onChange={(e) => setValueInput(e.target.value)}
+              required
+              pattern="\d+(\.\d{1,4})?"
+            />
+            <span className="error-msg">Enter a valid non-negative number.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="v-channel">Channel Slug (blank = all)</label>
+            <input
+              id="v-channel"
+              value={channelSlug}
+              onChange={(e) => setChannelSlug(e.target.value.toLowerCase())}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="v-min">Minimum Order (Major Units)</label>
+            <input
+              id="v-min"
+              value={minOrderMajor}
+              onChange={(e) => setMinOrderMajor(e.target.value)}
+              required
+              pattern="\d+(\.\d{1,4})?"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="v-limit">Usage Limit (blank = unlimited)</label>
+            <input
+              id="v-limit"
+              type="number"
+              min={1}
+              value={usageLimit}
+              onChange={(e) => setUsageLimit(e.target.value)}
+            />
+          </div>
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={upsertVoucherMutation.isPending}
+            >
+              Save Voucher Rule
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
+
+      <LightDismissDialog
+        open={promoDialogOpen}
+        title="Create or Update Promotion"
+        onClose={() => setPromoDialogOpen(false)}
+      >
+        <form onSubmit={handlePromoSubmit} className="form-grid">
+          <div className="field">
+            <label htmlFor="p-id">Promotion ID</label>
+            <input
+              id="p-id"
+              value={promoId}
+              onChange={(e) => setPromoId(e.target.value)}
+              required
+              minLength={2}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="p-name">Display Name</label>
+            <input
+              id="p-name"
+              value={promoName}
+              onChange={(e) => setPromoName(e.target.value)}
+              required
+              minLength={2}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="p-scope">Scope</label>
+            <select
+              id="p-scope"
+              value={promoType}
+              onChange={(e) =>
+                setPromoType(e.target.value === "CATALOGUE" ? "CATALOGUE" : "ORDER")
+              }
+            >
+              <option value="ORDER">ORDER</option>
+              <option value="CATALOGUE">CATALOGUE</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="p-dtype">Discount Type</label>
+            <select
+              id="p-dtype"
+              value={promoDiscountType}
+              onChange={(e) =>
+                setPromoDiscountType(e.target.value === "FIXED" ? "FIXED" : "PERCENTAGE")
+              }
+            >
+              <option value="PERCENTAGE">PERCENTAGE (bps)</option>
+              <option value="FIXED">FIXED (major units)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="p-val">
+              {promoDiscountType === "PERCENTAGE" ? "Basis Points (0-10000)" : "Fixed Amount"}
+            </label>
+            <input
+              id="p-val"
+              value={promoValueInput}
+              onChange={(e) => setPromoValueInput(e.target.value)}
+              required
+              pattern="\d+(\.\d{1,4})?"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="p-channels">Channels (comma-separated)</label>
+            <input
+              id="p-channels"
+              value={promoChannels}
+              onChange={(e) => setPromoChannels(e.target.value)}
+            />
+          </div>
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={upsertPromoMutation.isPending}
+            >
+              Save Promotion
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
+    </div>
+  );
+}

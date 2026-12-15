@@ -14,6 +14,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { pathToFileURL } from "node:url";
 import { OfflinePgPool, PgPool, type PgPoolLike } from "@super-ecommerce/db";
 import { createSuperCommerceGateway, type SuperCommerceGatewayOptions } from "./index.ts";
+import { createProductionHttpAccess, productionAccessFromEnv, productionStripeSecrets, type ProductionAccessOptions } from "./production-access.ts";
 
 async function readNodeRequestBody(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -23,8 +24,18 @@ async function readNodeRequestBody(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-export function createProductionNodeListener(gatewayOptions: SuperCommerceGatewayOptions = {}) {
-  const gateway = createSuperCommerceGateway(gatewayOptions);
+export function createProductionNodeListener(
+  gatewayOptions: Omit<SuperCommerceGatewayOptions, "stripeEndpointSecrets" | "customerSessionSecret"> & { access?: ProductionAccessOptions } = {},
+) {
+  const access = gatewayOptions.access ?? productionAccessFromEnv();
+  const core = createSuperCommerceGateway({
+    ...gatewayOptions,
+    stripeEndpointSecrets: productionStripeSecrets(access),
+    productionSettlement: true,
+    customerSessionSecret: access.customerSessionSecret?.trim(),
+  });
+  const allowOfflineCheckout = gatewayOptions.stripe?.fetchImpl !== undefined;
+  const gateway = { ...core, fetch: createProductionHttpAccess(core, access, allowOfflineCheckout) };
 
   const listener = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
@@ -71,14 +82,15 @@ export async function startProductionApiServer(options?: {
   port?: number;
   host?: string;
   pgPool?: PgPoolLike;
+  access?: ProductionAccessOptions;
 }) {
   const port = options?.port ?? Number(process.env["PORT"] ?? "4100");
-  const host = options?.host ?? process.env["HOST"] ?? "0.0.0.0";
+  const host = (options?.host ?? process.env["HOST"])?.trim() || "127.0.0.1";
   const pgPool =
     options?.pgPool ??
     (process.env["SUPER_PG_USE_WIRE"] === "1" ? PgPool.fromEnv() : new OfflinePgPool());
 
-  const { gateway, listener } = createProductionNodeListener({ pgPool });
+  const { gateway, listener } = createProductionNodeListener({ pgPool, access: options?.access });
   await gateway.ready();
 
   const server = createServer((req, res) => {

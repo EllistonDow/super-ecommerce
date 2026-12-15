@@ -87,6 +87,31 @@ function getDummyPgScryptFallback(): string {
   return cachedPgDummyScrypt;
 }
 
+interface AdminWithRoleRow {
+  admin_id: string;
+  email: string;
+  display_name: string;
+  role_slug: string;
+  password_hash: string;
+  is_active: boolean | string;
+  permissions_json: string | readonly AdminPermission[];
+}
+
+function enabledAdmin(value: AdminWithRoleRow["is_active"] | undefined): boolean {
+  return value === true || value === "true" || value === "t";
+}
+
+function findAdminWithRole(client: PgTxClient, email: string) {
+  return client.query<AdminWithRoleRow>(
+    `SELECT u.admin_id, u.email, u.display_name, u.role_slug, u.password_hash, u.is_active,
+            r.permissions_json
+     FROM admin_users u
+     JOIN admin_roles r ON r.role_slug = u.role_slug
+     WHERE u.email = $1`,
+    [email],
+  );
+}
+
 export class PgAdminAuthRbacService {
   private readonly pgPool: PgPoolLike;
   private readonly signingSecret: string;
@@ -413,22 +438,7 @@ export class PgAdminAuthRbacService {
     const normalizedEmail = email.toLowerCase().trim();
 
     return await this.runInTx(tx, async (q) => {
-      const userRes = await q.query<{
-        admin_id: string;
-        email: string;
-        display_name: string;
-        role_slug: string;
-        password_hash: string;
-        is_active: boolean;
-        permissions_json: string | readonly AdminPermission[];
-      }>(
-        `SELECT u.admin_id, u.email, u.display_name, u.role_slug, u.password_hash, u.is_active,
-                r.permissions_json
-         FROM admin_users u
-         JOIN admin_roles r ON r.role_slug = u.role_slug
-         WHERE u.email = $1`,
-        [normalizedEmail]
-      );
+      const userRes = await findAdminWithRole(q, normalizedEmail);
 
       const targetHash = userRes.rows[0]?.password_hash ?? getDummyPgScryptFallback();
       const verification = verifyAdminPasswordConstantTime(
@@ -439,7 +449,7 @@ export class PgAdminAuthRbacService {
 
       const matched =
         userRes.rows.length > 0 &&
-        Boolean(userRes.rows[0]!.is_active) &&
+        enabledAdmin(userRes.rows[0]!.is_active) &&
         verification.valid;
 
       if (matched && verification.needsRehash && userRes.rows[0]) {
@@ -553,7 +563,9 @@ export class PgAdminAuthRbacService {
     const verification = this.verifySessionToken(params.token);
 
     return await this.runInTx(tx, async (q) => {
-      if (!verification.valid || !verification.claims) {
+      const claims = verification.valid ? verification.claims : undefined;
+      const user = claims ? (await findAdminWithRole(q, claims.email)).rows[0] : undefined;
+      if (!claims || !user || user.admin_id !== claims.sub || !enabledAdmin(user.is_active)) {
         const audit = await this.recordAudit(
           {
             actorId: "anonymous",
@@ -565,7 +577,7 @@ export class PgAdminAuthRbacService {
               requiredPermission: params.requiredPermission,
               decision: "DENY_401",
               httpStatus: 401,
-              reason: verification.reason ?? "NO_TOKEN",
+              reason: verification.reason ?? "ACCOUNT_UNAVAILABLE",
             },
           },
           q
@@ -582,32 +594,20 @@ export class PgAdminAuthRbacService {
             requiredPermission: params.requiredPermission,
             decision: "DENY_401",
             httpStatus: 401,
-            detail: `Unauthenticated request blocked: ${verification.reason ?? "NO_TOKEN"}`,
+            detail: `Unauthenticated request blocked: ${verification.reason ?? "ACCOUNT_UNAVAILABLE"}`,
             timestampIso: audit.createdAt,
           },
         };
       }
 
-      const { claims } = verification;
-
-      // Query dynamic permissions from PostgreSQL for this role
-      const roleRes = await q.query<{ permissions_json: string | readonly AdminPermission[] }>(
-        `SELECT permissions_json FROM admin_roles WHERE role_slug = $1`,
-        [claims.role]
-      );
-
-      const dynamicPermissions: readonly AdminPermission[] =
-        roleRes.rows.length > 0
-          ? typeof roleRes.rows[0]!.permissions_json === "string"
-            ? JSON.parse(roleRes.rows[0]!.permissions_json)
-            : roleRes.rows[0]!.permissions_json
-          : [];
-
+      const dynamicPermissions: readonly AdminPermission[] = typeof user.permissions_json === "string"
+        ? JSON.parse(user.permissions_json)
+        : user.permissions_json;
       const principal: AdminPrincipal = {
-        userId: claims.sub,
-        email: claims.email,
-        displayName: claims.displayName,
-        role: claims.role,
+        userId: user.admin_id,
+        email: user.email,
+        displayName: user.display_name,
+        role: user.role_slug as AdminRole,
         permissions: dynamicPermissions,
       };
 

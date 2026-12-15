@@ -32,14 +32,18 @@ import {
   WorkflowConcurrentExecutionError,
 } from "@super-ecommerce/workflow";
 import {
+  buildCancelOrderWorkflow,
   buildCompleteCheckoutWorkflow,
   buildEditOrderWorkflow,
+  buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
   InvalidOrderCursorError,
   listOrderEditsFromPg,
+  PgAdminAuthRbacService,
   PgB2bOrganizationService,
   PgCustomerAuthAndCartService,
   PgCustomersService,
+  PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgMsiInventoryService,
   PgOrdersRepository,
@@ -47,10 +51,14 @@ import {
   PgStripePaymentIntentService,
   PgStripeWebhookService,
   PgTransactionalOutboxService,
+  ROLE_PERMISSION_MATRIX,
   StripeWebhookVerificationError,
   type AddStoreCreditInput,
+  type AdminPermission,
+  type CancelOrderInput,
   type CompleteCheckoutInput,
   type CreatePaymentIntentInput,
+  type DispatchFulfillmentInput,
   type EditOrderInput,
   type ListOrdersKeysetInput,
   type MsiInventoryServiceLike,
@@ -59,7 +67,11 @@ import {
   type SaveCustomerAddressInput,
   type StockReservationStatus,
   type SubmitB2bPurchaseOrderInput,
+  type UpsertPromotionInput,
+  type UpsertVoucherInput,
 } from "@super-ecommerce/core";
+import { renderProductionStorefrontHtml } from "@super-ecommerce/storefront";
+import { AdminSseEventBus, CommerceTelemetryRegistry } from "./telemetry.ts";
 import {
   SuperCommerceMcpServer,
   type CatalogHybridSearchQuery,
@@ -81,6 +93,10 @@ export interface SuperCommerceGatewayOptions {
   readonly inventoryService?: MsiInventoryServiceLike;
   readonly paymentGateway?: PaymentGatewayStrategy;
   readonly stripeEndpointSecrets?: string | readonly string[];
+  readonly stripe?: { readonly stripeSecretKey?: string; readonly fetchImpl?: typeof fetch };
+  readonly stripePublishableKey?: string;
+  readonly productionSettlement?: boolean;
+  readonly customerSessionSecret?: string;
   readonly maxGraphQlDepth?: number;
   readonly maxGraphQlAliases?: number;
 }
@@ -164,7 +180,7 @@ function jsonReplacer(_key: string, value: unknown): unknown {
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
-  "access-control-allow-headers": "content-type, authorization, stripe-signature",
+  "access-control-allow-headers": "content-type, authorization, stripe-signature, x-super-guest-token",
 };
 
 const ADMIN_SPA_DIST_DIR = resolve(
@@ -230,7 +246,7 @@ function tryServeAdminSpaStatic(pathname: string): Response | null {
   });
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+export function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, jsonReplacer), {
     status,
     headers: {
@@ -307,9 +323,13 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   const workflowStore = new PgWorkflowStateStore(pgPool);
   const ordersRepo = new PgOrdersRepository(pgPool);
   const subledger = new PgDoubleEntryLedgerService(pgPool);
+  const adminRbacService = new PgAdminAuthRbacService(pgPool);
   const customersService = new PgCustomersService(pgPool);
-  const customerCartService = new PgCustomerAuthAndCartService(pgPool);
-  const paymentIntentService = new PgStripePaymentIntentService({ pool: pgPool });
+  const discountsService = new PgDiscountsAndVouchersService(pgPool);
+  const telemetry = new CommerceTelemetryRegistry();
+  const adminSseBus = new AdminSseEventBus();
+  const customerCartService = new PgCustomerAuthAndCartService(pgPool, { signingSecret: options.customerSessionSecret });
+  const paymentIntentService = new PgStripePaymentIntentService({ ...options.stripe, pool: pgPool });
   const pgPim = pgPool instanceof OfflinePgPool ? undefined : new PgPimAdapter(pgPool);
   const pimAdapter = pgPim ?? new StatefulPimAdapter();
   const mcpServer = new SuperCommerceMcpServer(
@@ -345,6 +365,22 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     outboxService,
   });
 
+  const fulfillmentWorkflow = buildFulfillmentDispatchWorkflow({
+    inventoryService,
+    outboxService,
+    ordersRepository: ordersRepo,
+    pgPool,
+  });
+
+  const cancelOrderWorkflow = buildCancelOrderWorkflow({
+    inventoryService,
+    paymentGateway: defaultPaymentGateway,
+    outboxService,
+    storeCreditLedger: customersService,
+    ordersRepository: ordersRepo,
+    pgPool,
+  });
+
   const b2bService = new PgB2bOrganizationService({
     pool: pgPool,
     inventoryService,
@@ -361,7 +397,13 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
 
   const sagaRecoveryWorker = new SagaRecoveryWorker({
     store: workflowStore,
-    workflows: [checkoutWorkflow, rmaWorkflow, orderEditWorkflow],
+    workflows: [
+      checkoutWorkflow,
+      rmaWorkflow,
+      orderEditWorkflow,
+      fulfillmentWorkflow,
+      cancelOrderWorkflow,
+    ],
   });
 
   const stripeWebhookService = new PgStripeWebhookService({
@@ -370,6 +412,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       "whsec_super_ecommerce_2026_active",
       "whsec_super_ecommerce_2025_rollover",
     ],
+    requireCheckoutBinding: options.productionSettlement,
     inventoryService,
     outboxService,
   });
@@ -442,6 +485,20 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         if (!isReady) await ensureReady();
         return listOrderEditsFromPg(pgPool, params);
       },
+      fulfill: async (params: { idempotencyKey: string; input: DispatchFulfillmentInput }) => {
+        if (!isReady) await ensureReady();
+        return fulfillmentWorkflow.execute(params.input, {
+          idempotencyKey: params.idempotencyKey,
+          store: workflowStore,
+        });
+      },
+      cancel: async (params: { idempotencyKey: string; input: CancelOrderInput }) => {
+        if (!isReady) await ensureReady();
+        return cancelOrderWorkflow.execute(params.input, {
+          idempotencyKey: params.idempotencyKey,
+          store: workflowStore,
+        });
+      },
     },
     customers: {
       list: async (limit = 50) => {
@@ -467,6 +524,32 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       listAddresses: async (customerId: string) => {
         if (!isReady) await ensureReady();
         return customerCartService.listAddresses(customerId);
+      },
+      getProfile: async (customerId: string) => {
+        if (!isReady) await ensureReady();
+        return customersService.getCustomer(customerId);
+      },
+      listOrders: async (params: {
+        customerId: string;
+        limit?: number;
+        cursor?: string;
+        direction?: "next" | "prev";
+      }) => {
+        if (!isReady) await ensureReady();
+        return ordersRepo.listOrdersKeyset({
+          customerId: params.customerId,
+          limit: params.limit,
+          cursor: params.cursor,
+          direction: params.direction,
+        });
+      },
+      getOrder: async (params: { customerId: string; orderId: string }) => {
+        if (!isReady) await ensureReady();
+        const found = await ordersRepo.getOrder(params.orderId);
+        if (!found || found.order.customerId !== params.customerId) {
+          return null;
+        }
+        return found;
       },
     },
     carts: {
@@ -556,6 +639,48 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         if (!isReady) await ensureReady();
         return inventoryService.listAllSlots(limit);
       },
+      adjustSlot: async (input: {
+        warehouseId: string;
+        variantId: string;
+        quantityOnHand: number;
+        priorityRank?: number;
+        linkedToChannel?: boolean;
+        supportsShippingZone?: boolean;
+      }) => {
+        if (!isReady) await ensureReady();
+        const warehouseId = input.warehouseId.trim();
+        const variantId = input.variantId.trim();
+        if (!warehouseId || !variantId) {
+          throw new Error("warehouseId and variantId are required");
+        }
+        if (!Number.isSafeInteger(input.quantityOnHand) || input.quantityOnHand < 0) {
+          throw new Error("quantityOnHand must be a non-negative integer");
+        }
+        const existing = await inventoryService.getSlot(warehouseId, variantId);
+        const reserved = existing?.quantityReserved ?? 0;
+        const allocated = existing?.quantityAllocated ?? 0;
+        if (input.quantityOnHand < reserved + allocated) {
+          throw new Error(
+            `quantityOnHand (${input.quantityOnHand}) cannot be below reserved (${reserved}) + allocated (${allocated})`
+          );
+        }
+        const updatedSlot = {
+          warehouseId,
+          variantId,
+          priorityRank:
+            input.priorityRank !== undefined && Number.isSafeInteger(input.priorityRank)
+              ? Math.max(1, input.priorityRank)
+              : (existing?.priorityRank ?? 1),
+          linkedToChannel: input.linkedToChannel ?? existing?.linkedToChannel ?? true,
+          supportsShippingZone:
+            input.supportsShippingZone ?? existing?.supportsShippingZone ?? true,
+          quantityOnHand: input.quantityOnHand,
+          quantityReserved: reserved,
+          quantityAllocated: allocated,
+        };
+        await inventoryService.upsertExternalSlots([updatedSlot], { preserveAllocated: true });
+        return (await inventoryService.getSlot(warehouseId, variantId)) ?? updatedSlot;
+      },
       listReservations: async (statusFilter?: StockReservationStatus) => {
         if (!isReady) await ensureReady();
         return inventoryService.listReservations(statusFilter);
@@ -630,6 +755,47 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         mcpServer.diagnosePriceWaterfall(input),
       listLogs: async (limit = 25) => mcpServer.listInvocationLogs(limit),
     },
+    rbac: {
+      listRoles: async () => {
+        if (!isReady) await ensureReady();
+        return adminRbacService.listRoles();
+      },
+      listUsers: async () => {
+        if (!isReady) await ensureReady();
+        return adminRbacService.listUsers();
+      },
+      listAuditLogs: async (limit = 50) => {
+        if (!isReady) await ensureReady();
+        const boundedLimit = Number.isFinite(limit) ? Math.min(200, Math.max(1, Math.trunc(limit))) : 50;
+        return adminRbacService.listAuditLogs(boundedLimit);
+      },
+      upsertRole: async (input: {
+        roleSlug: string;
+        displayName: string;
+        description?: string;
+        permissions: readonly AdminPermission[];
+      }) => {
+        if (!isReady) await ensureReady();
+        const slug = input.roleSlug.trim().toUpperCase();
+        if (!/^[A-Z][A-Z0-9_]{1,48}$/.test(slug)) {
+          throw new Error("Invalid roleSlug format (expected A-Z, 0-9, _)");
+        }
+        const allowed = new Set<string>(ROLE_PERMISSION_MATRIX.SUPER_ADMIN);
+        const deduped = [...new Set(input.permissions)];
+        if (deduped.some((p) => !allowed.has(p))) {
+          throw new Error("Unknown AdminPermission in permissions array");
+        }
+        if (slug === "SUPER_ADMIN" && !deduped.includes("configurator:deploy_dag")) {
+          throw new Error("SUPER_ADMIN must retain configurator:deploy_dag permission");
+        }
+        return adminRbacService.createOrUpdateRole({
+          roleSlug: slug,
+          displayName: input.displayName.trim() || slug,
+          description: input.description ?? "",
+          permissions: deduped,
+        });
+      },
+    },
     pim: {
       getSyncStatus: async () => {
         if (pgPim && !isReady) await ensureReady();
@@ -649,6 +815,10 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         const payload = simulateFault ? INVALID_PIM_EXPORT_FAULT_DEMO : SAMPLE_AKENEO_PIM_EXPORT;
         return pimAdapter.ingestPimPayload(payload);
       },
+      ingestPayload: async (payload: PimIngestionPayload) => {
+        if (pgPim && !isReady) await ensureReady();
+        return pimAdapter.ingestPimPayload(payload);
+      },
       previewSync: async (payload?: PimIngestionPayload) => {
         if (pgPim && !isReady) await ensureReady();
         return pimAdapter.previewSync(payload ?? SAMPLE_AKENEO_PIM_EXPORT);
@@ -663,17 +833,215 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         return pimAdapter.listMaterializedProjections();
       },
     },
+    channels: {
+      list: async (includeInactive = false) => {
+        if (!isReady) await ensureReady();
+        const res = await pgPool.query<{
+          id: string;
+          slug: string;
+          name: string;
+          currency_code: string;
+          default_country: string;
+          tax_inclusion_mode: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
+          stock_availability_mode: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
+          allocation_strategy: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
+          reservation_ttl_seconds: string;
+          is_active: boolean | string;
+        }>(
+          `SELECT * FROM channels
+           ${includeInactive ? "" : "WHERE is_active = true"}
+           ORDER BY slug ASC`
+        );
+        return res.rows.map((row) => ({
+          id: row.id,
+          slug: row.slug,
+          name: row.name,
+          currencyCode: row.currency_code.trim(),
+          defaultCountry: row.default_country.trim(),
+          taxInclusionMode: row.tax_inclusion_mode,
+          stockAvailabilityMode: row.stock_availability_mode,
+          allocationStrategy: row.allocation_strategy,
+          reservationTtlSeconds: Number(row.reservation_ttl_seconds || "900"),
+          isActive: row.is_active === true || row.is_active === "true" || row.is_active === "t",
+        }));
+      },
+      upsert: async (input: {
+        slug: string;
+        name: string;
+        currencyCode: string;
+        defaultCountry: string;
+        taxInclusionMode?: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
+        stockAvailabilityMode?: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
+        allocationStrategy?: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
+        reservationTtlSeconds?: number;
+        isActive?: boolean;
+      }) => {
+        if (!isReady) await ensureReady();
+        const slug = input.slug.trim().toLowerCase();
+        if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)) {
+          throw new Error("Invalid channel slug format (lowercase alphanumeric and hyphens)");
+        }
+        const currencyCode = input.currencyCode.trim().toUpperCase();
+        if (!/^[A-Z]{3}$/.test(currencyCode)) {
+          throw new Error("currencyCode must be a 3-letter ISO-4217 code");
+        }
+        const defaultCountry = input.defaultCountry.trim().toUpperCase();
+        if (!/^[A-Z]{2}$/.test(defaultCountry)) {
+          throw new Error("defaultCountry must be a 2-letter ISO-3166 code");
+        }
+        const taxMode =
+          input.taxInclusionMode === "TAX_INCLUSIVE" ? "TAX_INCLUSIVE" : "TAX_EXCLUSIVE";
+        const stockMode =
+          input.stockAvailabilityMode === "SHIPPING_ZONE_INTERSECTION"
+            ? "SHIPPING_ZONE_INTERSECTION"
+            : "DIRECT_CHANNEL_WAREHOUSES";
+        const allocStrategy =
+          input.allocationStrategy === "PRIORITIZE_RANK_ORDER"
+            ? "PRIORITIZE_RANK_ORDER"
+            : "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
+        const ttl =
+          input.reservationTtlSeconds !== undefined &&
+          Number.isSafeInteger(input.reservationTtlSeconds) &&
+          input.reservationTtlSeconds >= 0
+            ? input.reservationTtlSeconds
+            : 900;
+        const isActive = input.isActive ?? true;
+        const res = await pgPool.query<{
+          id: string;
+          slug: string;
+          name: string;
+          currency_code: string;
+          default_country: string;
+          tax_inclusion_mode: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
+          stock_availability_mode: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
+          allocation_strategy: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
+          reservation_ttl_seconds: string;
+          is_active: boolean | string;
+        }>(
+          `INSERT INTO channels (
+             slug, name, currency_code, default_country,
+             tax_inclusion_mode, stock_availability_mode, allocation_strategy,
+             reservation_ttl_seconds, is_active
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (slug) DO UPDATE SET
+             name = EXCLUDED.name,
+             currency_code = EXCLUDED.currency_code,
+             default_country = EXCLUDED.default_country,
+             tax_inclusion_mode = EXCLUDED.tax_inclusion_mode,
+             stock_availability_mode = EXCLUDED.stock_availability_mode,
+             allocation_strategy = EXCLUDED.allocation_strategy,
+             reservation_ttl_seconds = EXCLUDED.reservation_ttl_seconds,
+             is_active = EXCLUDED.is_active,
+             updated_at = now()
+           RETURNING *`,
+          [
+            slug,
+            input.name.trim() || slug,
+            currencyCode,
+            defaultCountry,
+            taxMode,
+            stockMode,
+            allocStrategy,
+            ttl,
+            isActive,
+          ]
+        );
+        const row = res.rows[0]!;
+        return {
+          id: row.id,
+          slug: row.slug,
+          name: row.name,
+          currencyCode: row.currency_code.trim(),
+          defaultCountry: row.default_country.trim(),
+          taxInclusionMode: row.tax_inclusion_mode,
+          stockAvailabilityMode: row.stock_availability_mode,
+          allocationStrategy: row.allocation_strategy,
+          reservationTtlSeconds: Number(row.reservation_ttl_seconds || "900"),
+          isActive: row.is_active === true || row.is_active === "true" || row.is_active === "t",
+        };
+      },
+    },
+    discounts: {
+      listVouchers: async (limit = 50) => {
+        if (!isReady) await ensureReady();
+        return discountsService.listVouchers(limit);
+      },
+      upsertVoucher: async (input: UpsertVoucherInput) => {
+        if (!isReady) await ensureReady();
+        return discountsService.upsertVoucher(input);
+      },
+      toggleVoucher: async (code: string) => {
+        if (!isReady) await ensureReady();
+        return discountsService.toggleVoucher(code);
+      },
+      listPromotions: async (limit = 50) => {
+        if (!isReady) await ensureReady();
+        return discountsService.listPromotions(limit);
+      },
+      upsertPromotion: async (input: UpsertPromotionInput) => {
+        if (!isReady) await ensureReady();
+        return discountsService.upsertPromotion(input);
+      },
+    },
   };
 
-  /**
-   * Web Standard `fetch` handler (`(req: Request) => Promise<Response>`).
-   */
-  async function fetch(req: Request): Promise<Response> {
+  async function handleGatewayRequest(req: Request): Promise<Response> {
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
     if (!isReady) await ensureReady();
     const url = new URL(req.url);
+
+    if (req.method === "GET" && url.pathname === "/") {
+      const activeChannels = await rpcClient.channels.list(false);
+      const fallbackChannel = {
+        id: "ch-us-retail",
+        slug: "us-retail",
+        name: "US Flagship",
+        currencyCode: "USD",
+        defaultCountry: "US",
+        taxInclusionMode: "TAX_EXCLUSIVE" as const,
+        stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES" as const,
+        allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK" as const,
+        reservationTtlSeconds: 900,
+        isActive: true,
+      };
+      const channels = activeChannels.length > 0 ? activeChannels : [fallbackChannel];
+      const requestedSlug = url.searchParams.get("channel") ?? channels[0]!.slug;
+      const activeChannel =
+        channels.find((c) => c.slug === requestedSlug) ?? channels[0]!;
+      const catalogProjections = await rpcClient.catalog.search({
+        channelSlug: activeChannel.slug,
+      });
+      const html = renderProductionStorefrontHtml({
+        activeChannel,
+        channels,
+        projections: catalogProjections,
+        stripePublishableKey:
+          options.stripePublishableKey ?? process.env["STRIPE_PUBLISHABLE_KEY"],
+      });
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-cache",
+        },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/metrics") {
+      return new Response(telemetry.renderPrometheusMetrics(), {
+        status: 200,
+        headers: {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/admin/events") {
+      return adminSseBus.createSseResponse({ signal: req.signal });
+    }
 
     if (req.method === "GET" && (url.pathname === "/admin-spa" || url.pathname.startsWith("/admin-spa/"))) {
       const spaRes = tryServeAdminSpaStatic(url.pathname);
@@ -692,7 +1060,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       }
       return jsonResponse({
         status: "ok",
-        version: "0.4.0",
+        version: "0.4.1",
         engine: "super-ecommerce",
         database: "postgres",
         storage: "postgresql",
@@ -708,7 +1076,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.4.0",
+          version: "0.4.1",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -718,30 +1086,45 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           "/webhooks/stripe": { post: { summary: "HMAC-SHA256 verified Stripe Webhook receiver" } },
           "/rpc/catalog.search": { post: { summary: "0-JOIN CQRS projection search" } },
           "/rpc/catalog.hybridSearch": { post: { summary: "BM25 + Vector RRF hybrid search" } },
+          "/rpc/channels.list": { post: { summary: "List configured sales channels and currency/tax policies" } },
+          "/rpc/channels.upsert": { post: { summary: "Create or update sales channel currency, tax, and MSI policy" } },
           "/rpc/pricing.calculate": { post: { summary: "Two-pass Hare-Niemeyer + Margin Floor Guard pricing" } },
           "/rpc/customers.list": { post: { summary: "List C-end customers & store credit balances" } },
+          "/rpc/customers.addStoreCredit": { post: { summary: "Append store credit adjustment to customer ledger" } },
           "/rpc/customers.register": { post: { summary: "Register C-end customer with salted scrypt password" } },
           "/rpc/customers.login": { post: { summary: "Authenticate C-end customer & atomically merge guest cart" } },
           "/rpc/customers.saveAddress": { post: { summary: "Upsert customer shipping/billing address book entry" } },
           "/rpc/customers.listAddresses": { post: { summary: "List customer saved addresses" } },
+          "/rpc/customers.me": { post: { summary: "Get authenticated customer profile and store credit balance" } },
+          "/rpc/customers.listOrders": { post: { summary: "List orders belonging to the authenticated customer" } },
+          "/rpc/customers.getOrder": { post: { summary: "Fetch single order & returns owned by authenticated customer" } },
           "/rpc/carts.createOrGet": { post: { summary: "Create or retrieve persistent multi-channel PostgreSQL cart" } },
           "/rpc/carts.get": { post: { summary: "Hydrate persistent cart with live Rust pricing" } },
           "/rpc/carts.listRecent": { post: { summary: "List recent active & merged persistent carts" } },
           "/rpc/carts.upsertLine": { post: { summary: "Add, update, or remove persistent cart line" } },
           "/rpc/carts.applyVoucher": { post: { summary: "Apply voucher discount to persistent cart" } },
           "/rpc/carts.mergeGuestCart": { post: { summary: "Atomically merge guest cart into member cart" } },
-          "/rpc/payments.createIntent": { post: { summary: "Create dual-mode Stripe PaymentIntent (REST or 3DS simulator)" } },
-          "/rpc/payments.complete3ds": { post: { summary: "Complete 3DS authentication challenge on PaymentIntent" } },
-          "/rpc/payments.captureIntent": { post: { summary: "Capture manual-capture PaymentIntent" } },
+          "/rpc/payments.createIntent": { post: { summary: options.productionSettlement
+            ? "Quote an owned cart and create a manual Stripe intent: {cartId, idempotencyKey}"
+            : "Create dual-mode Stripe PaymentIntent (REST or 3DS simulator)" } },
+          ...(!options.productionSettlement ? {
+            "/rpc/payments.complete3ds": { post: { summary: "Complete simulated 3DS on PaymentIntent" } },
+            "/rpc/payments.captureIntent": { post: { summary: "Capture manual-capture PaymentIntent" } },
+          } : {}),
           "/rpc/payments.listRecent": { post: { summary: "List recent Stripe PaymentIntents" } },
-          "/rpc/checkout.complete": { post: { summary: "5-step Durable Saga checkout with mutual-exclusion lease" } },
+          "/rpc/checkout.complete": { post: { summary: options.productionSettlement
+            ? "Settle a Stripe-authorized quote: {checkoutId, paymentIntentId}"
+            : "5-step Durable Saga checkout with mutual-exclusion lease" } },
           "/rpc/rma.processReturn": { post: { summary: "Multi-wave partial RMA return & refund Saga" } },
           "/rpc/orders.list": { post: { summary: "Keyset-paginated orders query" } },
           "/rpc/orders.get": { post: { summary: "Hydrated order & returns lookup" } },
           "/rpc/orders.edit": { post: { summary: "OMS pre-fulfillment Order Editing Saga with inventory & ledger delta" } },
           "/rpc/orders.listEdits": { post: { summary: "List OMS pre-fulfillment order edit audit records" } },
+          "/rpc/orders.fulfill": { post: { summary: "Dispatch order fulfillment Saga & deduct MSI allocated stock" } },
+          "/rpc/orders.cancel": { post: { summary: "Cancel unfulfilled order Saga, release stock & refund payment" } },
           "/rpc/orders.analyticsBySku": { post: { summary: "Normalized order_lines SKU revenue & tax aggregation" } },
           "/rpc/inventory.listSlots": { post: { summary: "List MSI warehouse stock slots" } },
+          "/rpc/inventory.adjustSlot": { post: { summary: "Create or adjust MSI warehouse slot on-hand stock" } },
           "/rpc/inventory.listReservations": { post: { summary: "List active & reaped MSI stock reservations" } },
           "/rpc/inventory.reapExpiredReservations": { post: { summary: "Reap expired TTL reservations & B2B holds" } },
           "/rpc/outbox.listPending": { post: { summary: "List pending transactional outbox events" } },
@@ -751,6 +1134,25 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           "/rpc/b2b.listPurchaseOrders": { post: { summary: "List B2B purchase orders" } },
           "/rpc/b2b.submitPo": { post: { summary: "Enterprise B2B purchase order submission & 72h hold" } },
           "/rpc/b2b.decidePo": { post: { summary: "Approve or reject pending B2B purchase order" } },
+          "/rpc/rbac.listRoles": { post: { summary: "List PostgreSQL dynamic RBAC roles and permissions" } },
+          "/rpc/rbac.listUsers": { post: { summary: "List admin users and active status" } },
+          "/rpc/rbac.listAuditLogs": { post: { summary: "List immutable admin RBAC audit logs" } },
+          "/rpc/rbac.upsertRole": { post: { summary: "Create or update dynamic RBAC role permissions" } },
+          "/rpc/pim.getSyncStatus": { post: { summary: "Get PIM ingestion audit history and materialized projections" } },
+          "/rpc/pim.preview": { post: { summary: "Preview topological PIM catalog diff without committing" } },
+          "/rpc/pim.sync": { post: { summary: "Ingest sample or custom PIM catalog payload atomically" } },
+          "/rpc/pim.listLogs": { post: { summary: "List PIM ingestion audit logs" } },
+          "/rpc/pim.listProjections": { post: { summary: "List materialized PIM catalog channel projections" } },
+          "/rpc/mcp.listTools": { post: { summary: "List MCP diagnostic tools" } },
+          "/rpc/mcp.listLogs": { post: { summary: "List MCP diagnostic audit logs" } },
+          "/rpc/mcp.diagnoseWaterfall": { post: { summary: "Run MCP price waterfall diagnostic analysis" } },
+          "/rpc/discounts.listVouchers": { post: { summary: "List configured order vouchers and redemption counts" } },
+          "/rpc/discounts.upsertVoucher": { post: { summary: "Create or update voucher code, rules, and usage limit" } },
+          "/rpc/discounts.toggleVoucher": { post: { summary: "Toggle voucher active state" } },
+          "/rpc/discounts.listPromotions": { post: { summary: "List catalogue and order promotions" } },
+          "/rpc/discounts.upsertPromotion": { post: { summary: "Create or update catalogue/order promotion" } },
+          "/metrics": { get: { summary: "Prometheus text exposition metrics" } },
+          "/api/admin/events": { get: { summary: "Live Admin Server-Sent Events (SSE) telemetry stream" } },
         },
       });
     }
@@ -802,6 +1204,11 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           rawBody,
           signatureHeader,
         });
+        adminSseBus.publish({
+          type: "webhook.stripe",
+          channel: "stripe",
+          summary: `Processed Stripe webhook ${result.eventType} (${result.eventId})`,
+        });
         return jsonResponse({ ok: true, data: result }, 200);
       } catch (err) {
         if (err instanceof StripeWebhookVerificationError) {
@@ -828,7 +1235,34 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     if (req.method === "POST" && url.pathname.startsWith("/rpc/")) {
       const procedure = url.pathname.slice("/rpc/".length);
       const body = (await req.json()) as Record<string, unknown>;
+      const rpcStart = process.hrtime.bigint();
+      const response = await dispatchRpcProcedure(procedure, body);
+      const rpcDurationUs = Number(process.hrtime.bigint() - rpcStart) / 1_000;
+      telemetry.recordRpcCall({ procedure, ok: response.ok, durationUs: rpcDurationUs });
+      if (
+        response.ok &&
+        (procedure === "checkout.complete" ||
+          procedure === "orders.edit" ||
+          procedure === "orders.fulfill" ||
+          procedure === "orders.cancel" ||
+          procedure === "rma.processReturn" ||
+          procedure === "b2b.decidePo" ||
+          procedure === "pim.sync" ||
+          procedure === "discounts.upsertVoucher")
+      ) {
+        adminSseBus.publish({
+          type: `rpc.${procedure}`,
+          channel: typeof body["channelSlug"] === "string" ? body["channelSlug"] : "global",
+          summary: `Completed ${procedure} (${Math.round(rpcDurationUs)} us)`,
+        });
+      }
+      return response;
+    }
 
+    async function dispatchRpcProcedure(
+      procedure: string,
+      body: Record<string, unknown>
+    ): Promise<Response> {
       switch (procedure) {
         case "catalog.search": {
           const hits = await rpcClient.catalog.search(
@@ -951,9 +1385,61 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           return jsonResponse({ ok: true, data: status });
         }
         case "pim.sync": {
+          if (body["payload"] !== undefined) {
+            try {
+              const res = await rpcClient.pim.ingestPayload(
+                body["payload"] as PimIngestionPayload
+              );
+              return jsonResponse({ ok: res.ok, data: res }, res.ok ? 200 : 422);
+            } catch (err) {
+              if (err instanceof PimCatalogConflictError) {
+                return jsonResponse({ ok: false, error: err.message }, 409);
+              }
+              if (err instanceof InvalidPimPayloadError) {
+                return jsonResponse({ ok: false, error: err.message }, 400);
+              }
+              throw err;
+            }
+          }
           const simulateFault = Boolean(body["simulateFault"]);
           const res = await rpcClient.pim.syncSample(simulateFault);
           return jsonResponse({ ok: true, data: res });
+        }
+        case "channels.list": {
+          const channels = await rpcClient.channels.list(Boolean(body["includeInactive"]));
+          return jsonResponse({ ok: true, data: channels });
+        }
+        case "channels.upsert": {
+          try {
+            const raw = body as Record<string, unknown>;
+            const channel = await rpcClient.channels.upsert({
+              slug: String(raw["slug"] ?? ""),
+              name: String(raw["name"] ?? ""),
+              currencyCode: String(raw["currencyCode"] ?? "USD"),
+              defaultCountry: String(raw["defaultCountry"] ?? "US"),
+              taxInclusionMode:
+                raw["taxInclusionMode"] === "TAX_INCLUSIVE" ? "TAX_INCLUSIVE" : "TAX_EXCLUSIVE",
+              stockAvailabilityMode:
+                raw["stockAvailabilityMode"] === "SHIPPING_ZONE_INTERSECTION"
+                  ? "SHIPPING_ZONE_INTERSECTION"
+                  : "DIRECT_CHANNEL_WAREHOUSES",
+              allocationStrategy:
+                raw["allocationStrategy"] === "PRIORITIZE_RANK_ORDER"
+                  ? "PRIORITIZE_RANK_ORDER"
+                  : "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+              reservationTtlSeconds:
+                raw["reservationTtlSeconds"] !== undefined
+                  ? Number(raw["reservationTtlSeconds"])
+                  : undefined,
+              isActive: typeof raw["isActive"] === "boolean" ? raw["isActive"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: channel });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
         }
         case "pim.preview": {
           const payload = body["payload"] as PimIngestionPayload | undefined;
@@ -977,32 +1463,48 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           return jsonResponse({ ok: true, data: stats });
         }
         case "orders.edit": {
-          const rawBody = body as unknown as {
-            idempotencyKey: string;
-            input: EditOrderInput & { actorId?: string };
-          };
-          const normalizedEditInput: EditOrderInput = {
-            ...rawBody.input,
-            editedBy: String(rawBody.input.editedBy ?? rawBody.input.actorId ?? "admin"),
-            revisedShippingBaseAmount:
-              rawBody.input.revisedShippingBaseAmount !== undefined
-                ? toBigIntMinor(rawBody.input.revisedShippingBaseAmount)
-                : undefined,
-            lineMutations: rawBody.input.lineMutations.map((m) => {
-              const rawMut = m as unknown as Record<string, unknown>;
-              return {
-                ...m,
-                quantity: Number(rawMut["quantity"] ?? rawMut["newQuantity"] ?? 0),
-                baseUnitPrice:
-                  m.baseUnitPrice !== undefined ? toBigIntMinor(m.baseUnitPrice) : undefined,
-              };
-            }),
-          };
-          const editRes = await rpcClient.orders.edit({
-            idempotencyKey: rawBody.idempotencyKey,
-            input: normalizedEditInput,
-          });
-          return jsonResponse({ ok: true, data: editRes });
+          try {
+            const rawBody = body as unknown as {
+              idempotencyKey?: string;
+              input?: EditOrderInput & { actorId?: string };
+            };
+            if (!rawBody.input || !Array.isArray(rawBody.input.lineMutations)) {
+              return jsonResponse({ ok: false, error: "Invalid order edit input: lineMutations array required" }, 400);
+            }
+            const normalizedEditInput: EditOrderInput = {
+              ...rawBody.input,
+              editedBy: String(rawBody.input.editedBy ?? rawBody.input.actorId ?? "admin"),
+              revisedShippingBaseAmount:
+                rawBody.input.revisedShippingBaseAmount !== undefined
+                  ? toBigIntMinor(rawBody.input.revisedShippingBaseAmount)
+                  : undefined,
+              lineMutations: rawBody.input.lineMutations.map((m) => {
+                const rawMut = m as unknown as Record<string, unknown>;
+                return {
+                  ...m,
+                  quantity: Number(rawMut["quantity"] ?? rawMut["newQuantity"] ?? 0),
+                  baseUnitPrice:
+                    m.baseUnitPrice !== undefined ? toBigIntMinor(m.baseUnitPrice) : undefined,
+                };
+              }),
+            };
+            const editRes = await rpcClient.orders.edit({
+              idempotencyKey: String(rawBody.idempotencyKey ?? `oe_${Date.now()}`),
+              input: normalizedEditInput,
+            });
+            return jsonResponse({ ok: true, data: editRes });
+          } catch (err) {
+            if (err instanceof WorkflowConcurrentExecutionError) {
+              return jsonResponse(
+                { ok: false, code: "WORKFLOW_CONCURRENT_EXECUTION", error: err.message },
+                409
+              );
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
         }
         case "orders.listEdits": {
           const edits = await rpcClient.orders.listEdits({
@@ -1010,6 +1512,54 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
           });
           return jsonResponse({ ok: true, data: edits });
+        }
+        case "orders.fulfill": {
+          try {
+            const rawBody = body as unknown as {
+              idempotencyKey: string;
+              input: DispatchFulfillmentInput;
+            };
+            const res = await rpcClient.orders.fulfill({
+              idempotencyKey: String(rawBody.idempotencyKey ?? `ful_${Date.now()}`),
+              input: rawBody.input,
+            });
+            return jsonResponse({ ok: true, data: res });
+          } catch (err) {
+            if (err instanceof WorkflowConcurrentExecutionError) {
+              return jsonResponse(
+                { ok: false, code: "WORKFLOW_CONCURRENT_EXECUTION", error: err.message },
+                409
+              );
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
+        }
+        case "orders.cancel": {
+          try {
+            const rawBody = body as unknown as {
+              idempotencyKey: string;
+              input: CancelOrderInput;
+            };
+            const res = await rpcClient.orders.cancel({
+              idempotencyKey: String(rawBody.idempotencyKey ?? `cancel_${Date.now()}`),
+              input: rawBody.input,
+            });
+            return jsonResponse({ ok: true, data: res });
+          } catch (err) {
+            if (err instanceof WorkflowConcurrentExecutionError) {
+              return jsonResponse(
+                { ok: false, code: "WORKFLOW_CONCURRENT_EXECUTION", error: err.message },
+                409
+              );
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
         }
         case "customers.list": {
           const customers = await rpcClient.customers.list(
@@ -1070,6 +1620,46 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           const addrs = await rpcClient.customers.listAddresses(String(body["customerId"] ?? ""));
           return jsonResponse({ ok: true, data: addrs });
         }
+        case "customers.me": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const profile = await rpcClient.customers.getProfile(customerId);
+          if (!profile) return jsonResponse({ ok: false, error: "Customer not found" }, 404);
+          return jsonResponse({ ok: true, data: profile });
+        }
+        case "customers.listOrders": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          try {
+            const page = await rpcClient.customers.listOrders({
+              customerId,
+              limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+              cursor: typeof body["cursor"] === "string" ? body["cursor"] : undefined,
+              direction: body["direction"] === "prev" ? "prev" : "next",
+            });
+            return jsonResponse({ ok: true, data: page });
+          } catch (err) {
+            if (err instanceof InvalidOrderCursorError) {
+              return jsonResponse({ ok: false, code: "INVALID_ORDER_CURSOR", error: err.message }, 400);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "customers.getOrder": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          const orderId = typeof body["orderId"] === "string" ? body["orderId"].trim() : "";
+          if (!customerId || !orderId) {
+            return jsonResponse({ ok: false, error: "customerId and orderId are required" }, 400);
+          }
+          const found = await rpcClient.customers.getOrder({ customerId, orderId });
+          if (!found) {
+            return jsonResponse({ ok: false, error: `Order '${orderId}' not found` }, 404);
+          }
+          return jsonResponse({ ok: true, data: found });
+        }
         case "carts.createOrGet": {
           const raw = body as Record<string, unknown>;
           const cart = await rpcClient.carts.createOrGet({
@@ -1099,7 +1689,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           const carts = await rpcClient.carts.listRecent(
             typeof body["limit"] === "number" ? body["limit"] : undefined
           );
-          return jsonResponse({ ok: true, data: carts });
+          return jsonResponse({ ok: true, data: carts.map(({ guestToken: _guestToken, ...cart }) => cart) });
         }
         case "carts.upsertLine": {
           const raw = body as Record<string, unknown>;
@@ -1116,15 +1706,46 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         }
         case "carts.applyVoucher": {
           const raw = body as Record<string, unknown>;
+          const cartId = String(raw["cartId"] ?? "");
           const vdRaw = (raw["discount"] ?? raw["voucherDiscount"]) as
             | Record<string, unknown>
             | null
             | undefined;
+          const requestedCode =
+            typeof raw["voucherCode"] === "string" ? raw["voucherCode"].trim() : "";
+
+          if (!vdRaw && requestedCode) {
+            const cart = await rpcClient.carts.get(cartId);
+            if (!cart) {
+              return jsonResponse({ ok: false, error: "Cart not found" }, 404);
+            }
+            const resolved = await discountsService.resolveActiveVoucherForCart({
+              code: requestedCode,
+              channelSlug: cart.channelSlug,
+              subtotalNetAmount: cart.pricing.subtotalNetAmount,
+            });
+            if (!resolved.valid || !resolved.voucher || !resolved.discountRecord) {
+              return jsonResponse(
+                {
+                  ok: false,
+                  code: resolved.reason ?? "VOUCHER_INVALID",
+                  error: `Voucher '${requestedCode}' is not eligible (${resolved.reason ?? "INVALID"})`,
+                },
+                422
+              );
+            }
+            const updatedCart = await rpcClient.carts.applyVoucher({
+              cartId,
+              voucherCode: resolved.voucher.code,
+              discount: resolved.discountRecord,
+            });
+            return jsonResponse({ ok: true, data: updatedCart });
+          }
+
           const vdVal = vdRaw?.["value"] as Record<string, unknown> | undefined;
           const updatedCart = await rpcClient.carts.applyVoucher({
-            cartId: String(raw["cartId"]),
-            voucherCode:
-              typeof raw["voucherCode"] === "string" ? raw["voucherCode"] : null,
+            cartId,
+            voucherCode: requestedCode ? requestedCode.toUpperCase() : null,
             discount: vdRaw
               ? {
                   discountId: String(vdRaw["discountId"] ?? "voucher"),
@@ -1186,13 +1807,37 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           const intents = await rpcClient.payments.listRecent(
             typeof body["limit"] === "number" ? body["limit"] : undefined
           );
-          return jsonResponse({ ok: true, data: intents });
+          return jsonResponse({ ok: true, data: intents.map(({ clientSecret: _secret, paymentMethodToken: _token, ...intent }) => intent) });
         }
         case "inventory.listSlots": {
           const slots = await rpcClient.inventory.listSlots(
             typeof body["limit"] === "number" ? body["limit"] : 100
           );
           return jsonResponse({ ok: true, data: slots });
+        }
+        case "inventory.adjustSlot": {
+          try {
+            const raw = body as Record<string, unknown>;
+            const slot = await rpcClient.inventory.adjustSlot({
+              warehouseId: String(raw["warehouseId"] ?? ""),
+              variantId: String(raw["variantId"] ?? ""),
+              quantityOnHand: Number(raw["quantityOnHand"]),
+              priorityRank:
+                raw["priorityRank"] !== undefined ? Number(raw["priorityRank"]) : undefined,
+              linkedToChannel:
+                typeof raw["linkedToChannel"] === "boolean" ? raw["linkedToChannel"] : undefined,
+              supportsShippingZone:
+                typeof raw["supportsShippingZone"] === "boolean"
+                  ? raw["supportsShippingZone"]
+                  : undefined,
+            });
+            return jsonResponse({ ok: true, data: slot });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
         }
         case "outbox.listPending": {
           const evts = await rpcClient.outbox.listPending(
@@ -1296,6 +1941,116 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           );
           return jsonResponse({ ok: true, data: decRes });
         }
+        case "rbac.listRoles": {
+          const roles = await rpcClient.rbac.listRoles();
+          return jsonResponse({ ok: true, data: roles });
+        }
+        case "rbac.listUsers": {
+          const users = await rpcClient.rbac.listUsers();
+          return jsonResponse({ ok: true, data: users });
+        }
+        case "rbac.listAuditLogs": {
+          const logs = await rpcClient.rbac.listAuditLogs(
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: logs });
+        }
+        case "rbac.upsertRole": {
+          try {
+            const raw = body as Record<string, unknown>;
+            const perms = Array.isArray(raw["permissions"])
+              ? raw["permissions"].map(String) as AdminPermission[]
+              : [];
+            const role = await rpcClient.rbac.upsertRole({
+              roleSlug: String(raw["roleSlug"] ?? ""),
+              displayName: String(raw["displayName"] ?? ""),
+              description: typeof raw["description"] === "string" ? raw["description"] : undefined,
+              permissions: perms,
+            });
+            return jsonResponse({ ok: true, data: role });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
+        }
+        case "discounts.listVouchers": {
+          const vouchers = await rpcClient.discounts.listVouchers(
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: vouchers });
+        }
+        case "discounts.upsertVoucher": {
+          try {
+            const raw = body as Record<string, unknown>;
+            const voucher = await rpcClient.discounts.upsertVoucher({
+              code: String(raw["code"] ?? ""),
+              discountType: raw["discountType"] === "FIXED" ? "FIXED" : "PERCENTAGE",
+              discountValue: toBigIntMinor(raw["discountValue"] ?? "0"),
+              channelSlug:
+                typeof raw["channelSlug"] === "string" && raw["channelSlug"].trim()
+                  ? raw["channelSlug"]
+                  : null,
+              minOrderAmount:
+                raw["minOrderAmount"] !== undefined
+                  ? toBigIntMinor(raw["minOrderAmount"])
+                  : 0n,
+              usageLimit:
+                typeof raw["usageLimit"] === "number" ? raw["usageLimit"] : null,
+              isActive: typeof raw["isActive"] === "boolean" ? raw["isActive"] : true,
+            });
+            return jsonResponse({ ok: true, data: voucher });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
+        }
+        case "discounts.toggleVoucher": {
+          try {
+            const voucher = await rpcClient.discounts.toggleVoucher(String(body["code"] ?? ""));
+            return jsonResponse({ ok: true, data: voucher });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              404
+            );
+          }
+        }
+        case "discounts.listPromotions": {
+          const promotions = await rpcClient.discounts.listPromotions(
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: promotions });
+        }
+        case "discounts.upsertPromotion": {
+          try {
+            const raw = body as Record<string, unknown>;
+            const promo = await rpcClient.discounts.upsertPromotion({
+              id: String(raw["id"] ?? ""),
+              name: String(raw["name"] ?? ""),
+              type: raw["type"] === "CATALOGUE" ? "CATALOGUE" : "ORDER",
+              discountType: raw["discountType"] === "FIXED" ? "FIXED" : "PERCENTAGE",
+              discountValue: toBigIntMinor(raw["discountValue"] ?? "0"),
+              channelSlugs: Array.isArray(raw["channelSlugs"])
+                ? raw["channelSlugs"].map(String)
+                : [],
+              minSubtotalAmount:
+                raw["minSubtotalAmount"] !== undefined
+                  ? toBigIntMinor(raw["minSubtotalAmount"])
+                  : 0n,
+              isActive: typeof raw["isActive"] === "boolean" ? raw["isActive"] : true,
+            });
+            return jsonResponse({ ok: true, data: promo });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
+        }
         default:
           return jsonResponse(
             { ok: false, error: `Unknown RPC procedure '${procedure}'` },
@@ -1383,6 +2138,36 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     return jsonResponse({ error: "Not Found" }, 404);
   }
 
+  async function fetch(req: Request): Promise<Response> {
+    const startNs = process.hrtime.bigint();
+    const url = new URL(req.url);
+    const metricRoute = url.pathname.startsWith("/rpc/")
+      ? "/rpc/:procedure"
+      : url.pathname.startsWith("/admin-spa/assets/")
+        ? "/admin-spa/assets/*"
+        : url.pathname.startsWith("/admin-spa")
+          ? "/admin-spa"
+          : url.pathname;
+    try {
+      const response = await handleGatewayRequest(req);
+      telemetry.recordHttpRequest({
+        method: req.method,
+        route: metricRoute,
+        status: response.status,
+        durationUs: Number(process.hrtime.bigint() - startNs) / 1_000,
+      });
+      return response;
+    } catch (err) {
+      telemetry.recordHttpRequest({
+        method: req.method,
+        route: metricRoute,
+        status: 500,
+        durationUs: Number(process.hrtime.bigint() - startNs) / 1_000,
+      });
+      throw err;
+    }
+  }
+
   return {
     fetch,
     ready: ensureReady,
@@ -1390,6 +2175,9 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     rpcClient,
     ordersRepo,
     subledger,
+    discountsService,
+    telemetry,
+    adminSseBus,
     customerCartService,
     paymentIntentService,
     orderEditWorkflow,

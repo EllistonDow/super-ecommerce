@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
-import { MsiInventoryService, signStripeWebhookPayload } from "@super-ecommerce/core";
+import { MsiInventoryService, PgAdminAuthRbacService, ROLE_PERMISSION_MATRIX, signStripeWebhookPayload } from "@super-ecommerce/core";
 import {
   createSuperCommerceGateway,
   inspectGraphQlQuerySecurity,
@@ -1330,11 +1330,33 @@ describe("Multi-route Merchant Backoffice", () => {
 
   it("serves OpenAPI 3.1, Streamable HTTP MCP (/mcp), SKU analytics, Trial Balance, and decoupled prod-server + worker", async () => {
     const pg = new OfflinePgPool();
-    const prod = await startProductionApiServer({ port: 0, host: "127.0.0.1", pgPool: pg });
+    const adminSessionSecret = "isolated-admin-session-secret-for-tests-only";
+    const prod = await startProductionApiServer({
+      port: 0, host: "127.0.0.1", pgPool: pg,
+      access: { adminSessionSecret, customerSessionSecret: "isolated-customer-session-secret-for-tests-only" },
+    });
     try {
       const addr = prod.server.address();
       assert.ok(addr && typeof addr === "object");
       const baseUrl = `http://127.0.0.1:${addr.port}`;
+      const auth = new PgAdminAuthRbacService(pg, { signingSecret: adminSessionSecret });
+      const passwordPlain = "fixture admin password";
+      await auth.createOrUpdateRole({ roleSlug: "SUPER_ADMIN", displayName: "Fixture admin", permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN });
+      const admin = await auth.createAdminUser({
+        email: "ops@example.test", displayName: "Fixture ops", roleSlug: "SUPER_ADMIN", passwordPlain,
+      });
+      async function session(path: string, body: object): Promise<Record<string, string>> {
+        const res = await fetch(`${baseUrl}${path}`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200);
+        const { data } = await res.json() as { data: { sessionToken: string } };
+        return { "content-type": "application/json", authorization: `Bearer ${data.sessionToken}` };
+      }
+      const adminHeaders = await session("/api/admin/login", { email: admin.email, password: passwordPlain });
+      const customerHeaders = await session("/rpc/customers.register", {
+        email: "buyer@example.test", fullName: "Fixture buyer", passwordPlain: "fixture buyer password",
+      });
 
       // 1. OpenAPI 3.1 specification
       const openApiRes = await fetch(`${baseUrl}/openapi.json`);
@@ -1343,18 +1365,22 @@ describe("Multi-route Merchant Backoffice", () => {
       assert.equal(spec.openapi, "3.1.0");
       assert.ok(spec.paths["/mcp"]);
       assert.ok(spec.paths["/rpc/ledger.getTrialBalance"]);
+      assert.ok(spec.paths["/rpc/payments.createIntent"]);
+      assert.ok(spec.paths["/rpc/checkout.complete"]);
+      assert.equal(spec.paths["/rpc/payments.captureIntent"], undefined);
+      assert.equal(spec.paths["/rpc/payments.complete3ds"], undefined);
 
       // 2. Streamable HTTP MCP JSON-RPC 2.0
       const mcpInitRes = await fetch(`${baseUrl}/mcp`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: adminHeaders,
         body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "initialize" }),
       });
       assert.equal(mcpInitRes.status, 200);
       const mcpInit = (await mcpInitRes.json()) as { result: { serverInfo: { name: string } } };
       assert.equal(mcpInit.result.serverInfo.name, "super-ecommerce-mcp");
 
-      // Seed stock & complete a checkout over HTTP /rpc/checkout.complete
+      // Seed a ledger fixture through the trusted in-process checkout path.
       await prod.gateway.inventoryService.upsertExternalSlots([
         {
           warehouseId: "WH-PROD-1",
@@ -1368,41 +1394,33 @@ describe("Multi-route Merchant Backoffice", () => {
         },
       ]);
 
-      const chkRes = await fetch(`${baseUrl}/rpc/checkout.complete`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          idempotencyKey: "prod-http-chk-1",
-          input: {
-            checkoutId: "chk-prod-1",
-            channelSlug: "us-retail",
-            stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
-            allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
-            paymentToken: "tok_prod_1",
-            cart: {
-              currencyCode: "USD",
-              taxMode: "TAX_EXCLUSIVE",
-              shippingBaseAmount: 500,
-              shippingTaxRateBps: 0,
-              lines: [
-                {
-                  lineId: "L-DAC",
-                  variantId: "SKU-PROD-DAC",
-                  quantity: 1,
-                  baseUnitPrice: 25000,
-                  taxRateBps: 1000,
-                },
-              ],
-            },
-          },
-        }),
+      const legacy = await fetch(`${baseUrl}/rpc/checkout.complete`, {
+        method: "POST", headers: customerHeaders,
+        body: JSON.stringify({ input: { checkoutId: "legacy-fixture", paymentToken: "tok_legacy" } }),
       });
-      assert.equal(chkRes.status, 200);
+      assert.equal(legacy.status, 400);
+      await prod.gateway.rpcClient.checkout.complete({
+        idempotencyKey: "prod-http-chk-1",
+        input: {
+          checkoutId: "chk-prod-1",
+          channelSlug: "us-retail",
+          stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+          allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+          paymentToken: "tok_prod_1",
+          cart: {
+            currencyCode: "USD",
+            taxMode: "TAX_EXCLUSIVE",
+            shippingBaseAmount: 500n,
+            shippingTaxRateBps: 0,
+            lines: [{ lineId: "L-DAC", variantId: "SKU-PROD-DAC", quantity: 1, baseUnitPrice: 25000n, taxRateBps: 1000 }],
+          },
+        },
+      });
 
       // Verify normalized SKU analytics & Double-Entry Trial Balance over HTTP RPC
       const skuRes = await fetch(`${baseUrl}/rpc/orders.analyticsBySku`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: adminHeaders,
         body: JSON.stringify({ channelSlug: "us-retail" }),
       });
       const skuBody = (await skuRes.json()) as { ok: boolean; data: { variantId: string; totalGrossAmount: string }[] };
@@ -1412,7 +1430,7 @@ describe("Multi-route Merchant Backoffice", () => {
 
       const tbRes = await fetch(`${baseUrl}/rpc/ledger.getTrialBalance`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: adminHeaders,
         body: JSON.stringify({ currencyCode: "USD" }),
       });
       const tbBody = (await tbRes.json()) as {

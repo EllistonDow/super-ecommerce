@@ -26,6 +26,7 @@ import {
   deserializeWithBigInt,
   serializeWithBigInt,
   type PgPoolLike,
+  type PgTxClient,
 } from "@super-ecommerce/db";
 import type { MinorUnits } from "@super-ecommerce/kernel";
 import type { OrderRecord } from "./complete-checkout-workflow.ts";
@@ -35,12 +36,13 @@ import {
 } from "./inventory-service.ts";
 import {
   TransactionalOutboxService,
-  type OutboxStoreLike,
+  type PgTransactionalOutboxService,
 } from "./outbox-service.ts";
 
 export type OrderPaymentStatus =
   | "AUTHORIZED"
   | "CAPTURED"
+  | "PARTIALLY_REFUNDED"
   | "REFUNDED"
   | "DISPUTED"
   | "FAILED";
@@ -66,6 +68,8 @@ export interface StripeWebhookEventPayload {
         readonly channelSlug?: string;
       };
       readonly failure_message?: string;
+      readonly payment_intent?: string | null;
+      readonly amount_refunded?: number;
     };
   };
 }
@@ -394,25 +398,36 @@ function normalizeWebhookIso(raw: string): string {
   return Number.isNaN(dt.getTime()) ? raw : dt.toISOString();
 }
 
+interface CheckoutWebhookBinding {
+  readonly checkout_id: string;
+  readonly order_id: string | null;
+  readonly payment_intent_id: string;
+  readonly allocations_json: string | null;
+}
+
+function positiveMinorUnits(value: number | undefined): bigint {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? BigInt(value) : 0n;
+}
+
 /**
- * PostgreSQL 17-backed Stripe Webhook Verifier & ACID Reconciliation Service.
- * Deduplicates atomically via `inbound_webhook_events` (`ON CONFLICT DO NOTHING`),
- * updates `orders`, releases MSI stock inside the enclosing `tx` on payment failure,
- * and emits transactional outbox events.
+ * Verifies Stripe signatures and deduplicates events in PostgreSQL. Reconciliation
+ * and resulting inventory or outbox writes share the audit transaction.
  */
 export class PgStripeWebhookService {
   private readonly pool: PgPoolLike;
   private readonly endpointSecrets: readonly string[];
   private readonly toleranceSeconds: number;
   private readonly inventoryService: MsiInventoryServiceLike;
-  private readonly outboxService: OutboxStoreLike;
+  private readonly outboxService: Pick<PgTransactionalOutboxService, "enqueue">;
+  private readonly requireCheckoutBinding: boolean;
 
   constructor(params: {
     pool: PgPoolLike;
     endpointSecrets: string | readonly string[];
     toleranceSeconds?: number;
     inventoryService: MsiInventoryServiceLike;
-    outboxService: OutboxStoreLike;
+    outboxService: Pick<PgTransactionalOutboxService, "enqueue">;
+    requireCheckoutBinding?: boolean;
   }) {
     this.pool = params.pool;
     this.endpointSecrets =
@@ -422,6 +437,7 @@ export class PgStripeWebhookService {
     this.toleranceSeconds = params.toleranceSeconds ?? 300;
     this.inventoryService = params.inventoryService;
     this.outboxService = params.outboxService;
+    this.requireCheckoutBinding = params.requireCheckoutBinding ?? false;
   }
 
   async handleRawWebhook(params: {
@@ -438,15 +454,24 @@ export class PgStripeWebhookService {
       nowSeconds: params.nowSeconds,
     });
 
-    const metadata = event.data.object.metadata ?? {};
-    const orderId =
-      metadata.orderId ??
-      (metadata.checkoutId ? `ord_${metadata.checkoutId}` : undefined);
-    const checkoutId = metadata.checkoutId;
-    const amountMinor = BigInt(Math.max(0, Math.trunc(event.data.object.amount)));
+    const object = event.data.object;
+    const metadata = object.metadata ?? {};
+    const amountMinor = positiveMinorUnits(object.amount);
     const processedAt = params.nowIso ?? new Date().toISOString();
 
     return await this.pool.withTransaction(async (tx) => {
+      const candidateId = event.type === "payment_intent.succeeded" || event.type === "payment_intent.payment_failed"
+        ? object.id : object.payment_intent;
+      const binding = this.requireCheckoutBinding && typeof candidateId === "string"
+        ? (await tx.query<CheckoutWebhookBinding>(
+            `SELECT checkout_id, order_id, payment_intent_id, allocations_json
+             FROM production_checkouts WHERE payment_intent_id = $1 FOR UPDATE`,
+            [candidateId],
+          )).rows[0]
+        : undefined;
+      const checkoutId = this.requireCheckoutBinding ? binding?.checkout_id : metadata.checkoutId;
+      const orderId = this.requireCheckoutBinding ? binding?.order_id ?? undefined
+        : metadata.orderId ?? (checkoutId ? `ord_${checkoutId}` : undefined);
       const dedup = await tx.query<{ event_id: string }>(
         `INSERT INTO inbound_webhook_events (
            event_id, provider, event_type, signature_timestamp,
@@ -474,6 +499,9 @@ export class PgStripeWebhookService {
           orderId,
           releasedWarehouseSlices: 0,
         };
+      }
+      if (this.requireCheckoutBinding) {
+        return this.applyCheckoutBoundEvent(event, binding, amountMinor, processedAt, tx);
       }
 
       let targetStatus: OrderPaymentStatus = "CAPTURED";
@@ -578,6 +606,58 @@ export class PgStripeWebhookService {
         releasedWarehouseSlices,
       };
     });
+  }
+
+  private async applyCheckoutBoundEvent(
+    event: StripeWebhookEventPayload,
+    binding: CheckoutWebhookBinding | undefined,
+    amountMinor: bigint,
+    processedAt: string,
+    tx: PgTxClient,
+  ): Promise<StripeWebhookProcessResult> {
+    const result = { eventId: event.id, eventType: event.type, duplicate: false,
+      orderId: binding?.order_id ?? undefined, releasedWarehouseSlices: 0 };
+    const isRefund = event.type === "charge.refunded";
+    if (!binding || (!isRefund && event.type !== "charge.dispute.created")) return result;
+    // Intent success/failure events are notifications only. Only checkout can establish
+    // a paid order after reading the provider and consuming the bound PaymentIntent.
+    const object = event.data.object;
+    const { rows: [intent] } = await tx.query<{ amount: string; amount_refunded: string; currency_code: string }>(
+      `SELECT amount, amount_refunded, currency_code FROM payment_intents WHERE payment_intent_id = $1 FOR UPDATE`,
+      [binding.payment_intent_id],
+    );
+    if (!intent || typeof object.currency !== "string" || intent.currency_code !== object.currency.toUpperCase()) return result;
+    const intentAmount = BigInt(intent.amount);
+    const affected = isRefund ? positiveMinorUnits(object.amount_refunded) : amountMinor;
+    if (affected <= 0n || affected > intentAmount || (isRefund && amountMinor !== intentAmount)) return result;
+    if (!binding.order_id) {
+      const allocations = binding.allocations_json
+        ? deserializeWithBigInt<OrderRecord["shipments"]>(binding.allocations_json) : [];
+      await this.inventoryService.releaseAllocations(allocations, tx);
+      await tx.query(
+        `UPDATE production_checkouts SET payment_blocked = true, allocations_json = NULL WHERE checkout_id = $1`,
+        [binding.checkout_id],
+      );
+      return { ...result, releasedWarehouseSlices: allocations.length };
+    }
+    const { rows: [row] } = await tx.query<{ payload_json: string | null; payment_status: string; payment_transaction_id: string | null }>(
+      `SELECT payload_json, payment_status, payment_transaction_id FROM orders WHERE id = $1 FOR UPDATE`, [binding.order_id],
+    );
+    if (!row?.payload_json || row.payment_transaction_id !== binding.payment_intent_id ||
+      row.payment_status === "REFUNDED" || row.payment_status === "DISPUTED") return result;
+    const order = deserializeWithBigInt<OrderRecord>(row.payload_json);
+    if (order.paymentCapturedAmount !== intentAmount || (isRefund && affected < BigInt(intent.amount_refunded))) return result;
+    const targetStatus: OrderPaymentStatus = !isRefund ? "DISPUTED" : affected === intentAmount ? "REFUNDED" : "PARTIALLY_REFUNDED";
+    if (row.payment_status === targetStatus) return result;
+    await tx.query(`UPDATE orders SET payment_status = $1, payload_json = $2::jsonb, updated_at = $3::timestamptz WHERE id = $4`,
+      [targetStatus, serializeWithBigInt({ ...order, paymentStatus: targetStatus }), processedAt, binding.order_id]);
+    await this.outboxService.enqueue({
+      eventType: isRefund ? "payment.refunded" : "payment.disputed", aggregateType: "Order",
+      aggregateId: binding.order_id, channelSlug: order.channelSlug,
+      payload: { stripeEventId: event.id, orderId: binding.order_id, paymentStatus: targetStatus, amountMinorUnits: affected.toString() },
+      nowIso: processedAt,
+    }, tx);
+    return { ...result, updatedPaymentStatus: targetStatus };
   }
 
   async listProcessedEvents(limit = 50): Promise<readonly InboundWebhookAuditRecord[]> {

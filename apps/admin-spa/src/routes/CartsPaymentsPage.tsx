@@ -25,6 +25,9 @@ export function CartsPaymentsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       setActionStatus(`3DS2 challenge completed for ${pi.paymentIntentId} -> ${pi.status}`);
       void queryClient.invalidateQueries({ queryKey: ["payments"] });
     },
+    onError: (err) => {
+      setActionStatus(`3DS2 action failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
   });
 
   const captureMutation = useMutation({
@@ -32,6 +35,9 @@ export function CartsPaymentsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     onSuccess: (pi) => {
       setActionStatus(`Captured manual authorization for ${pi.paymentIntentId} -> ${pi.status}`);
       void queryClient.invalidateQueries({ queryKey: ["payments"] });
+    },
+    onError: (err) => {
+      setActionStatus(`Capture failed: ${err instanceof Error ? err.message : String(err)}`);
     },
   });
 

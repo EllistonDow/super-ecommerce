@@ -1,16 +1,28 @@
-import { useId, useState, type CSSProperties } from "react";
+import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient } from "../api/rpc-client.ts";
+import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
 
 export function InventoryOutboxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const queryClient = useQueryClient();
   const slotsCaptionId = useId();
+  const reservationsCaptionId = useId();
   const outboxCaptionId = useId();
   const [opsReport, setOpsReport] = useState<string | null>(null);
+  const [adjustOpen, setAdjustOpen] = useState(false);
+  const [warehouseId, setWarehouseId] = useState("WH-US-EAST");
+  const [variantId, setVariantId] = useState("");
+  const [quantityOnHand, setQuantityOnHand] = useState("25");
+  const [priorityRank, setPriorityRank] = useState("1");
 
   const slotsQuery = useQuery({
     queryKey: ["inventory", "listSlots"],
     queryFn: () => rpc.inventory.listSlots(50),
+  });
+
+  const reservationsQuery = useQuery({
+    queryKey: ["inventory", "listReservations"],
+    queryFn: () => rpc.inventory.listReservations(),
   });
 
   const outboxQuery = useQuery({
@@ -26,6 +38,9 @@ export function InventoryOutboxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       );
       void queryClient.invalidateQueries({ queryKey: ["inventory"] });
     },
+    onError: (err) => {
+      setOpsReport(`TTL Reaper failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
   });
 
   const recoverMutation = useMutation({
@@ -35,7 +50,37 @@ export function InventoryOutboxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         `SagaRecoveryWorker scanned ${res.scannedCount} zombie leases, recovered ${res.recoveredCount} runs`
       );
     },
+    onError: (err) => {
+      setOpsReport(`Saga recovery failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
   });
+
+  const adjustMutation = useMutation({
+    mutationFn: () =>
+      rpc.inventory.adjustSlot({
+        warehouseId: warehouseId.trim(),
+        variantId: variantId.trim(),
+        quantityOnHand: Number.parseInt(quantityOnHand, 10),
+        priorityRank: Number.parseInt(priorityRank, 10) || 1,
+      }),
+    onSuccess: (slot) => {
+      setOpsReport(
+        `Updated slot ${slot.warehouseId}:${slot.variantId} -> ${slot.quantityOnHand} on hand (${slot.quantityReserved} reserved, ${slot.quantityAllocated} allocated)`
+      );
+      setAdjustOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["inventory"] });
+    },
+    onError: (err) => {
+      setOpsReport(
+        `Stock adjustment blocked: ${err instanceof Error ? err.message : String(err)}`
+      );
+    },
+  });
+
+  function handleAdjustSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    adjustMutation.mutate();
+  }
 
   return (
     <div>
@@ -48,6 +93,13 @@ export function InventoryOutboxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </p>
         </div>
         <div className="btn-row">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setAdjustOpen(true)}
+          >
+            Adjust Warehouse Stock
+          </button>
           <button
             type="button"
             className="btn"
@@ -145,6 +197,73 @@ export function InventoryOutboxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         className="table-wrapper"
         tabIndex={0}
         role="region"
+        aria-labelledby={reservationsCaptionId}
+      >
+        <table
+          className="data-table"
+          style={
+            {
+              "--col-2": '"Holder"',
+              "--col-3": '"Warehouse / SKU"',
+              "--col-4": '"Status"',
+              "--col-5": '"Expires At"',
+            } as CSSProperties
+          }
+        >
+          <caption id={reservationsCaptionId}>MSI Stock Reservations &amp; TTL Holds</caption>
+          <thead>
+            <tr>
+              <th scope="col">Reservation ID</th>
+              <th scope="col">Holder</th>
+              <th scope="col">Warehouse &amp; SKU</th>
+              <th scope="col">Status &amp; Qty</th>
+              <th scope="col">Expires At</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(reservationsQuery.data ?? []).length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NONE
+                </th>
+                <td colSpan={4}>No stock reservations recorded.</td>
+              </tr>
+            ) : (
+              reservationsQuery.data!.map((r) => (
+                <tr key={r.reservationId}>
+                  <th scope="row" className="mono">
+                    {r.reservationId}
+                  </th>
+                  <td className="mono">{r.holderId}</td>
+                  <td className="mono">
+                    {r.warehouseId} · {r.variantId}
+                  </td>
+                  <td>
+                    <span
+                      className={`badge ${
+                        r.status === "ACTIVE"
+                          ? "badge-warn"
+                          : r.status === "COMMITTED"
+                            ? "badge-ok"
+                            : "badge-danger"
+                      }`}
+                    >
+                      {r.status} ({r.quantity})
+                    </span>
+                  </td>
+                  <td className="mono">{r.expiresAt}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div
+        style={{ marginTop: "1.5rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
         aria-labelledby={outboxCaptionId}
       >
         <table
@@ -196,6 +315,72 @@ export function InventoryOutboxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+
+      <LightDismissDialog
+        open={adjustOpen}
+        title="Adjust MSI Warehouse Stock Slot"
+        onClose={() => setAdjustOpen(false)}
+      >
+        <form onSubmit={handleAdjustSubmit} className="form-grid">
+          <div className="field">
+            <label htmlFor="msi-wh-id">Warehouse ID</label>
+            <input
+              id="msi-wh-id"
+              value={warehouseId}
+              onChange={(e) => setWarehouseId(e.target.value)}
+              required
+              pattern="[A-Za-z0-9_.-]{2,64}"
+            />
+            <span className="error-msg">Enter a valid warehouse identifier.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="msi-sku-id">Variant SKU</label>
+            <input
+              id="msi-sku-id"
+              value={variantId}
+              onChange={(e) => setVariantId(e.target.value)}
+              required
+              minLength={2}
+            />
+            <span className="error-msg">Variant SKU is required.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="msi-qty-on-hand">Quantity On Hand</label>
+            <input
+              id="msi-qty-on-hand"
+              type="number"
+              min={0}
+              step={1}
+              value={quantityOnHand}
+              onChange={(e) => setQuantityOnHand(e.target.value)}
+              required
+            />
+            <span className="error-msg">Must be a non-negative integer.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="msi-priority">Priority Rank</label>
+            <input
+              id="msi-priority"
+              type="number"
+              min={1}
+              step={1}
+              value={priorityRank}
+              onChange={(e) => setPriorityRank(e.target.value)}
+              required
+            />
+            <span className="error-msg">Priority rank must be &gt;= 1.</span>
+          </div>
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={adjustMutation.isPending}
+            >
+              Save Warehouse Stock Slot
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
     </div>
   );
 }

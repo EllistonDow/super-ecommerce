@@ -17,6 +17,9 @@ import { CartsPaymentsPage } from "./routes/CartsPaymentsPage.tsx";
 import { InventoryOutboxPage } from "./routes/InventoryOutboxPage.tsx";
 import { McpCopilotPage } from "./routes/McpCopilotPage.tsx";
 import { PimIntegrationPage } from "./routes/PimIntegrationPage.tsx";
+import { B2bPage } from "./routes/B2bPage.tsx";
+import { CustomersRbacPage } from "./routes/CustomersRbacPage.tsx";
+import { DiscountsPage } from "./routes/DiscountsPage.tsx";
 
 export interface AdminRouterContext {
   readonly rpc: AdminRpcClient;
@@ -31,7 +34,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
         <aside className="admin-sidebar" aria-label="Merchant Backoffice Navigation">
           <div className="brand-lockup">
             <span className="brand-title">Super Ecommerce</span>
-            <span className="brand-subtitle">v0.4.0 React 19 + TanStack</span>
+            <span className="brand-subtitle">v0.4.1 React 19 + TanStack</span>
           </div>
           <nav aria-label="Primary sections">
             <ul className="nav-list">
@@ -90,8 +93,40 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   <span>PIM Integration</span>
                 </Link>
               </li>
+              <li>
+                <Link
+                  to="/b2b"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>B2B &amp; PO Approvals</span>
+                </Link>
+              </li>
+              <li>
+                <Link
+                  to="/customers"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>Customers &amp; RBAC</span>
+                </Link>
+              </li>
+              <li>
+                <Link
+                  to="/discounts"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>Discounts &amp; Vouchers</span>
+                </Link>
+              </li>
             </ul>
           </nav>
+          <form method="post" action="/api/admin/logout" style={{ marginTop: "auto" }}>
+            <button type="submit" className="btn" style={{ inlineSize: "100%" }}>
+              Sign Out
+            </button>
+          </form>
         </aside>
         <main className="admin-main">
           <Outlet />
@@ -155,6 +190,33 @@ const pimRoute = createRoute({
   },
 });
 
+const b2bRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/b2b",
+  component: function B2bRouteComponent() {
+    const { rpc } = b2bRoute.useRouteContext();
+    return <B2bPage rpc={rpc} />;
+  },
+});
+
+const customersRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/customers",
+  component: function CustomersRouteComponent() {
+    const { rpc } = customersRoute.useRouteContext();
+    return <CustomersRbacPage rpc={rpc} />;
+  },
+});
+
+const discountsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/discounts",
+  component: function DiscountsRouteComponent() {
+    const { rpc } = discountsRoute.useRouteContext();
+    return <DiscountsPage rpc={rpc} />;
+  },
+});
+
 const routeTree = rootRoute.addChildren([
   overviewRoute,
   ordersRoute,
@@ -162,6 +224,9 @@ const routeTree = rootRoute.addChildren([
   inventoryRoute,
   mcpRoute,
   pimRoute,
+  b2bRoute,
+  customersRoute,
+  discountsRoute,
 ]);
 
 export function buildAdminRouter(options: {
