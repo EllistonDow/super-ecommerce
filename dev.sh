@@ -39,5 +39,5 @@ echo "🐳 [1/3] Ensuring Apple Container PostgreSQL (super-postgres:5438) is ru
 echo "🗄️  [2/3] Applying PostgreSQL 17 DDL & Seeding CQRS Projections + MSI Quants..."
 node --experimental-strip-types "$ROOT_DIR/packages/db/src/pg-container-bootstrap.ts"
 
-echo "🚀 [3/3] Starting Super Ecommerce Server on http://localhost:4100 ..."
-exec npm start
+echo "🚀 [3/3] Starting Super Ecommerce Dev Server on http://localhost:4100 ..."
+exec npm run dev

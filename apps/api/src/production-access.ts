@@ -73,6 +73,8 @@ function equalToken(expected: string, presented: string | undefined): boolean {
 const PUBLIC_RPC = new Set(["catalog.search", "catalog.hybridSearch", "channels.list", "pricing.calculate"]);
 const CUSTOMER_RPC = new Set([
   "customers.register", "customers.login", "customers.me",
+  "customers.requestPasswordReset", "customers.confirmPasswordReset",
+  "customers.requestRma", "customers.listRmaRequests",
   "customers.saveAddress", "customers.listAddresses", "customers.listOrders", "customers.getOrder",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
@@ -86,6 +88,8 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["orders.fulfill", "msi:route_and_sync"],
   ["orders.cancel", "saga:execute_checkout"],
   ["rma.processReturn", "saga:execute_checkout"],
+  ["rma.listRequests", "cockpit:read"],
+  ["rma.decideRequest", "saga:execute_checkout"],
   ["inventory.listSlots", "cockpit:read"],
   ["inventory.adjustSlot", "msi:route_and_sync"],
   ["inventory.listReservations", "cockpit:read"],
@@ -354,7 +358,12 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     const tokenHeader = request.headers.get("x-super-guest-token") ?? "";
     const guestToken = /^[A-Za-z0-9_-]{43}$/.test(tokenHeader) ? tokenHeader : undefined;
 
-    if (procedure === "customers.register" || procedure === "customers.login") {
+    if (
+      procedure === "customers.register" ||
+      procedure === "customers.login" ||
+      procedure === "customers.requestPasswordReset" ||
+      procedure === "customers.confirmPasswordReset"
+    ) {
       const rate = await authLimiter.check(`${procedure}:${clientAddressKey(request, trustProxy)}`);
       if (!rate.allowed) {
         return new Response(JSON.stringify({ ok: false, error: "Too many authentication attempts" }), {
@@ -515,7 +524,13 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     const { pathname } = new URL(request.url);
     if (request.method === "OPTIONS") return core.fetch(request);
     if (pathname === ADMIN_LOGIN_PATH && (request.method === "GET" || request.method === "POST")) return login(request);
-    if (request.method === "GET" && pathname === "/") {
+    if (
+      request.method === "GET" &&
+      (pathname === "/" ||
+        pathname === "/robots.txt" ||
+        pathname === "/sitemap.xml" ||
+        pathname.startsWith("/products/"))
+    ) {
       return noStore(await core.fetch(request));
     }
     if (request.method === "GET" && pathname === "/metrics") {
@@ -595,6 +610,14 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
             return deny(400, "Invalid order cancellation input");
           }
           input.cancelledBy = admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        if (procedure === "rma.decideRequest") {
+          const body = await readJsonObject(request);
+          if (!body || typeof body.requestId !== "string" || !body.requestId.trim()) {
+            return deny(400, "Invalid RMA decision input");
+          }
+          body.resolvedBy = admin.userId;
           return noStore(await core.fetch(withJsonBody(request, body)));
         }
         return noStore(await core.fetch(request));

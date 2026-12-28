@@ -37,12 +37,16 @@ import {
   buildEditOrderWorkflow,
   buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
+  CustomerSelfServiceError,
   InvalidOrderCursorError,
   listOrderEditsFromPg,
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
   PgCustomerAuthAndCartService,
+  PgCustomerSelfService,
   PgCustomersService,
+  type CustomerRmaRequestStatus,
+  type CustomerRmaRequestType,
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgMsiInventoryService,
@@ -70,7 +74,11 @@ import {
   type UpsertPromotionInput,
   type UpsertVoucherInput,
 } from "@super-ecommerce/core";
-import { renderProductionStorefrontHtml } from "@super-ecommerce/storefront";
+import {
+  renderProductionRobotsTxt,
+  renderProductionSitemapXml,
+  renderProductionStorefrontHtml,
+} from "@super-ecommerce/storefront";
 import { AdminSseEventBus, CommerceTelemetryRegistry } from "./telemetry.ts";
 import {
   SuperCommerceMcpServer,
@@ -416,6 +424,11 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     requireCheckoutBinding: options.productionSettlement,
     inventoryService,
     outboxService,
+  });
+
+  const customerSelfService = new PgCustomerSelfService({
+    pool: pgPool,
+    outbox: outboxService,
   });
 
   let isReady = false;
@@ -993,7 +1006,34 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     if (!isReady) await ensureReady();
     const url = new URL(req.url);
 
-    if (req.method === "GET" && url.pathname === "/") {
+    if (req.method === "GET" && url.pathname === "/robots.txt") {
+      return new Response(renderProductionRobotsTxt(url.origin), {
+        status: 200,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "public, max-age=3600",
+        },
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/sitemap.xml") {
+      const activeChannels = await rpcClient.channels.list(false);
+      const slugs = new Set<string>();
+      for (const ch of activeChannels) {
+        const items = await rpcClient.catalog.search({ channelSlug: ch.slug });
+        for (const item of items) slugs.add(item.productSlug);
+      }
+      const xml = renderProductionSitemapXml(url.origin, [...slugs].sort());
+      return new Response(xml, {
+        status: 200,
+        headers: {
+          "content-type": "application/xml; charset=utf-8",
+          "cache-control": "public, max-age=600",
+        },
+      });
+    }
+
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname.startsWith("/products/"))) {
       const activeChannels = await rpcClient.channels.list(false);
       const fallbackChannel = {
         id: "ch-us-retail",
@@ -1014,10 +1054,20 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const catalogProjections = await rpcClient.catalog.search({
         channelSlug: activeChannel.slug,
       });
+      const productSlug = url.pathname.startsWith("/products/")
+        ? decodeURIComponent(url.pathname.slice("/products/".length).replace(/\/+$/, ""))
+        : undefined;
+      if (productSlug && !catalogProjections.some((p) => p.productSlug === productSlug)) {
+        return new Response("Product not found", {
+          status: 404,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
       const html = renderProductionStorefrontHtml({
         activeChannel,
         channels,
         projections: catalogProjections,
+        initialProductSlug: productSlug,
         stripePublishableKey:
           options.stripePublishableKey ?? process.env["STRIPE_PUBLISHABLE_KEY"],
       });
@@ -1062,7 +1112,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.4.3",
+        version: "0.5.0",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1078,7 +1128,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.4.3",
+          version: "0.5.0",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -1661,6 +1711,82 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             return jsonResponse({ ok: false, error: `Order '${orderId}' not found` }, 404);
           }
           return jsonResponse({ ok: true, data: found });
+        }
+        case "customers.requestPasswordReset": {
+          try {
+            const email = typeof body["email"] === "string" ? body["email"] : "";
+            const result = await customerSelfService.requestPasswordReset(email);
+            return jsonResponse({ ok: true, data: result });
+          } catch (err) {
+            if (err instanceof CustomerSelfServiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "customers.confirmPasswordReset": {
+          try {
+            const token = typeof body["token"] === "string" ? body["token"] : "";
+            const newPassword = typeof body["newPassword"] === "string" ? body["newPassword"] : "";
+            const result = await customerSelfService.confirmPasswordReset({ token, newPassword });
+            return jsonResponse({ ok: true, data: result });
+          } catch (err) {
+            if (err instanceof CustomerSelfServiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "customers.requestRma": {
+          try {
+            const requestRecord = await customerSelfService.createRmaRequest({
+              customerId: String(body["customerId"] ?? ""),
+              orderId: String(body["orderId"] ?? ""),
+              requestType: String(body["requestType"] ?? "RETURN") as CustomerRmaRequestType,
+              reason: String(body["reason"] ?? ""),
+              lines: Array.isArray(body["lines"]) ? (body["lines"] as Array<{ lineId: string; quantity: number; condition?: "RESELLABLE" | "DAMAGED_QUARANTINE" }>) : undefined,
+            });
+            return jsonResponse({ ok: true, data: requestRecord });
+          } catch (err) {
+            if (err instanceof CustomerSelfServiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "customers.listRmaRequests": {
+          const customerId = String(body["customerId"] ?? "").trim();
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const list = await customerSelfService.listCustomerRmaRequests(customerId);
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "rma.listRequests": {
+          const statusFilter =
+            typeof body["status"] === "string" && body["status"].trim()
+              ? (body["status"].trim() as CustomerRmaRequestStatus)
+              : undefined;
+          const list = await customerSelfService.listAllRmaRequests(statusFilter);
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "rma.decideRequest": {
+          try {
+            const decision = String(body["decision"] ?? "") as "APPROVED" | "REJECTED" | "REFUNDED";
+            if (!["APPROVED", "REJECTED", "REFUNDED"].includes(decision)) {
+              return jsonResponse({ ok: false, error: "decision must be APPROVED, REJECTED, or REFUNDED" }, 400);
+            }
+            const updated = await customerSelfService.decideRmaRequest({
+              requestId: String(body["requestId"] ?? ""),
+              decision,
+              resolvedBy: String(body["resolvedBy"] ?? "admin"),
+              resolutionNote: typeof body["resolutionNote"] === "string" ? body["resolutionNote"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: updated });
+          } catch (err) {
+            if (err instanceof CustomerSelfServiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
         }
         case "carts.createOrGet": {
           const raw = body as Record<string, unknown>;
@@ -2274,6 +2400,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     telemetry,
     adminSseBus,
     customerCartService,
+    customerSelfService,
     paymentIntentService,
     orderEditWorkflow,
     workflowStore,

@@ -398,9 +398,13 @@ export interface PromotionDto {
 export function createAdminRpcClient(options?: {
   readonly baseUrl?: string;
   readonly fetchImpl?: FetchLike;
+  readonly onUnauthorized?: () => void;
 }) {
   const baseUrl = (options?.baseUrl ?? "").replace(/\/$/, "");
   const fetchFn: FetchLike = options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const notifyUnauthorized = () => {
+    options?.onUnauthorized?.();
+  };
 
   async function callRpc<TData>(procedure: string, payload: Record<string, unknown> = {}): Promise<TData> {
     const res = await fetchFn(`${baseUrl}/rpc/${procedure}`, {
@@ -408,7 +412,14 @@ export function createAdminRpcClient(options?: {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const body = (await res.json()) as { ok: boolean; data?: TData; error?: string };
+    if (res.status === 401) {
+      notifyUnauthorized();
+    }
+    const body = (await res.json().catch(() => ({ ok: false }))) as {
+      ok: boolean;
+      data?: TData;
+      error?: string;
+    };
     if (!res.ok || !body.ok) {
       throw new Error(body.error ?? `RPC ${procedure} failed with HTTP ${res.status}`);
     }
@@ -423,6 +434,9 @@ export function createAdminRpcClient(options?: {
     },
     getMetricsText: async (): Promise<string> => {
       const res = await fetchFn(`${baseUrl}/metrics`);
+      if (res.status === 401) {
+        notifyUnauthorized();
+      }
       if (!res.ok) throw new Error(`Metrics fetch failed: HTTP ${res.status}`);
       return await res.text();
     },

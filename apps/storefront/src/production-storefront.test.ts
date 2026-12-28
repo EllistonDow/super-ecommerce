@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { renderProductionStorefrontHtml } from "./production-storefront.ts";
+import {
+  renderProductionRobotsTxt,
+  renderProductionSitemapXml,
+  renderProductionStorefrontHtml,
+} from "./production-storefront.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -192,12 +196,16 @@ describe("production-storefront", () => {
       "/rpc/carts.applyVoucher",
       "/rpc/customers.register",
       "/rpc/customers.login",
+      "/rpc/customers.requestPasswordReset",
+      "/rpc/customers.confirmPasswordReset",
       "/rpc/customers.listAddresses",
       "/rpc/customers.saveAddress",
       "/rpc/payments.createIntent",
       "/rpc/checkout.complete",
       "/rpc/customers.listOrders",
       "/rpc/customers.getOrder",
+      "/rpc/customers.requestRma",
+      "/rpc/customers.listRmaRequests",
       "x-super-guest-token",
     ];
     for (const token of requiredEndpoints) {
@@ -207,9 +215,28 @@ describe("production-storefront", () => {
     assert.match(html, /id="pdp-detail-modal"/);
     assert.match(html, /id="order-detail-modal"/);
     assert.match(html, /id="customer-address-form"/);
+    assert.match(html, /id="password-reset-panel"/);
     assert.match(html, /data-open-pdp="/);
     assert.match(html, /https:\/\/js\.stripe\.com\/v3\//);
     assert.match(html, /pk_test_production_key/);
+  });
+
+  it("renders SEO robots.txt, sitemap.xml, and focused product page metadata", () => {
+    const robots = renderProductionRobotsTxt("https://shop.example.com/");
+    assert.match(robots, /Sitemap: https:\/\/shop\.example\.com\/sitemap\.xml/);
+    assert.match(robots, /Disallow: \/admin-spa/);
+
+    const sitemap = renderProductionSitemapXml("https://shop.example.com", ["kronos-field-75"]);
+    assert.match(sitemap, /<loc>https:\/\/shop\.example\.com\/products\/kronos-field-75<\/loc>/);
+
+    const focusedHtml = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+      initialProductSlug: "kronos-field-75",
+    });
+    assert.match(focusedHtml, /<title>Kronos Field 75 CNC Keyboard \| US Flagship<\/title>/);
+    assert.match(focusedHtml, /"initialProductSlug":"kronos-field-75"/);
   });
 
   it("embeds syntactically valid inline JavaScript for PDP, addresses, and order details", () => {

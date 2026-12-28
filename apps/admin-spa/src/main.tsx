@@ -15,7 +15,15 @@ const queryClient = new QueryClient({
   },
 });
 
-const rpc = createAdminRpcClient();
+let redirectingToLogin = false;
+const rpc = createAdminRpcClient({
+  onUnauthorized: () => {
+    if (typeof window === "undefined" || redirectingToLogin) return;
+    if (window.location.pathname === "/api/admin/login") return;
+    redirectingToLogin = true;
+    window.location.assign("/api/admin/login");
+  },
+});
 const router = buildAdminRouter({
   rpc,
   queryClient,

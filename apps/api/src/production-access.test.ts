@@ -1360,3 +1360,165 @@ it("enforces production CORS allowlist and supports channels/product GraphQL rea
     await pg.close();
   }
 });
+
+it("handles password reset (anti-enumeration, single-use, outbox), self-service RMA requests, and SEO routes", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    await runMigrations(pg);
+    const adminSecret = "isolated-admin-session-secret-for-tests-only";
+    const customerSecret = "isolated-customer-session-secret-for-tests-only";
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: { adminSessionSecret: adminSecret, customerSessionSecret: customerSecret },
+    });
+    await gateway.ready();
+
+    // 1. SEO endpoints
+    const robotsRes = await gateway.fetch(new Request("http://shop.test/robots.txt"));
+    assert.equal(robotsRes.status, 200);
+    assert.match(await robotsRes.text(), /Sitemap: http:\/\/shop\.test\/sitemap\.xml/);
+
+    const sitemapRes = await gateway.fetch(new Request("http://shop.test/sitemap.xml"));
+    assert.equal(sitemapRes.status, 200);
+    assert.match(await sitemapRes.text(), /<urlset/);
+
+    const missingProductRes = await gateway.fetch(new Request("http://shop.test/products/no-such-item"));
+    assert.equal(missingProductRes.status, 404);
+
+    // 2. Register customer and test anti-enumeration password reset via Outbox
+    const regRes = await gateway.fetch(post("/rpc/customers.register", {
+      fullName: "Reset Test",
+      email: "reset@example.test",
+      password: "InitialPassword1!",
+    }));
+    assert.equal(regRes.status, 200);
+    const regJson = (await regRes.json()) as { data: { customer: { customerId: string }; sessionToken: string } };
+    const { customer, sessionToken } = regJson.data;
+
+    // Unknown email still returns accepted: true
+    const unknownResetRes = await gateway.fetch(post("/rpc/customers.requestPasswordReset", {
+      email: "missing@example.test",
+    }));
+    assert.equal(unknownResetRes.status, 200);
+    assert.deepEqual(((await unknownResetRes.json()) as { data: { accepted: boolean } }).data.accepted, true);
+
+    const reqResetRes = await gateway.fetch(post("/rpc/customers.requestPasswordReset", {
+      email: "reset@example.test",
+    }));
+    assert.equal(reqResetRes.status, 200);
+
+    const outboxRes = await pg.query<{ event_type: string; payload: string | { resetToken?: string } }>(
+      `SELECT event_type, payload FROM transactional_outbox_events WHERE event_type = 'customer.password_reset_requested'`,
+    );
+    assert.equal(outboxRes.rows.length, 1);
+    const payloadObj =
+      typeof outboxRes.rows[0]!.payload === "string"
+        ? (JSON.parse(outboxRes.rows[0]!.payload) as { resetToken: string })
+        : (outboxRes.rows[0]!.payload as { resetToken: string });
+    assert.ok(payloadObj.resetToken && payloadObj.resetToken.length >= 24);
+
+    // Token consumption updates password and rejects replay
+    const confirmRes = await gateway.fetch(post("/rpc/customers.confirmPasswordReset", {
+      token: payloadObj.resetToken,
+      newPassword: "NewStrongPassword2!",
+    }));
+    assert.equal(confirmRes.status, 200);
+    const replayRes = await gateway.fetch(post("/rpc/customers.confirmPasswordReset", {
+      token: payloadObj.resetToken,
+      newPassword: "AnotherPassword3!",
+    }));
+    assert.equal(replayRes.status, 400);
+
+    const oldLogin = await gateway.fetch(post("/rpc/customers.login", {
+      email: "reset@example.test",
+      password: "InitialPassword1!",
+    }));
+    assert.equal(oldLogin.status, 401);
+    const newLogin = await gateway.fetch(post("/rpc/customers.login", {
+      email: "reset@example.test",
+      password: "NewStrongPassword2!",
+    }));
+    assert.equal(newLogin.status, 200);
+
+    // 3. Self-service RMA request ownership & admin approval flow
+    await pg.query(
+      `INSERT INTO orders (id, checkout_id, customer_id, channel_slug, currency_code, total_gross_amount, payment_transaction_id, payment_status)
+       VALUES ($1, $2, $3, 'us-retail', 'USD', 10000, 'pi_rma_test', 'CAPTURED')`,
+      ["ord_rma_1", "chk_rma_1", customer.customerId]
+    );
+    const otherCustomerRes = await gateway.fetch(post("/rpc/customers.register", {
+      fullName: "Other Buyer",
+      email: "other@example.test",
+      password: "OtherPassword1!",
+    }));
+    const otherToken = ((await otherCustomerRes.json()) as { data: { sessionToken: string } }).data.sessionToken;
+
+    const stolenAttempt = await gateway.fetch(post("/rpc/customers.requestRma", {
+      orderId: "ord_rma_1",
+      requestType: "RETURN",
+      reason: "Unauthorized attempt",
+      lines: [{ lineId: "line_1", quantity: 1 }],
+    }, { authorization: `Bearer ${otherToken}` }));
+    assert.equal(stolenAttempt.status, 404);
+
+    const createReqRes = await gateway.fetch(post("/rpc/customers.requestRma", {
+      orderId: "ord_rma_1",
+      requestType: "RETURN",
+      reason: "Switch feel mismatch",
+      lines: [{ lineId: "line_1", quantity: 1, condition: "RESELLABLE" }],
+    }, { authorization: `Bearer ${sessionToken}` }));
+    assert.equal(createReqRes.status, 200);
+    const rmaReq = ((await createReqRes.json()) as { data: { requestId: string; status: string } }).data;
+    assert.equal(rmaReq.status, "REQUESTED");
+
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "OPS_REVIEWER",
+      displayName: "Ops Reviewer",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    await adminAuth.createAdminUser({
+      email: "ops@company.test",
+      displayName: "Ops",
+      passwordPlain: "StrongOpsPassword123!",
+      roleSlug: "OPS_REVIEWER",
+    });
+    const adminLoginRes = await gateway.fetch(post("/api/admin/login", {
+      email: "ops@company.test",
+      password: "StrongOpsPassword123!",
+    }));
+    assert.equal(adminLoginRes.status, 200);
+    const adminLoginData = ((await adminLoginRes.json()) as {
+      data: { sessionToken: string; principal: { userId: string } };
+    }).data;
+    const adminToken = adminLoginData.sessionToken;
+
+    const approveRes = await gateway.fetch(post("/rpc/rma.decideRequest", {
+      requestId: rmaReq.requestId,
+      decision: "APPROVED",
+      resolutionNote: "Return label issued",
+    }, { authorization: `Bearer ${adminToken}` }));
+    assert.equal(approveRes.status, 200);
+    const approved = ((await approveRes.json()) as { data: { status: string; resolvedBy: string } }).data;
+    assert.equal(approved.status, "APPROVED");
+    assert.equal(approved.resolvedBy, adminLoginData.principal.userId);
+
+    const invalidTransition = await gateway.fetch(post("/rpc/rma.decideRequest", {
+      requestId: rmaReq.requestId,
+      decision: "REJECTED",
+    }, { authorization: `Bearer ${adminToken}` }));
+    assert.equal(invalidTransition.status, 409);
+
+    // 4. Media asset metadata registration in Core
+    const asset = await gateway.customerSelfService.registerMediaAsset({
+      storageKey: "products/kronos-field-75/hero.webp",
+      publicUrl: "https://cdn.example.test/products/kronos-field-75/hero.webp",
+      mimeType: "image/webp",
+      byteSize: 42_180n,
+      productId: "prod-1",
+    });
+    assert.equal(asset.byteSize, 42_180n);
+  } finally {
+    await pg.close();
+  }
+});

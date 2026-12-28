@@ -8,10 +8,14 @@
  * - `POST /rpc/carts.applyVoucher`
  * - `POST /rpc/customers.register`
  * - `POST /rpc/customers.login`
+ * - `POST /rpc/customers.requestPasswordReset`
+ * - `POST /rpc/customers.confirmPasswordReset`
  * - `POST /rpc/customers.listAddresses`
  * - `POST /rpc/customers.saveAddress`
  * - `POST /rpc/customers.listOrders`
  * - `POST /rpc/customers.getOrder`
+ * - `POST /rpc/customers.requestRma`
+ * - `POST /rpc/customers.listRmaRequests`
  * - `POST /rpc/payments.createIntent`
  * - `POST /rpc/checkout.complete`
  *
@@ -38,6 +42,45 @@ export interface ProductionStorefrontRenderInput {
   readonly channels: readonly ChannelRecord[];
   readonly projections: readonly CatalogChannelProjectionRecord[];
   readonly stripePublishableKey?: string;
+  readonly initialProductSlug?: string;
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+export function renderProductionRobotsTxt(origin: string): string {
+  const base = origin.replace(/\/+$/, "");
+  return [
+    "User-agent: *",
+    "Allow: /",
+    "Allow: /products/",
+    "Disallow: /admin-spa",
+    "Disallow: /api/",
+    "Disallow: /rpc/",
+    `Sitemap: ${base}/sitemap.xml`,
+    "",
+  ].join("\n");
+}
+
+export function renderProductionSitemapXml(
+  origin: string,
+  productSlugs: readonly string[]
+): string {
+  const base = origin.replace(/\/+$/, "");
+  const urls = [
+    `${base}/`,
+    ...productSlugs.map((slug) => `${base}/products/${encodeURIComponent(slug)}`),
+  ];
+  const entries = urls
+    .map((loc) => `  <url><loc>${escapeXml(loc)}</loc></url>`)
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
 }
 
 const PRODUCTION_STOREFRONT_CSS = `
@@ -618,8 +661,17 @@ function renderProductCardHtml(
 export function renderProductionStorefrontHtml(
   input: ProductionStorefrontRenderInput
 ): string {
-  const { activeChannel, channels, projections, stripePublishableKey } = input;
+  const { activeChannel, channels, projections, stripePublishableKey, initialProductSlug } = input;
   const normalizedStripeKey = stripePublishableKey?.trim() || "";
+  const focusedProduct = initialProductSlug
+    ? projections.find((p) => p.productSlug === initialProductSlug)
+    : undefined;
+  const pageTitle = focusedProduct
+    ? `${focusedProduct.productName} | ${activeChannel.name}`
+    : `${activeChannel.name} | Production Storefront`;
+  const pageDescription = focusedProduct
+    ? `${focusedProduct.productName} (${focusedProduct.currencyCode}) in ${activeChannel.name}.`
+    : `Shop published products in ${activeChannel.name}.`;
 
   const channelSwitcherHtml = channels
     .map(
@@ -646,6 +698,7 @@ export function renderProductionStorefrontHtml(
       taxInclusionMode: activeChannel.taxInclusionMode,
     },
     stripePublishableKey: normalizedStripeKey || null,
+    initialProductSlug: focusedProduct?.productSlug ?? null,
     initialProjections: projections.map((p) => ({
       channelSlug: p.channelSlug,
       productId: p.productId,
@@ -682,7 +735,8 @@ export function renderProductionStorefrontHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(activeChannel.name)} | Production Storefront</title>
+  <title>${escapeHtml(pageTitle)}</title>
+  <meta name="description" content="${escapeHtml(pageDescription)}" />
   <style>${PRODUCTION_STOREFRONT_CSS}</style>
   ${stripeScriptTag}
 </head>
@@ -770,8 +824,32 @@ export function renderProductionStorefrontHtml(
               <input id="login-password" class="field-input" type="password" autocomplete="current-password" required />
             </div>
             <button type="submit" class="btn-primary btn-press">Sign In</button>
-            <p class="muted-note">Guest cart items merge automatically when you sign in.</p>
+            <div class="row-between">
+              <p class="muted-note">Guest cart items merge automatically when you sign in.</p>
+              <button type="button" id="toggle-reset-form-btn" class="btn-secondary btn-press" style="padding: 4px 8px; font-size: 0.72rem;">Forgot Password?</button>
+            </div>
           </form>
+
+          <div id="password-reset-panel" class="stack-sm hidden" style="margin-top: 8px; border-top: 1px solid var(--border-hairline); padding-top: 10px;">
+            <form id="password-reset-request-form" class="stack-sm" novalidate>
+              <div>
+                <label class="field-label" for="reset-email">Account Email</label>
+                <input id="reset-email" class="field-input" type="email" autocomplete="email" required />
+              </div>
+              <button type="submit" class="btn-secondary btn-press">Send Reset Link</button>
+            </form>
+            <form id="password-reset-confirm-form" class="stack-sm" novalidate>
+              <div>
+                <label class="field-label" for="reset-token">Reset Token</label>
+                <input id="reset-token" class="field-input mono-meta" type="text" autocomplete="off" required />
+              </div>
+              <div>
+                <label class="field-label" for="reset-new-password">New Password (min 8 chars)</label>
+                <input id="reset-new-password" class="field-input" type="password" autocomplete="new-password" minlength="8" required />
+              </div>
+              <button type="submit" class="btn-primary btn-press">Reset Password</button>
+            </form>
+          </div>
 
           <form id="customer-register-form" class="stack-sm hidden" novalidate>
             <div>
@@ -1574,6 +1652,10 @@ export function renderProductionStorefrontHtml(
       modal.classList.remove("hidden");
       try {
         var found = await rpcPost("/rpc/customers.getOrder", { orderId: orderId }, { useAuth: true });
+        var allRequests = await rpcPost("/rpc/customers.listRmaRequests", {}, { useAuth: true }).catch(function () { return []; });
+        var orderRequests = Array.isArray(allRequests)
+          ? allRequests.filter(function (req) { return req.orderId === orderId; })
+          : [];
         var order = found && found.order ? found.order : found;
         var pricing = order.pricing || {};
         var currency = order.currencyCode || pricing.currencyCode || CHANNEL.currencyCode;
@@ -1594,6 +1676,12 @@ export function renderProductionStorefrontHtml(
               return '<div class="row-between muted-note"><span class="mono-meta">' + escapeHtml(ret.returnId || ret.id || "RMA") + " (" + escapeHtml(ret.status || "PROCESSED") + ')</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(ret.totalRefundGrossAmount || ret.refundAmount || "0", currency)) + "</span></div>";
             }).join("")
           : '<p class="muted-note">No returns recorded for this order.</p>';
+        var requestsHtml = orderRequests.length > 0
+          ? orderRequests.map(function (req) {
+              return '<div class="row-between muted-note"><span class="mono-meta">' + escapeHtml(req.requestId) + " (" + escapeHtml(req.requestType) + ' / ' + escapeHtml(req.status) + ')</span><span>' + escapeHtml(req.reason) + "</span></div>";
+            }).join("")
+          : '<p class="muted-note">No open self-service requests for this order.</p>';
+        var firstLine = Array.isArray(pricing.lines) && pricing.lines[0] ? pricing.lines[0] : null;
         bodyEl.innerHTML =
           '<div class="quote-box">' +
             '<div class="row-between"><span>Subtotal</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.subtotalNetAmount || "0", currency)) + "</span></div>" +
@@ -1606,7 +1694,47 @@ export function renderProductionStorefrontHtml(
             '<table class="variant-matrix"><thead><tr><th>SKU / Variant</th><th>Qty</th><th>Total</th></tr></thead><tbody>' + (linesHtml || '<tr><td colspan="3" class="muted-note">No line items.</td></tr>') + "</tbody></table>" +
           "</div>" +
           '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Warehouse Allocation Splits</h3>' + (shipmentsHtml || '<p class="muted-note">Pending allocation details.</p>') + "</div>" +
-          '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Returns &amp; Refunds (RMA)</h3>' + returnsHtml + "</div>";
+          '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Returns &amp; Refunds (RMA)</h3>' + returnsHtml + "</div>" +
+          '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Self-Service Requests</h3>' + requestsHtml +
+            '<form id="order-rma-request-form" class="stack-sm" style="margin-top:8px;" data-order-id="' + escapeHtml(orderId) + '" data-first-line-id="' + escapeHtml(firstLine ? (firstLine.lineId || firstLine.variantId) : "") + '">' +
+              '<div class="two-col-form">' +
+                '<div><label class="field-label" for="rma-req-type">Request Type</label>' +
+                  '<select id="rma-req-type" class="field-select"><option value="RETURN">Return Item</option><option value="CANCEL">Cancel Order</option></select></div>' +
+                '<div><label class="field-label" for="rma-req-qty">Quantity</label>' +
+                  '<input id="rma-req-qty" class="field-input" type="number" min="1" value="1" /></div>' +
+              '</div>' +
+              '<div><label class="field-label" for="rma-req-reason">Reason</label>' +
+                '<input id="rma-req-reason" class="field-input" type="text" placeholder="Describe reason for cancellation or return..." required /></div>' +
+              '<button type="submit" class="btn-secondary btn-press">Submit Request</button>' +
+              '<div id="rma-req-status" class="muted-note" aria-live="polite"></div>' +
+            '</form>' +
+          "</div>";
+        var rmaForm = document.getElementById("order-rma-request-form");
+        if (rmaForm) {
+          rmaForm.addEventListener("submit", async function (e) {
+            e.preventDefault();
+            var reqStatus = document.getElementById("rma-req-status");
+            var reqType = document.getElementById("rma-req-type").value;
+            var qtyVal = Number(document.getElementById("rma-req-qty").value || "1");
+            var reasonVal = document.getElementById("rma-req-reason").value.trim();
+            var lineIdVal = rmaForm.getAttribute("data-first-line-id") || "";
+            try {
+              var reqPayload = {
+                orderId: orderId,
+                requestType: reqType,
+                reason: reasonVal
+              };
+              if (reqType === "RETURN" && lineIdVal) {
+                reqPayload.lines = [{ lineId: lineIdVal, quantity: Math.max(1, qtyVal), condition: "RESELLABLE" }];
+              }
+              await rpcPost("/rpc/customers.requestRma", reqPayload, { useAuth: true });
+              if (reqStatus) reqStatus.textContent = "Request submitted successfully.";
+              await openOrderDetailModal(orderId);
+            } catch (err) {
+              if (reqStatus) reqStatus.textContent = err.message || "Could not submit request.";
+            }
+          });
+        }
       } catch (err) {
         metaEl.textContent = "Error";
         bodyEl.innerHTML = '<div class="status-banner error">' + escapeHtml(err.message || "Could not load order details") + "</div>";
@@ -1891,6 +2019,43 @@ export function renderProductionStorefrontHtml(
         closeCartDrawer();
       }
     });
+
+    // Password reset toggle & submission
+    var toggleResetBtn = document.getElementById("toggle-reset-form-btn");
+    var resetPanel = document.getElementById("password-reset-panel");
+    var resetReqForm = document.getElementById("password-reset-request-form");
+    var resetConfirmForm = document.getElementById("password-reset-confirm-form");
+    if (toggleResetBtn && resetPanel) {
+      toggleResetBtn.addEventListener("click", function () {
+        resetPanel.classList.toggle("hidden");
+      });
+    }
+    if (resetReqForm) {
+      resetReqForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        var emailVal = document.getElementById("reset-email").value.trim();
+        try {
+          await rpcPost("/rpc/customers.requestPasswordReset", { email: emailVal });
+          setBanner("auth-status-banner", "If that account exists, a password reset instruction has been queued.", "info");
+        } catch (err) {
+          setBanner("auth-status-banner", err.message || "Could not request password reset", "error");
+        }
+      });
+    }
+    if (resetConfirmForm) {
+      resetConfirmForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        var tokenVal = document.getElementById("reset-token").value.trim();
+        var newPassVal = document.getElementById("reset-new-password").value;
+        try {
+          await rpcPost("/rpc/customers.confirmPasswordReset", { token: tokenVal, newPassword: newPassVal });
+          setBanner("auth-status-banner", "Password updated. You can sign in now.", "success");
+          if (resetPanel) resetPanel.classList.add("hidden");
+        } catch (err) {
+          setBanner("auth-status-banner", err.message || "Could not reset password", "error");
+        }
+      });
+    }
 
     // Address book form handlers
     var toggleAddressBtn = document.getElementById("toggle-address-form-btn");
@@ -2218,6 +2383,10 @@ export function renderProductionStorefrontHtml(
       if (state.sessionToken) {
         loadCustomerOrders().catch(function () {});
         loadCustomerAddresses().catch(function () {});
+      }
+      if (BOOT.initialProductSlug) {
+        var matched = INITIAL_PROJECTIONS.find(function (p) { return p.productSlug === BOOT.initialProductSlug; });
+        if (matched) openPdpModal(matched.productId);
       }
     }
 

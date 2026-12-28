@@ -19,6 +19,8 @@ import type { CartCalculationResult } from "@super-ecommerce/kernel";
 import { escapeHtml, STOREFRONT_ESCAPE_HTML_SCRIPT } from "./pdp-checkout-rma.ts";
 
 export {
+  renderProductionRobotsTxt,
+  renderProductionSitemapXml,
   renderProductionStorefrontHtml,
   type ProductionStorefrontRenderInput,
 } from "./production-storefront.ts";

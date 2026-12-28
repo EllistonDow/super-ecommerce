@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.4.3");
+    assert.equal(health.version, "0.5.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -217,6 +217,15 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
     assert.match(cssContent, /light-dark\(/);
     assert.match(cssContent, /@container/);
     assert.match(cssContent, /:user-invalid/);
+
+    let unauthorizedCount = 0;
+    const unauthRpc = createAdminRpcClient({
+      baseUrl: "http://localhost",
+      fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), { status: 401 }),
+      onUnauthorized: () => { unauthorizedCount++; },
+    });
+    await assert.rejects(() => unauthRpc.ledger.getTrialBalance("USD"), /Unauthorized/);
+    assert.equal(unauthorizedCount, 1);
   });
 
   it("renders React 19 + TanStack Table/Query modular views with accessible semantic HTML", async () => {
