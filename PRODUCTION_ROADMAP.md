@@ -1,6 +1,8 @@
 # Super Ecommerce — 生产级深化迭代路线图 (Phase 5 – Phase 8)
 
-> **基线状态**：Phase 1 – Phase 4 核心架构蓝图已完成（19,328 行 Rust + TypeScript 代码，8 项 Rust 单元测试 + 33 项 TS 全链路测试 100% 通过）。
+> **状态更新 (`v0.4.3+`)**：本路线图规划的 Phase 5–8 核心能力（RMA 逆向算价内核、B2B 企业组织与 PO 审批、BM25+向量 RRF 混合检索、预留锁 TTL 回收、Configurator CLI、React 19 + TanStack Admin Studio 9 路由、以及生产 C 端店面闭环与边缘安全加固）**均已在主干实现**。本文档保留作为阶段设计与架构演进归档，当前架构与部署说明请以 [README.md](./README.md) 与 [ARCHITECTURE.md](./ARCHITECTURE.md) 为准。
+
+> **原始基线状态（历史归档）**：Phase 1 – Phase 4 核心架构蓝图已完成（19,328 行 Rust + TypeScript 代码，8 项 Rust 单元测试 + 33 项 TS 全链路测试 100% 通过）。
 > **迭代目标**：将系统从「架构基准与核心闭环完备（95%）」推向「100% 生产级商业化交付（Enterprise Production-Ready）」，补齐售后逆向财务重算、B2B 企业采购审批、混合检索与过期锁自动回收、以及独立 CLI 与多路由前后台工程化。
 
 ---

@@ -65,11 +65,19 @@ export function resolvePgConfigFromEnv(
       : envSsl === "prefer"
       ? "prefer"
       : undefined;
+  const resolvedPassword =
+    overrides?.password ?? process.env["SUPER_PG_PASSWORD"];
+  const isProduction = process.env["NODE_ENV"] === "production";
+  if (isProduction && !resolvedPassword) {
+    throw new Error(
+      "SUPER_PG_PASSWORD must be explicitly configured when NODE_ENV=production"
+    );
+  }
   return {
     host: overrides?.host ?? process.env["SUPER_PG_HOST"] ?? "127.0.0.1",
     port: overrides?.port ?? Number(process.env["SUPER_PG_PORT"] ?? "5438"),
     user: overrides?.user ?? process.env["SUPER_PG_USER"] ?? "super",
-    password: overrides?.password ?? process.env["SUPER_PG_PASSWORD"] ?? "superpassword",
+    password: resolvedPassword ?? "superpassword",
     database: overrides?.database ?? process.env["SUPER_PG_DB"] ?? "super_ecommerce",
     ssl: overrides?.ssl ?? defaultSsl,
     queryMode: overrides?.queryMode,

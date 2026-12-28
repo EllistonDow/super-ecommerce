@@ -11,10 +11,18 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { OfflinePgPool, PgPool, type PgPoolLike } from "@super-ecommerce/db";
 import { createSuperCommerceGateway, type SuperCommerceGatewayOptions } from "./index.ts";
-import { createProductionHttpAccess, productionAccessFromEnv, productionStripeSecrets, type ProductionAccessOptions } from "./production-access.ts";
+import {
+  createProductionHttpAccess,
+  INTERNAL_SOCKET_IP_HEADER,
+  productionAccessFromEnv,
+  productionStripeSecrets,
+  type ProductionAccessOptions,
+} from "./production-access.ts";
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const WEBHOOK_MAX_BODY_BYTES = 5_242_880;
@@ -54,6 +62,7 @@ export function createProductionNodeListener(
     stripeEndpointSecrets: productionStripeSecrets(access),
     productionSettlement: true,
     customerSessionSecret: access.customerSessionSecret?.trim(),
+    allowedCorsOrigins: gatewayOptions.allowedCorsOrigins ?? access.allowedCorsOrigins,
   });
   const allowOfflineCheckout = gatewayOptions.stripe?.fetchImpl !== undefined;
   const gateway = { ...core, fetch: createProductionHttpAccess(core, access, allowOfflineCheckout) };
@@ -76,7 +85,14 @@ export function createProductionNodeListener(
           ? WEBHOOK_MAX_BODY_BYTES
           : DEFAULT_MAX_BODY_BYTES;
       const bodyBuf = hasBody ? await readNodeRequestBody(req, maxBodyBytes) : undefined;
-      if (!headers.has("x-real-ip") && req.socket?.remoteAddress) {
+      headers.delete(INTERNAL_SOCKET_IP_HEADER);
+      if (req.socket?.remoteAddress) {
+        headers.set(INTERNAL_SOCKET_IP_HEADER, req.socket.remoteAddress);
+      }
+      if (!access.trustProxy) {
+        headers.delete("x-forwarded-for");
+        headers.delete("x-real-ip");
+      } else if (!headers.has("x-real-ip") && req.socket?.remoteAddress) {
         headers.set("x-real-ip", req.socket.remoteAddress);
       }
       const webReq = new Request(url, {
@@ -90,9 +106,17 @@ export function createProductionNodeListener(
       webRes.headers.forEach((val, key) => {
         res.setHeader(key, val);
       });
-      const arrayBuf = await webRes.arrayBuffer();
-      res.end(Buffer.from(arrayBuf));
+      if (!webRes.body) {
+        res.end();
+        return;
+      }
+      await pipeline(Readable.fromWeb(webRes.body), res);
     } catch (err) {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent) {
+        res.destroy(err instanceof Error ? err : undefined);
+        return;
+      }
       if (err instanceof PayloadTooLargeError) {
         res.statusCode = 413;
         res.setHeader("content-type", "application/json; charset=utf-8");
@@ -115,6 +139,17 @@ export function createProductionNodeListener(
   return { gateway, listener };
 }
 
+function resolveProductionPgPool(provided?: PgPoolLike): PgPoolLike {
+  if (provided) return provided;
+  if (process.env["SUPER_PG_USE_WIRE"] === "1") return PgPool.fromEnv();
+  if (process.env["NODE_ENV"] === "production") {
+    throw new Error(
+      "Refusing to start production API server without PostgreSQL: set SUPER_PG_USE_WIRE=1"
+    );
+  }
+  return new OfflinePgPool();
+}
+
 export async function startProductionApiServer(options?: {
   port?: number;
   host?: string;
@@ -123,9 +158,7 @@ export async function startProductionApiServer(options?: {
 }) {
   const port = options?.port ?? Number(process.env["PORT"] ?? "4100");
   const host = (options?.host ?? process.env["HOST"])?.trim() || "127.0.0.1";
-  const pgPool =
-    options?.pgPool ??
-    (process.env["SUPER_PG_USE_WIRE"] === "1" ? PgPool.fromEnv() : new OfflinePgPool());
+  const pgPool = resolveProductionPgPool(options?.pgPool);
 
   const { gateway, listener } = createProductionNodeListener({ pgPool, access: options?.access });
   await gateway.ready();

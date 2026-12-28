@@ -209,7 +209,10 @@ node --experimental-strip-types packages/db/src/pg-container-bootstrap.ts
 
 #### Option B: Docker Compose (PostgreSQL 17)
 
+Compose requires an explicit database password. The host port is bound to `127.0.0.1:5438` by default.
+
 ```bash
+export SUPER_PG_PASSWORD='local-development-only-password'
 docker compose up -d postgres
 SUPER_PG_PORT=5438 npm run test:pg-live
 ```
@@ -250,13 +253,19 @@ Visit the running surfaces:
 Expose the production API (`npm run start:api`) through an HTTPS reverse proxy that preserves the original `Host`. Rate-limit public sign-in and registration at the proxy, and do not expose the plaintext backend port directly to public clients.
 
 - **Host process:** `npm run start:api` defaults to `127.0.0.1:4100`. Point a reverse proxy on the same host at that address. Only override `HOST` for a trusted private network.
-- **Docker Compose:** `app:4100` is reachable on the Compose network (`expose: ["4100"]`) without a published host port. Start the included Caddy HTTPS reverse proxy (`docker/Caddyfile`) with `docker compose --profile proxy up -d` or attach your own ingress proxy to that network.
-- **Built-in Abuse & Payload Guards:** `prod-server.ts` enforces request body size limits (`1 MiB` standard, `5 MiB` webhooks, returning `413`), and `production-access.ts` applies sliding-window rate limiting (`429`) on `/api/admin/login`, `/rpc/customers.login`, and `/rpc/customers.register` plus `nosniff` / `DENY` / `Referrer-Policy` headers.
+- **Docker Compose:** Set a deployment-specific `SUPER_PG_PASSWORD` before starting the stack. PostgreSQL binds to `127.0.0.1:5438` by default; `app:4100` stays on the Compose network without a published host port. Start the included Caddy HTTPS reverse proxy (`docker/Caddyfile`) with `docker compose --profile proxy up -d` or attach your own ingress proxy to that network.
+- **Health & Abuse Guards:** `/healthz` returns `503` when PostgreSQL cannot be queried. `prod-server.ts` enforces request body size limits (`1 MiB` standard, `5 MiB` webhooks, returning `413`), and `production-access.ts` applies sliding-window rate limiting (`429`) on `/api/admin/login`, `/rpc/customers.login`, and `/rpc/customers.register` plus `nosniff` / `DENY` / `Referrer-Policy` headers.
 
 The development server (`dev-server.ts`) and in-process gateway are intended for local demos and trusted tests.
 
 | Setting | Purpose |
 | :--- | :--- |
+| `SUPER_PG_PASSWORD` | Required by Docker Compose and when `NODE_ENV=production` for PostgreSQL, the API, and the worker. Set a strong deployment-specific value. |
+| `SUPER_PG_USE_WIRE` | Required to be `"1"` when `NODE_ENV=production`; `prod-server.ts` and `worker.ts` fail fast instead of falling back to `OfflinePgPool`. |
+| `SUPER_PG_SSL` | Optional TLS mode (`require` / `prefer`) for external managed PostgreSQL instances. |
+| `SUPER_TRUSTED_PROXY` | Set to `"1"` only behind a trusted reverse proxy (e.g., Caddy) so rate limiting uses `X-Forwarded-For` / `X-Real-IP`. Defaults to `false` (socket IP only). |
+| `SUPER_CORS_ORIGINS` | Comma-separated allowlist of browser origins permitted for cross-origin API requests in production. Omit for same-origin only (wildcard `*` is disabled in production). |
+| `STRIPE_PUBLISHABLE_KEY` | Paired Stripe publishable key passed to the production storefront so Stripe Payment Element mounts at checkout. |
 | `SUPER_ADMIN_SESSION_SECRET` | Production `/admin-spa`, administrator RPC, `/metrics`, `/api/admin/events`, and `/mcp`. Use a random secret of at least 32 bytes; bundled demo accounts are rejected. |
 | `SUPER_CUSTOMER_SESSION_SECRET` | Customer registration, login, and scoped customer RPC. Use a separate random secret of at least 32 bytes. |
 | `SUPER_PIM_WEBHOOK_TOKEN` & `SUPER_PIM_WEBHOOK_SOURCE` | `POST /api/pim/webhook`. Use a random Bearer token of at least 32 bytes and set the expected connector `systemSource`. |

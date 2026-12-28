@@ -8,7 +8,10 @@
  * - `POST /rpc/carts.applyVoucher`
  * - `POST /rpc/customers.register`
  * - `POST /rpc/customers.login`
+ * - `POST /rpc/customers.listAddresses`
+ * - `POST /rpc/customers.saveAddress`
  * - `POST /rpc/customers.listOrders`
+ * - `POST /rpc/customers.getOrder`
  * - `POST /rpc/payments.createIntent`
  * - `POST /rpc/checkout.complete`
  *
@@ -368,6 +371,81 @@ const PRODUCTION_STOREFRONT_CSS = `
     font-size: 0.8rem;
   }
 
+  .address-card {
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-btn);
+    padding: 10px 12px;
+    background: var(--bg-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.78rem;
+  }
+
+  .card-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(9, 13, 22, 0.48);
+    backdrop-filter: blur(2px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 90;
+  }
+
+  .modal-dialog {
+    width: min(680px, 100%);
+    max-height: 88vh;
+    overflow-y: auto;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-card);
+    padding: 22px 24px;
+    box-shadow: 0 24px 64px rgba(9, 13, 22, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .variant-matrix {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8rem;
+  }
+
+  .variant-matrix th,
+  .variant-matrix td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-hairline);
+    vertical-align: middle;
+  }
+
+  .variant-matrix th {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    background: var(--bg-primary);
+  }
+
+  .two-col-form {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .address-grid-span-2 {
+    grid-column: span 2;
+  }
+
   .stripe-mount-box {
     border: 1px solid var(--border-hairline);
     border-radius: var(--radius-btn);
@@ -521,12 +599,19 @@ function renderProductCardHtml(
           ${variantOptionsHtml}
         </select>
       </div>
-      <button type="button"
-              class="btn-primary btn-press"
-              data-add-to-cart
-              data-product-title="${escapeHtml(projection.productName)}"${firstVariant.isInStock && firstVariant.availableQuantity > 0 ? "" : " disabled"}>
-        Add to Cart
-      </button>
+      <div class="card-actions">
+        <button type="button"
+                class="btn-primary btn-press"
+                data-add-to-cart
+                data-product-title="${escapeHtml(projection.productName)}"${firstVariant.isInStock && firstVariant.availableQuantity > 0 ? "" : " disabled"}>
+          Add to Cart
+        </button>
+        <button type="button"
+                class="btn-secondary btn-press"
+                data-open-pdp="${escapeHtml(projection.productId)}">
+          Details
+        </button>
+      </div>
     </article>`;
 }
 
@@ -727,6 +812,61 @@ export function renderProductionStorefrontHtml(
               <button type="button" id="orders-prev-btn" class="btn-secondary btn-press" style="padding: 6px 10px; font-size: 0.76rem;" disabled>Previous</button>
               <button type="button" id="orders-next-btn" class="btn-secondary btn-press" style="padding: 6px 10px; font-size: 0.76rem;" disabled>Next</button>
             </div>
+
+            <hr style="border: none; border-top: 1px solid var(--border-hairline); margin: 4px 0;" />
+
+            <div class="row-between">
+              <h3 class="panel-title" style="font-size: 0.92rem;">Saved Addresses</h3>
+              <button type="button" id="toggle-address-form-btn" class="btn-secondary btn-press" style="padding: 6px 10px; font-size: 0.76rem;">Add Address</button>
+            </div>
+            <div id="customer-addresses-list" class="stack-sm" aria-live="polite">
+              <p class="muted-note">No saved addresses yet.</p>
+            </div>
+            <form id="customer-address-form" class="stack-sm hidden" novalidate>
+              <input type="hidden" id="addr-id" value="" />
+              <div class="two-col-form">
+                <div>
+                  <label class="field-label" for="addr-label">Label</label>
+                  <input id="addr-label" class="field-input" type="text" placeholder="Home / HQ" />
+                </div>
+                <div>
+                  <label class="field-label" for="addr-recipient">Recipient</label>
+                  <input id="addr-recipient" class="field-input" type="text" required />
+                </div>
+                <div class="address-grid-span-2">
+                  <label class="field-label" for="addr-line1">Address Line 1</label>
+                  <input id="addr-line1" class="field-input" type="text" required />
+                </div>
+                <div class="address-grid-span-2">
+                  <label class="field-label" for="addr-line2">Address Line 2 (Optional)</label>
+                  <input id="addr-line2" class="field-input" type="text" />
+                </div>
+                <div>
+                  <label class="field-label" for="addr-city">City</label>
+                  <input id="addr-city" class="field-input" type="text" required />
+                </div>
+                <div>
+                  <label class="field-label" for="addr-postal">Postal Code</label>
+                  <input id="addr-postal" class="field-input" type="text" required />
+                </div>
+                <div>
+                  <label class="field-label" for="addr-country">Country (ISO-2)</label>
+                  <input id="addr-country" class="field-input mono-meta" type="text" maxlength="2" value="US" required />
+                </div>
+                <div>
+                  <label class="field-label" for="addr-phone">Phone (Optional)</label>
+                  <input id="addr-phone" class="field-input" type="tel" />
+                </div>
+              </div>
+              <label class="checkbox-pill">
+                <input id="addr-default" type="checkbox" checked />
+                <span>Set as default shipping address</span>
+              </label>
+              <div style="display: flex; gap: 8px;">
+                <button type="submit" class="btn-primary btn-press">Save Address</button>
+                <button type="button" id="cancel-address-form-btn" class="btn-secondary btn-press">Cancel</button>
+              </div>
+            </form>
           </div>
         </section>
 
@@ -847,6 +987,33 @@ export function renderProductionStorefrontHtml(
       <button type="button" id="cart-go-checkout-btn" class="btn-primary btn-press">Proceed to Production Checkout</button>
     </div>
   </aside>
+
+  <div id="pdp-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pdp-modal-title">
+    <div class="modal-dialog">
+      <div class="panel-header" style="margin-bottom: 0;">
+        <div>
+          <h2 id="pdp-modal-title" class="panel-title">Product Details</h2>
+          <p id="pdp-modal-slug" class="muted-note mono-meta"></p>
+        </div>
+        <button type="button" id="close-pdp-modal-btn" class="btn-secondary btn-press">Close</button>
+      </div>
+      <div id="pdp-modal-attrs" class="attr-row"></div>
+      <div id="pdp-modal-variants"></div>
+    </div>
+  </div>
+
+  <div id="order-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="order-modal-title">
+    <div class="modal-dialog">
+      <div class="panel-header" style="margin-bottom: 0;">
+        <div>
+          <h2 id="order-modal-title" class="panel-title">Order Details</h2>
+          <p id="order-modal-meta" class="muted-note mono-meta"></p>
+        </div>
+        <button type="button" id="close-order-modal-btn" class="btn-secondary btn-press">Close</button>
+      </div>
+      <div id="order-modal-body" class="stack-sm"></div>
+    </div>
+  </div>
 
   <script id="production-storefront-boot" type="application/json">${bootPayload}</script>
   <script>
@@ -1064,7 +1231,11 @@ export function renderProductionStorefrontHtml(
       return created;
     }
 
+    var catalogById = {};
+    INITIAL_PROJECTIONS.forEach(function (p) { catalogById[p.productId] = p; });
+
     function renderCatalogCards(projections) {
+      projections.forEach(function (p) { if (p && p.productId) catalogById[p.productId] = p; });
       var grid = document.getElementById("catalog-products-grid");
       if (!grid) return;
       if (!projections || projections.length === 0) {
@@ -1118,7 +1289,10 @@ export function renderProductionStorefrontHtml(
             '<label class="field-label" for="' + selectId + '">Variant Selection</label>' +
             '<select id="' + selectId + '" class="field-select" data-variant-select>' + optionsHtml + "</select>" +
           "</div>" +
-          '<button type="button" class="btn-primary btn-press" data-add-to-cart data-product-title="' + escapeHtml(p.productName) + '"' + (inStock ? "" : " disabled") + ">Add to Cart</button>" +
+          '<div class="card-actions">' +
+            '<button type="button" class="btn-primary btn-press" data-add-to-cart data-product-title="' + escapeHtml(p.productName) + '"' + (inStock ? "" : " disabled") + ">Add to Cart</button>" +
+            '<button type="button" class="btn-secondary btn-press" data-open-pdp="' + escapeHtml(p.productId) + '">Details</button>' +
+          "</div>" +
         "</article>";
       }).join("");
     }
@@ -1297,7 +1471,10 @@ export function renderProductionStorefrontHtml(
             '<span>' + escapeHtml(order.paymentStatus) + " / " + escapeHtml(fulfillmentStatus) + "</span>" +
             '<span>' + lineCount + " item(s)</span>" +
           "</div>" +
-          '<div class="muted-note mono-meta">' + escapeHtml(order.createdAt) + "</div>" +
+          '<div class="row-between">' +
+            '<div class="muted-note mono-meta">' + escapeHtml(order.createdAt) + "</div>" +
+            '<button type="button" class="btn-secondary btn-press" style="padding: 4px 8px; font-size: 0.72rem;" data-open-order="' + escapeHtml(order.orderId) + '">View Details</button>' +
+          "</div>" +
         "</div>";
       }).join("");
 
@@ -1318,6 +1495,122 @@ export function renderProductionStorefrontHtml(
       }
       var page = await rpcPost("/rpc/customers.listOrders", payload, { useAuth: true });
       renderOrdersList(page);
+    }
+
+    function renderAddressesList(addresses) {
+      var listEl = document.getElementById("customer-addresses-list");
+      if (!listEl) return;
+      var items = Array.isArray(addresses) ? addresses : [];
+      state.addresses = items;
+      if (items.length === 0) {
+        listEl.innerHTML = '<p class="muted-note">No saved addresses yet.</p>';
+        return;
+      }
+      listEl.innerHTML = items.map(function (addr) {
+        return '<div class="address-card">' +
+          '<div class="row-between">' +
+            '<strong>' + escapeHtml(addr.label || "Address") + "</strong>" +
+            (addr.isDefaultShipping ? '<span class="badge-pill badge-green">Default</span>' : "") +
+          "</div>" +
+          '<div>' + escapeHtml(addr.recipientName) + "</div>" +
+          '<div class="muted-note">' + escapeHtml(addr.line1) + (addr.line2 ? ", " + escapeHtml(addr.line2) : "") + "</div>" +
+          '<div class="muted-note">' + escapeHtml(addr.city) + ", " + escapeHtml(addr.postalCode) + " " + escapeHtml(addr.countryCode) + "</div>" +
+          '<div style="margin-top: 4px;">' +
+            '<button type="button" class="btn-secondary btn-press" style="padding: 3px 8px; font-size: 0.72rem;" data-edit-address="' + escapeHtml(addr.addressId) + '">Edit</button>' +
+          "</div>" +
+        "</div>";
+      }).join("");
+    }
+
+    async function loadCustomerAddresses() {
+      if (!state.sessionToken) return;
+      var addresses = await rpcPost("/rpc/customers.listAddresses", {}, { useAuth: true });
+      renderAddressesList(addresses);
+    }
+
+    function openPdpModal(productId) {
+      var prod = catalogById[productId];
+      var modal = document.getElementById("pdp-detail-modal");
+      if (!prod || !modal) return;
+      document.getElementById("pdp-modal-title").textContent = prod.productName || prod.productSlug;
+      document.getElementById("pdp-modal-slug").textContent = "Slug: " + prod.productSlug + " | Channel: " + prod.channelSlug;
+      var attrsEl = document.getElementById("pdp-modal-attrs");
+      var attrs = prod.mergedAttributes || {};
+      attrsEl.innerHTML = Object.keys(attrs).map(function (key) {
+        var vals = Array.isArray(attrs[key]) ? attrs[key].join(", ") : String(attrs[key]);
+        return '<span class="attr-chip mono-meta">' + escapeHtml(key) + ": " + escapeHtml(vals) + "</span>";
+      }).join("");
+      var variants = Array.isArray(prod.variantsSnapshot) ? prod.variantsSnapshot : [];
+      var variantsEl = document.getElementById("pdp-modal-variants");
+      if (variants.length === 0) {
+        variantsEl.innerHTML = '<p class="muted-note">No published variants available.</p>';
+      } else {
+        var rows = variants.map(function (v) {
+          var canBuy = Boolean(v.isInStock && Number(v.availableQuantity) > 0);
+          var compareHtml = v.compareAtAmount !== undefined
+            ? ' <span class="muted-note" style="text-decoration: line-through;">' + escapeHtml(formatMinorBigInt(v.compareAtAmount, prod.currencyCode)) + "</span>"
+            : "";
+          return "<tr>" +
+            '<td class="mono-meta">' + escapeHtml(v.sku) + "</td>" +
+            "<td>" + escapeHtml(v.name) + "</td>" +
+            '<td class="mono-meta">' + escapeHtml(formatMinorBigInt(v.effectivePrice, prod.currencyCode)) + compareHtml + "</td>" +
+            '<td>' + (canBuy ? '<span class="badge-pill badge-green">' + Number(v.availableQuantity) + " avail</span>" : '<span class="badge-pill badge-warn">Out of stock</span>') + "</td>" +
+            '<td><button type="button" class="btn-primary btn-press" style="padding: 5px 10px; font-size: 0.74rem;" data-pdp-add-variant="' + escapeHtml(v.variantId) + '" data-pdp-sku="' + escapeHtml(v.sku) + '" data-pdp-price="' + escapeHtml(toBigIntSafe(v.effectivePrice).toString()) + '" data-pdp-title="' + escapeHtml((prod.productName || "") + " - " + (v.name || "")) + '"' + (canBuy ? "" : " disabled") + ">Add</button></td>" +
+          "</tr>";
+        }).join("");
+        variantsEl.innerHTML = '<table class="variant-matrix"><thead><tr><th>SKU</th><th>Variant</th><th>Price</th><th>Stock</th><th></th></tr></thead><tbody>' + rows + "</tbody></table>";
+      }
+      modal.classList.remove("hidden");
+    }
+
+    async function openOrderDetailModal(orderId) {
+      var modal = document.getElementById("order-detail-modal");
+      var bodyEl = document.getElementById("order-modal-body");
+      var metaEl = document.getElementById("order-modal-meta");
+      if (!modal || !bodyEl || !metaEl || !state.sessionToken) return;
+      document.getElementById("order-modal-title").textContent = "Order " + orderId;
+      metaEl.textContent = "Loading order details...";
+      bodyEl.innerHTML = '<p class="muted-note">Fetching server-authoritative order snapshot...</p>';
+      modal.classList.remove("hidden");
+      try {
+        var found = await rpcPost("/rpc/customers.getOrder", { orderId: orderId }, { useAuth: true });
+        var order = found && found.order ? found.order : found;
+        var pricing = order.pricing || {};
+        var currency = order.currencyCode || pricing.currencyCode || CHANNEL.currencyCode;
+        var returnsList = Array.isArray(found && found.returns) ? found.returns : [];
+        metaEl.textContent = order.paymentStatus + " / " + (found.fulfillmentStatus || order.fulfillmentStatus || "UNFULFILLED") + " | " + order.createdAt;
+        var linesHtml = (Array.isArray(pricing.lines) ? pricing.lines : []).map(function (line) {
+          return "<tr>" +
+            '<td class="mono-meta">' + escapeHtml(line.variantId) + "</td>" +
+            '<td class="mono-meta">' + Number(line.quantity) + "</td>" +
+            '<td class="mono-meta">' + escapeHtml(formatMinorBigInt(line.totalGrossAmount || line.totalNetAmount || "0", currency)) + "</td>" +
+          "</tr>";
+        }).join("");
+        var shipmentsHtml = (Array.isArray(order.shipments) ? order.shipments : []).map(function (s) {
+          return '<div class="row-between muted-note"><span class="mono-meta">' + escapeHtml(s.warehouseId) + " / " + escapeHtml(s.variantId) + '</span><span class="mono-meta">qty ' + Number(s.quantity) + "</span></div>";
+        }).join("");
+        var returnsHtml = returnsList.length > 0
+          ? returnsList.map(function (ret) {
+              return '<div class="row-between muted-note"><span class="mono-meta">' + escapeHtml(ret.returnId || ret.id || "RMA") + " (" + escapeHtml(ret.status || "PROCESSED") + ')</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(ret.totalRefundGrossAmount || ret.refundAmount || "0", currency)) + "</span></div>";
+            }).join("")
+          : '<p class="muted-note">No returns recorded for this order.</p>';
+        bodyEl.innerHTML =
+          '<div class="quote-box">' +
+            '<div class="row-between"><span>Subtotal</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.subtotalNetAmount || "0", currency)) + "</span></div>" +
+            '<div class="row-between"><span>Discounts</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.totalDiscountAmount || "0", currency)) + "</span></div>" +
+            '<div class="row-between"><span>Tax</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.totalTaxAmount || "0", currency)) + "</span></div>" +
+            '<div class="row-between"><span>Shipping</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.shippingGrossAmount || pricing.shippingNetAmount || "0", currency)) + "</span></div>" +
+            '<div class="row-between" style="font-weight:700;"><span>Total Captured</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(order.paymentCapturedAmount || pricing.totalGrossAmount || "0", currency)) + "</span></div>" +
+          "</div>" +
+          '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Line Items</h3>' +
+            '<table class="variant-matrix"><thead><tr><th>SKU / Variant</th><th>Qty</th><th>Total</th></tr></thead><tbody>' + (linesHtml || '<tr><td colspan="3" class="muted-note">No line items.</td></tr>') + "</tbody></table>" +
+          "</div>" +
+          '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Warehouse Allocation Splits</h3>' + (shipmentsHtml || '<p class="muted-note">Pending allocation details.</p>') + "</div>" +
+          '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Returns &amp; Refunds (RMA)</h3>' + returnsHtml + "</div>";
+      } catch (err) {
+        metaEl.textContent = "Error";
+        bodyEl.innerHTML = '<div class="status-banner error">' + escapeHtml(err.message || "Could not load order details") + "</div>";
+      }
     }
 
     function renderQuotePanel(quote) {
@@ -1450,6 +1743,65 @@ export function renderProductionStorefrontHtml(
         return;
       }
 
+      var openPdpBtn = target.closest("[data-open-pdp]");
+      if (openPdpBtn) {
+        openPdpModal(openPdpBtn.getAttribute("data-open-pdp"));
+        return;
+      }
+
+      var pdpAddBtn = target.closest("[data-pdp-add-variant]");
+      if (pdpAddBtn) {
+        pdpAddBtn.disabled = true;
+        try {
+          var pdpCart = await ensureActiveCart();
+          var pdpVid = pdpAddBtn.getAttribute("data-pdp-add-variant");
+          var pdpExisting = (pdpCart.lines || []).find(function (l) { return l.variantId === pdpVid; });
+          var pdpNextQty = (pdpExisting ? Number(pdpExisting.quantity) : 0) + 1;
+          await upsertCartQuantity({
+            variantId: pdpVid,
+            sku: pdpAddBtn.getAttribute("data-pdp-sku") || pdpVid,
+            title: pdpAddBtn.getAttribute("data-pdp-title") || pdpVid,
+            baseUnitPrice: pdpAddBtn.getAttribute("data-pdp-price") || "0",
+            taxRateBps: 0
+          }, pdpNextQty);
+          var pdpModalEl = document.getElementById("pdp-detail-modal");
+          if (pdpModalEl) pdpModalEl.classList.add("hidden");
+          openCartDrawer();
+        } catch (err) {
+          setBanner("cart-status-banner", err.message || "Failed to add variant to cart", "error");
+          openCartDrawer();
+        } finally {
+          pdpAddBtn.disabled = false;
+        }
+        return;
+      }
+
+      var openOrderBtn = target.closest("[data-open-order]");
+      if (openOrderBtn) {
+        openOrderDetailModal(openOrderBtn.getAttribute("data-open-order"));
+        return;
+      }
+
+      var editAddrBtn = target.closest("[data-edit-address]");
+      if (editAddrBtn) {
+        var addrId = editAddrBtn.getAttribute("data-edit-address");
+        var foundAddr = (state.addresses || []).find(function (a) { return a.addressId === addrId; });
+        if (foundAddr) {
+          document.getElementById("addr-id").value = foundAddr.addressId || "";
+          document.getElementById("addr-label").value = foundAddr.label || "";
+          document.getElementById("addr-recipient").value = foundAddr.recipientName || "";
+          document.getElementById("addr-line1").value = foundAddr.line1 || "";
+          document.getElementById("addr-line2").value = foundAddr.line2 || "";
+          document.getElementById("addr-city").value = foundAddr.city || "";
+          document.getElementById("addr-postal").value = foundAddr.postalCode || "";
+          document.getElementById("addr-country").value = foundAddr.countryCode || "US";
+          document.getElementById("addr-phone").value = foundAddr.phone || "";
+          document.getElementById("addr-default").checked = Boolean(foundAddr.isDefaultShipping);
+          document.getElementById("customer-address-form").classList.remove("hidden");
+        }
+        return;
+      }
+
       var authTab = target.closest("[data-auth-tab]");
       if (authTab) {
         document.querySelectorAll("[data-auth-tab]").forEach(function (btn) {
@@ -1511,6 +1863,78 @@ export function renderProductionStorefrontHtml(
         if (statusEl) {
           statusEl.className = "muted-note";
           statusEl.textContent = "Showing " + INITIAL_PROJECTIONS.length + " published products for " + CHANNEL.slug + ".";
+        }
+      });
+    }
+
+    // Modal close & Escape key handlers
+    var pdpModal = document.getElementById("pdp-detail-modal");
+    var closePdpBtn = document.getElementById("close-pdp-modal-btn");
+    var orderModal = document.getElementById("order-detail-modal");
+    var closeOrderBtn = document.getElementById("close-order-modal-btn");
+    if (closePdpBtn && pdpModal) {
+      closePdpBtn.addEventListener("click", function () { pdpModal.classList.add("hidden"); });
+    }
+    if (pdpModal) {
+      pdpModal.addEventListener("click", function (e) { if (e.target === pdpModal) pdpModal.classList.add("hidden"); });
+    }
+    if (closeOrderBtn && orderModal) {
+      closeOrderBtn.addEventListener("click", function () { orderModal.classList.add("hidden"); });
+    }
+    if (orderModal) {
+      orderModal.addEventListener("click", function (e) { if (e.target === orderModal) orderModal.classList.add("hidden"); });
+    }
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") {
+        if (pdpModal) pdpModal.classList.add("hidden");
+        if (orderModal) orderModal.classList.add("hidden");
+        closeCartDrawer();
+      }
+    });
+
+    // Address book form handlers
+    var toggleAddressBtn = document.getElementById("toggle-address-form-btn");
+    var cancelAddressBtn = document.getElementById("cancel-address-form-btn");
+    var addressForm = document.getElementById("customer-address-form");
+    if (toggleAddressBtn && addressForm) {
+      toggleAddressBtn.addEventListener("click", function () {
+        document.getElementById("addr-id").value = "";
+        addressForm.reset();
+        document.getElementById("addr-country").value = CHANNEL.slug.indexOf("eu") === 0 ? "DE" : "US";
+        document.getElementById("addr-default").checked = true;
+        addressForm.classList.toggle("hidden");
+      });
+    }
+    if (cancelAddressBtn && addressForm) {
+      cancelAddressBtn.addEventListener("click", function () {
+        addressForm.classList.add("hidden");
+      });
+    }
+    if (addressForm) {
+      addressForm.addEventListener("submit", async function (e) {
+        e.preventDefault();
+        if (!state.sessionToken) return;
+        setBanner("auth-status-banner", "", "info");
+        var payload = {
+          label: document.getElementById("addr-label").value.trim() || "Shipping",
+          recipientName: document.getElementById("addr-recipient").value.trim(),
+          line1: document.getElementById("addr-line1").value.trim(),
+          line2: document.getElementById("addr-line2").value.trim() || undefined,
+          city: document.getElementById("addr-city").value.trim(),
+          postalCode: document.getElementById("addr-postal").value.trim(),
+          countryCode: document.getElementById("addr-country").value.trim().toUpperCase(),
+          phone: document.getElementById("addr-phone").value.trim() || undefined,
+          isDefaultShipping: Boolean(document.getElementById("addr-default").checked)
+        };
+        var existingId = document.getElementById("addr-id").value.trim();
+        if (existingId) payload.addressId = existingId;
+        try {
+          await rpcPost("/rpc/customers.saveAddress", payload, { useAuth: true });
+          addressForm.classList.add("hidden");
+          await loadCustomerAddresses();
+          setBanner("auth-status-banner", "Shipping address saved.", "success");
+        } catch (err) {
+          setBanner("auth-status-banner", err.message || "Could not save address", "error");
         }
       });
     }
@@ -1610,7 +2034,7 @@ export function renderProductionStorefrontHtml(
           }
           renderAuthPanel();
           setBanner("auth-status-banner", "Signed in as " + (data.customer.fullName || data.customer.email) + (data.mergedCart ? " (guest cart merged)." : "."), "success");
-          await loadCustomerOrders();
+          await Promise.all([loadCustomerOrders(), loadCustomerAddresses()]);
         } catch (err) {
           setBanner("auth-status-banner", err.message || "Sign in failed", "error");
         }
@@ -1644,7 +2068,7 @@ export function renderProductionStorefrontHtml(
           }
           renderAuthPanel();
           setBanner("auth-status-banner", "Account created for " + (data.customer.fullName || data.customer.email) + (data.mergedCart ? " (guest cart merged)." : "."), "success");
-          await loadCustomerOrders();
+          await Promise.all([loadCustomerOrders(), loadCustomerAddresses()]);
         } catch (err) {
           setBanner("auth-status-banner", err.message || "Registration failed", "error");
         }
@@ -1660,6 +2084,7 @@ export function renderProductionStorefrontHtml(
         renderAuthPanel();
         renderCartDrawer();
         renderOrdersList(null);
+        renderAddressesList([]);
         setBanner("auth-status-banner", "Signed out.", "info");
       });
     }
@@ -1792,6 +2217,7 @@ export function renderProductionStorefrontHtml(
       }
       if (state.sessionToken) {
         loadCustomerOrders().catch(function () {});
+        loadCustomerAddresses().catch(function () {});
       }
     }
 

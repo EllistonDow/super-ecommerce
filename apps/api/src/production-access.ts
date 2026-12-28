@@ -17,6 +17,14 @@ export interface AuthRateLimitOptions {
   readonly windowMs?: number;
 }
 
+export type AuthRateLimitDecision =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly retryAfterSeconds: number };
+
+export interface AuthRateLimiter {
+  check(key: string, nowMs?: number): AuthRateLimitDecision | Promise<AuthRateLimitDecision>;
+}
+
 export interface ProductionAccessOptions {
   readonly adminSessionSecret?: string;
   readonly customerSessionSecret?: string;
@@ -25,6 +33,17 @@ export interface ProductionAccessOptions {
   readonly stripeWebhookSecrets?: readonly string[];
   readonly checkoutPolicy?: ProductionCheckoutPolicy;
   readonly authRateLimit?: AuthRateLimitOptions;
+  readonly authRateLimiter?: AuthRateLimiter;
+  readonly trustProxy?: boolean;
+  readonly allowedCorsOrigins?: readonly string[];
+}
+
+export function parseCorsOriginsEnv(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
 }
 
 export function productionAccessFromEnv(env: NodeJS.ProcessEnv = process.env): ProductionAccessOptions {
@@ -36,6 +55,8 @@ export function productionAccessFromEnv(env: NodeJS.ProcessEnv = process.env): P
     stripeWebhookSecrets: [env["STRIPE_WEBHOOK_SECRET"], env["STRIPE_WEBHOOK_PREVIOUS_SECRET"]]
       .filter((secret): secret is string => Boolean(secret?.trim())),
     checkoutPolicy: productionCheckoutPolicyFromEnv(env),
+    trustProxy: env["SUPER_TRUSTED_PROXY"] === "1" || env["SUPER_TRUSTED_PROXY"] === "true",
+    allowedCorsOrigins: parseCorsOriginsEnv(env["SUPER_CORS_ORIGINS"]),
   };
 }
 
@@ -126,7 +147,9 @@ function withSecurityHeaders(response: Response): Response {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
-class SlidingWindowRateLimiter {
+export const INTERNAL_SOCKET_IP_HEADER = "x-super-socket-ip";
+
+export class SlidingWindowRateLimiter implements AuthRateLimiter {
   private readonly maxAttempts: number;
   private readonly windowMs: number;
   private readonly buckets = new Map<string, number[]>();
@@ -136,7 +159,7 @@ class SlidingWindowRateLimiter {
     this.windowMs = Math.max(1_000, options?.windowMs ?? 60_000);
   }
 
-  check(key: string, nowMs = Date.now()): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+  check(key: string, nowMs = Date.now()): AuthRateLimitDecision {
     const cutoff = nowMs - this.windowMs;
     if (this.buckets.size > 4_096) {
       for (const [k, timestamps] of this.buckets) {
@@ -157,10 +180,95 @@ class SlidingWindowRateLimiter {
   }
 }
 
-function clientAddressKey(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  return (forwarded || realIp || "direct").slice(0, 128);
+/**
+ * Shared PostgreSQL-backed fixed-window rate limiter for multi-replica deployments.
+ * Uses atomic row-level updates inside a transaction and falls back to the local
+ * sliding-window limiter only when the database call fails (keeping brute-force protection active).
+ */
+export class PgAuthRateLimiter implements AuthRateLimiter {
+  private readonly pool: Gateway["pgPool"];
+  private readonly maxAttempts: number;
+  private readonly windowMs: number;
+  private readonly fallback: SlidingWindowRateLimiter;
+  private lastCleanupMs = 0;
+
+  constructor(pool: Gateway["pgPool"], options?: AuthRateLimitOptions) {
+    this.pool = pool;
+    this.maxAttempts = Math.max(1, options?.maxAttempts ?? 20);
+    this.windowMs = Math.max(1_000, options?.windowMs ?? 60_000);
+    this.fallback = new SlidingWindowRateLimiter(options);
+  }
+
+  async check(key: string, nowMs = Date.now()): Promise<AuthRateLimitDecision> {
+    const bucketKey = key.slice(0, 256);
+    const windowStart = Math.floor(nowMs / this.windowMs) * this.windowMs;
+    const nowIso = new Date(nowMs).toISOString();
+
+    try {
+      const decision = await this.pool.withTransaction(async (tx) => {
+        const res = await tx.query<{ window_start_ms: string; attempt_count: string }>(
+          `SELECT window_start_ms, attempt_count
+           FROM auth_rate_limit_buckets
+           WHERE bucket_key = $1
+           FOR UPDATE`,
+          [bucketKey]
+        );
+        const existing = res.rows[0];
+        if (!existing || Number(existing.window_start_ms) < windowStart) {
+          await tx.query(
+            `INSERT INTO auth_rate_limit_buckets (bucket_key, window_start_ms, attempt_count, updated_at)
+             VALUES ($1, $2, 1, $3::timestamptz)
+             ON CONFLICT (bucket_key) DO UPDATE SET
+               window_start_ms = EXCLUDED.window_start_ms,
+               attempt_count = 1,
+               updated_at = EXCLUDED.updated_at`,
+            [bucketKey, windowStart, nowIso]
+          );
+          return { allowed: true } as const;
+        }
+        const currentCount = Number(existing.attempt_count);
+        if (currentCount >= this.maxAttempts) {
+          const retryAfterMs = Math.max(1_000, Number(existing.window_start_ms) + this.windowMs - nowMs);
+          return {
+            allowed: false,
+            retryAfterSeconds: Math.ceil(retryAfterMs / 1_000),
+          } as const;
+        }
+        await tx.query(
+          `UPDATE auth_rate_limit_buckets
+           SET attempt_count = attempt_count + 1, updated_at = $1::timestamptz
+           WHERE bucket_key = $2`,
+          [nowIso, bucketKey]
+        );
+        return { allowed: true } as const;
+      });
+
+      if (nowMs - this.lastCleanupMs > this.windowMs * 5) {
+        this.lastCleanupMs = nowMs;
+        void this.pool
+          .query(`DELETE FROM auth_rate_limit_buckets WHERE window_start_ms < $1`, [
+            nowMs - this.windowMs * 2,
+          ])
+          .catch(() => {});
+      }
+
+      return decision;
+    } catch {
+      return this.fallback.check(bucketKey, nowMs);
+    }
+  }
+}
+
+function clientAddressKey(request: Request, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    const realIp = request.headers.get("x-real-ip")?.trim();
+    if (forwarded || realIp) {
+      return (forwarded || realIp || "direct").slice(0, 128);
+    }
+  }
+  const socketIp = request.headers.get(INTERNAL_SOCKET_IP_HEADER)?.trim();
+  return (socketIp || "direct").slice(0, 128);
 }
 
 function bearer(request: Request): string | undefined {
@@ -213,7 +321,12 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
   const stripeEnabled = productionStripeSecrets(access).length > 0;
   const customerSecret = configuredSecret(access.customerSessionSecret);
   const customerEnabled = Boolean(customerSecret && customerSecret !== secret);
-  const authLimiter = new SlidingWindowRateLimiter(access.authRateLimit);
+  const trustProxy = Boolean(access.trustProxy);
+  const authLimiter: AuthRateLimiter =
+    access.authRateLimiter ??
+    (core.pgPool instanceof OfflinePgPool
+      ? new SlidingWindowRateLimiter(access.authRateLimit)
+      : new PgAuthRateLimiter(core.pgPool, access.authRateLimit));
   const checkout = core.pgPool instanceof OfflinePgPool && !allowOfflineCheckout
     ? undefined
     : new ProductionCheckoutService({
@@ -242,7 +355,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     const guestToken = /^[A-Za-z0-9_-]{43}$/.test(tokenHeader) ? tokenHeader : undefined;
 
     if (procedure === "customers.register" || procedure === "customers.login") {
-      const rate = authLimiter.check(`${procedure}:${clientAddressKey(request)}`);
+      const rate = await authLimiter.check(`${procedure}:${clientAddressKey(request, trustProxy)}`);
       if (!rate.allowed) {
         return new Response(JSON.stringify({ ok: false, error: "Too many authentication attempts" }), {
           status: 429,
@@ -352,7 +465,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     if (!adminAuth) return deny(503, "Production admin authentication is not configured");
     if (request.method === "GET") return loginPage();
     if (!isSameOrigin(request)) return deny(403, "Forbidden origin");
-    const rate = authLimiter.check(`admin.login:${clientAddressKey(request)}`);
+    const rate = await authLimiter.check(`admin.login:${clientAddressKey(request, trustProxy)}`);
     if (!rate.allowed) {
       return new Response(JSON.stringify({ ok: false, error: "Too many login attempts" }), {
         status: 429,

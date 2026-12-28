@@ -96,10 +96,19 @@ export function createHttpOutboxSubscribers(params: {
   });
 }
 
+function resolveWorkerPgPool(provided?: PgPoolLike): PgPoolLike {
+  if (provided) return provided;
+  if (process.env["SUPER_PG_USE_WIRE"] === "1") return PgPool.fromEnv();
+  if (process.env["NODE_ENV"] === "production") {
+    throw new Error(
+      "Refusing to start production worker without PostgreSQL: set SUPER_PG_USE_WIRE=1"
+    );
+  }
+  return new OfflinePgPool();
+}
+
 export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptions = {}) {
-  const pgPool =
-    options.pgPool ??
-    (process.env["SUPER_PG_USE_WIRE"] === "1" ? PgPool.fromEnv() : new OfflinePgPool());
+  const pgPool = resolveWorkerPgPool(options.pgPool);
   const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 2_000);
 
   const inventoryService = new PgMsiInventoryService(pgPool);

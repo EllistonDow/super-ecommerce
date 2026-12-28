@@ -113,25 +113,27 @@ The repository uses **npm workspaces** (`Node.js >= 22.0.0` with `--experimental
 ### 4.1 HTTP & RPC Surface
 
 - **Storefront & Admin UI**:
-  - `GET /` — Production Storefront (with channel switch, catalog search, guest/member cart, and order history)
+  - `GET /` — Production Storefront (with channel switch, hybrid catalog search, PDP variant modal, guest/member cart, saved address book, order history & detail modal with warehouse splits/returns, and Stripe Payment Element checkout)
   - `GET /admin-spa` & `/admin-spa/*` — Static SPA bundle with immutable hashed asset caching and traversal confinement
   - `GET /admin` — Legacy SSR admin routes
 - **API & Protocols**:
   - `POST /rpc/<namespace>.<method>` — Typed JSON RPC (`catalog.*`, `channels.*`, `pricing.*`, `inventory.*`, `carts.*`, `checkout.*`, `payments.*`, `orders.*`, `b2b.*`, `customers.*`, `discounts.*`, `rbac.*`, `ledger.*`, `outbox.*`, `pim.*`, `configurator.*`, `mcp.*`)
-  - `POST /graphql` — GraphQL Yoga endpoint with AST depth and alias-amplification guards
+  - `POST /graphql` — Minimal storefront GraphQL read gateway (`products`, `product(slug)`, `channels`) with AST depth/alias guards and mutation rejection
   - `POST /mcp` — Streamable HTTP Model Context Protocol (JSON-RPC 2.0)
   - `GET /openapi.json` — OpenAPI 3.1.0 contract
 - **Webhooks & Observability**:
   - `POST /api/pim/webhook` — Bearer-authenticated PIM ingestion & channel publication
   - `POST /webhooks/stripe` — HMAC-SHA256 verified Stripe webhook receiver (supports active + rotating previous secret)
-  - `GET /health` & `GET /healthz` — Readiness probe reporting engine version and live PostgreSQL version
+  - `GET /health` & `GET /healthz` — Readiness probe reporting engine and live PostgreSQL version; returns `503` when PostgreSQL is unavailable
   - `GET /metrics` — Prometheus exposition metrics (`CommerceTelemetryRegistry`)
   - `GET /api/admin/events` — Server-Sent Events stream (`AdminSseEventBus`)
 
 ### 4.2 Production Access Control (`production-access.ts`)
 
-In production (`prod-server.ts`), access is fail-closed when credentials are absent (returning `503`):
+In production (`prod-server.ts`), access is fail-closed when credentials are absent (returning `503`), and `prod-server.ts`/`worker.ts`/`PgPool` refuse to start under `NODE_ENV=production` without `SUPER_PG_USE_WIRE=1` and explicit `SUPER_PG_PASSWORD`:
 - **Admin Auth & Dynamic RBAC**: `SUPER_ADMIN_SESSION_SECRET` signs admin Bearer tokens and `super_admin_session` cookies; bundled demo accounts are rejected, and bootstrap admins are created once via `npm run admin:provision` (`apps/api/src/provision-admin.ts`). Every admin RPC, `/metrics`, `/api/admin/events`, and `/mcp` call checks live permissions from PostgreSQL `admin_roles` (`cockpit:read`, `msi:route_and_sync`, `mcp:diagnose`, `saga:execute_checkout`, `configurator:deploy_dag`, `chaos:inject_faults`, `finance:audit_webhooks`) and writes an immutable record to `admin_audit_logs`.
+- **Shared Rate Limiting & Proxy Trust**: `PgAuthRateLimiter` persists login/registration buckets in PostgreSQL (`auth_rate_limit_buckets`, migration `0009`) for cross-replica enforcement, falling back to an in-memory sliding window only if the DB is transiently unreachable. `X-Forwarded-For` / `X-Real-IP` are honored only when `SUPER_TRUSTED_PROXY=1`; otherwise rate limiting keys on the raw socket address.
+- **CORS Allowlist**: Production responses omit wildcard `Access-Control-Allow-Origin: *` and only echo origins listed in `SUPER_CORS_ORIGINS`.
 - **Customer Auth & Guest Carts**: `SUPER_CUSTOMER_SESSION_SECRET` signs customer Bearer sessions (`Authorization: Bearer ...`). Unauthenticated shoppers receive a per-cart `guestToken` (`X-Super-Guest-Token`), which merges atomically into their member cart on login.
 - **Anti-Forgery Voucher Enforcement**: `carts.applyVoucher` blocks client-supplied discount amounts when running against live PostgreSQL, resolving active vouchers strictly from `PgDiscountsAndVouchersService`.
 
@@ -215,7 +217,7 @@ Built with **React 19**, **TanStack Router**, **TanStack Query**, **TanStack Tab
 ## 8. Infrastructure, Apple Container & CI/CD
 
 - **Local Development (Apple Container)**: `docker/manage-containers.sh` manages the `super-postgres` Apple Container (`127.0.0.1:5438`, supporting `SUPER_PG_IMAGE` with `--platform linux/arm64` and isolated volumes for PG 16 vs PG 17). `dev.sh` orchestrates startup, schema bootstrap, and API boot.
-- **Production Containerization & Reverse Proxy**: Multi-stage `Dockerfile` builds native Rust (`libkernel_napi.so`) and Vite SPA artifacts before copying into a minimal non-root `node:22-bookworm-slim` runtime. `docker-compose.yml` wires `postgres` (`postgres:17-alpine`), `app` (`prod-server.ts`, internal port `4100` with `1 MiB`/`5 MiB` body limits and auth rate limiting), `worker` (`worker.ts`), and an optional Caddy HTTPS `proxy` (`docker/Caddyfile`, `--profile proxy`) preserving `Host` and flushing `/api/admin/events` SSE streams.
+- **Production Containerization & Reverse Proxy**: Multi-stage `Dockerfile` builds native Rust (`libkernel_napi.so`) and Vite SPA artifacts before copying into a minimal non-root `node:22-bookworm-slim` runtime. `docker-compose.yml` requires an explicit `SUPER_PG_PASSWORD`, binds PostgreSQL to `127.0.0.1:5438` by default, and wires `postgres` (`postgres:17-alpine`), `app` (`prod-server.ts`, internal port `4100` with `1 MiB`/`5 MiB` body limits and auth rate limiting), `worker` (`worker.ts`), and an optional Caddy HTTPS `proxy` (`docker/Caddyfile`, `--profile proxy`) preserving `Host` and flushing `/api/admin/events` SSE streams.
 - **Continuous Integration (`.github/workflows/ci.yml`)**:
   1. `Rust Kernel (ubuntu-latest, macos-latest)` — `cargo check` and `cargo test --workspace`
   2. `TypeScript Full-Stack Tests (Node 22.x)` — Builds native N-API/WASM, builds SPA, runs `npm run test:ts`, `npm run bench`, and `npm run configurator diff`

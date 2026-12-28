@@ -97,6 +97,7 @@ export interface SuperCommerceGatewayOptions {
   readonly stripePublishableKey?: string;
   readonly productionSettlement?: boolean;
   readonly customerSessionSecret?: string;
+  readonly allowedCorsOrigins?: readonly string[];
   readonly maxGraphQlDepth?: number;
   readonly maxGraphQlAliases?: number;
 }
@@ -1058,16 +1059,17 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       } catch {
         pgVersion = null;
       }
+      const databaseReady = pgVersion !== null;
       return jsonResponse({
-        status: "ok",
+        status: databaseReady ? "ok" : "error",
         version: "0.4.3",
         engine: "super-ecommerce",
-        database: "postgres",
+        database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
         pgVersion,
         protocols: ["orpc", "openapi-3.1", "mcp", "graphql", "stripe-webhooks"],
         timestamp: new Date().toISOString(),
-      });
+      }, databaseReady ? 200 : 503);
     }
 
     // OpenAPI 3.1.0 Contract Endpoint: GET /openapi.json
@@ -2061,10 +2063,20 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
 
     // 2. Open Ecosystem Storefront GraphQL Endpoint: POST /graphql
     if (req.method === "POST" && url.pathname === "/graphql") {
-      const { query, variables } = (await req.json()) as {
-        query: string;
-        variables?: Record<string, unknown>;
-      };
+      let parsedBody: { query?: unknown; variables?: unknown };
+      try {
+        parsedBody = (await req.json()) as { query?: unknown; variables?: unknown };
+      } catch {
+        return jsonResponse({ errors: [{ message: "Invalid GraphQL JSON body" }] }, 400);
+      }
+      const query = typeof parsedBody?.query === "string" ? parsedBody.query : "";
+      const variables =
+        parsedBody?.variables && typeof parsedBody.variables === "object" && !Array.isArray(parsedBody.variables)
+          ? (parsedBody.variables as Record<string, unknown>)
+          : undefined;
+      if (!query.trim()) {
+        return jsonResponse({ errors: [{ message: "GraphQL query string is required" }] }, 400);
+      }
 
       const security = inspectGraphQlQuerySecurity(
         query,
@@ -2089,44 +2101,102 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         );
       }
 
-      if (query.includes("products")) {
-        const channelMatch = /channel:\s*"([^"]+)"/.exec(query);
-        const channelSlug =
-          (variables?.["channel"] as string | undefined) ??
-          channelMatch?.[1] ??
-          "us-retail";
+      // Reject GraphQL mutations explicitly; mutations are handled via typed oRPC routes.
+      if (/^\s*mutation\b/i.test(query)) {
+        return jsonResponse(
+          { errors: [{ message: "GraphQL mutations are not supported; use POST /rpc/*" }] },
+          400
+        );
+      }
 
-        const items = await rpcClient.catalog.search({ channelSlug });
-        return jsonResponse({
-          data: {
-            products: {
-              edges: items.map((node) => ({
-                node: {
-                  id: node.productId,
-                  slug: node.productSlug,
-                  name: node.productName,
-                  isAvailable: node.isInStock,
-                  pricing: {
-                    priceRange: {
-                      start: {
-                        gross: {
-                          currency: node.currencyCode,
-                          amount: node.minEffectivePrice.toString(),
-                        },
-                      },
-                      stop: {
-                        gross: {
-                          currency: node.currencyCode,
-                          amount: node.maxEffectivePrice.toString(),
-                        },
-                      },
-                    },
+      // Extract top-level selection set inside outermost `{ ... }`
+      const firstBrace = query.indexOf("{");
+      const rootSelection = firstBrace >= 0 ? query.slice(firstBrace + 1) : "";
+      const hasRootField = (name: string) =>
+        new RegExp(`(^|[\\s,{])${name}(?=[\\s({])`).test(rootSelection);
+
+      const channelArgMatch = /channel\s*:\s*"([^"]+)"/.exec(query);
+      const slugArgMatch = /slug\s*:\s*"([^"]+)"/.exec(query);
+      const resolvedChannel =
+        (typeof variables?.["channel"] === "string" ? variables["channel"] : undefined) ??
+        channelArgMatch?.[1] ??
+        "us-retail";
+      const resolvedSlug =
+        (typeof variables?.["slug"] === "string" ? variables["slug"] : undefined) ??
+        slugArgMatch?.[1];
+
+      const wantsProducts = hasRootField("products");
+      const wantsSingleProduct = hasRootField("product");
+      const wantsChannels = hasRootField("channels");
+
+      if (wantsProducts || wantsSingleProduct || wantsChannels) {
+        const data: Record<string, unknown> = {};
+        if (wantsChannels) {
+          const channels = await rpcClient.channels.list({ includeInactive: false });
+          data["channels"] = channels.map((ch) => ({
+            id: ch.id,
+            slug: ch.slug,
+            name: ch.name,
+            currencyCode: ch.currencyCode,
+            taxInclusionMode: ch.taxInclusionMode,
+            isActive: ch.isActive,
+          }));
+        }
+        if (wantsProducts || wantsSingleProduct) {
+          const items = await rpcClient.catalog.search({ channelSlug: resolvedChannel });
+          const toProductNode = (node: (typeof items)[number]) => ({
+            id: node.productId,
+            slug: node.productSlug,
+            name: node.productName,
+            isAvailable: node.isInStock,
+            totalAvailableQty: node.totalAvailableQty,
+            pricing: {
+              priceRange: {
+                start: {
+                  gross: {
+                    currency: node.currencyCode,
+                    amount: node.minEffectivePrice.toString(),
                   },
                 },
-              })),
+                stop: {
+                  gross: {
+                    currency: node.currencyCode,
+                    amount: node.maxEffectivePrice.toString(),
+                  },
+                },
+              },
             },
-          },
-        });
+            variants: node.variantsSnapshot.map((variant) => ({
+              id: variant.variantId,
+              sku: variant.sku,
+              name: variant.name,
+              isAvailable: variant.isInStock,
+              quantityAvailable: variant.availableQuantity,
+              pricing: {
+                price: {
+                  gross: {
+                    currency: node.currencyCode,
+                    amount: variant.effectivePrice.toString(),
+                  },
+                },
+              },
+            })),
+          });
+          if (wantsProducts) {
+            data["products"] = {
+              edges: items.map((node) => ({
+                node: toProductNode(node),
+              })),
+            };
+          }
+          if (wantsSingleProduct) {
+            const match = resolvedSlug
+              ? items.find((item) => item.productSlug === resolvedSlug)
+              : undefined;
+            data["product"] = match ? toProductNode(match) : null;
+          }
+        }
+        return jsonResponse({ data });
       }
 
       return jsonResponse(
@@ -2136,6 +2206,31 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     }
 
     return jsonResponse({ error: "Not Found" }, 404);
+  }
+
+  const allowedCorsOrigins = options.allowedCorsOrigins
+    ? new Set(options.allowedCorsOrigins.map((origin) => origin.trim()).filter(Boolean))
+    : undefined;
+  const restrictCors = Boolean(allowedCorsOrigins !== undefined || options.productionSettlement);
+
+  function applyCorsPolicy(req: Request, res: Response): Response {
+    const requestOrigin = req.headers.get("origin");
+    const headers = new Headers(res.headers);
+    if (!restrictCors) {
+      return res;
+    }
+    if (requestOrigin && allowedCorsOrigins?.has(requestOrigin)) {
+      headers.set("access-control-allow-origin", requestOrigin);
+      headers.set("vary", "Origin");
+    } else {
+      headers.delete("access-control-allow-origin");
+      headers.set("vary", "Origin");
+    }
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
   }
 
   async function fetch(req: Request): Promise<Response> {
@@ -2149,7 +2244,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           ? "/admin-spa"
           : url.pathname;
     try {
-      const response = await handleGatewayRequest(req);
+      const response = applyCorsPolicy(req, await handleGatewayRequest(req));
       telemetry.recordHttpRequest({
         method: req.method,
         route: metricRoute,

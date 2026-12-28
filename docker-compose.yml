@@ -5,11 +5,11 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${SUPER_PG_USER:-super}
-      POSTGRES_PASSWORD: ${SUPER_PG_PASSWORD:-superpassword}
+      POSTGRES_PASSWORD: ${SUPER_PG_PASSWORD:?Set SUPER_PG_PASSWORD in the environment or .env file}
       POSTGRES_DB: ${SUPER_PG_DB:-super_ecommerce}
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
-      - "${SUPER_PG_HOST_PORT:-5438}:5432"
+      - "127.0.0.1:${SUPER_PG_HOST_PORT:-5438}:5432"
     volumes:
       - pg17_data:/var/lib/postgresql/data
     healthcheck:
@@ -39,14 +39,18 @@ services:
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_WEBHOOK_PREVIOUS_SECRET: ${STRIPE_WEBHOOK_PREVIOUS_SECRET:-}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+      SUPER_CORS_ORIGINS: ${SUPER_CORS_ORIGINS:-}
+      SUPER_TRUSTED_PROXY: ${SUPER_TRUSTED_PROXY:-0}
       SUPER_CHECKOUT_CHANNEL: ${SUPER_CHECKOUT_CHANNEL:-}
       SUPER_CHECKOUT_TAX_RATE_BPS: ${SUPER_CHECKOUT_TAX_RATE_BPS:-}
       SUPER_CHECKOUT_SHIPPING_MINOR: ${SUPER_CHECKOUT_SHIPPING_MINOR:-}
       SUPER_PG_USE_WIRE: "1"
+      SUPER_PG_SSL: ${SUPER_PG_SSL:-}
       SUPER_PG_HOST: postgres
       SUPER_PG_PORT: "5432"
       SUPER_PG_USER: ${SUPER_PG_USER:-super}
-      SUPER_PG_PASSWORD: ${SUPER_PG_PASSWORD:-superpassword}
+      SUPER_PG_PASSWORD: ${SUPER_PG_PASSWORD:?Set SUPER_PG_PASSWORD in the environment or .env file}
       SUPER_PG_DB: ${SUPER_PG_DB:-super_ecommerce}
     # Keep the plaintext backend on the Compose network; publish only the HTTPS proxy.
     expose:
@@ -74,10 +78,11 @@ services:
       SUPER_OUTBOX_SIGNING_SECRET: ${SUPER_OUTBOX_SIGNING_SECRET:-}
       SUPER_OUTBOX_WEBHOOK_URLS: ${SUPER_OUTBOX_WEBHOOK_URLS:-}
       SUPER_PG_USE_WIRE: "1"
+      SUPER_PG_SSL: ${SUPER_PG_SSL:-}
       SUPER_PG_HOST: postgres
       SUPER_PG_PORT: "5432"
       SUPER_PG_USER: ${SUPER_PG_USER:-super}
-      SUPER_PG_PASSWORD: ${SUPER_PG_PASSWORD:-superpassword}
+      SUPER_PG_PASSWORD: ${SUPER_PG_PASSWORD:?Set SUPER_PG_PASSWORD in the environment or .env file}
       SUPER_PG_DB: ${SUPER_PG_DB:-super_ecommerce}
 
   proxy:

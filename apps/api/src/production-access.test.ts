@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
+import { OfflinePgPool, resolvePgConfigFromEnv, runMigrations } from "@super-ecommerce/db";
 import { PgAdminAuthRbacService, ROLE_PERMISSION_MATRIX, signStripeWebhookPayload } from "@super-ecommerce/core";
 import { SAMPLE_AKENEO_PIM_EXPORT } from "@super-ecommerce/configurator";
 import { createProductionNodeListener, startProductionApiServer } from "./prod-server.ts";
+import { INTERNAL_SOCKET_IP_HEADER, PgAuthRateLimiter } from "./production-access.ts";
+import { createBackgroundMaintenanceDaemon } from "./worker.ts";
 
 function post(path: string, body: unknown = {}, headers?: HeadersInit): Request {
   const requestHeaders = new Headers(headers);
@@ -1169,5 +1171,192 @@ it("applies security headers, rate-limits auth endpoints, and rejects oversized 
     assert.equal(payload.ok, false);
   } finally {
     await serverHandle.close();
+  }
+});
+
+it("ignores spoofed X-Forwarded-For unless trustProxy is enabled and shares limits via PgAuthRateLimiter", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    await runMigrations(pg);
+    // 1. Default trustProxy=false: spoofed X-Forwarded-For headers must share the socket bucket
+    const { gateway: strictGateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: "isolated-admin-session-secret-for-tests-only",
+        authRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+        trustProxy: false,
+      },
+    });
+    assert.equal(
+      (await strictGateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, {
+        "x-forwarded-for": "198.51.100.1",
+        [INTERNAL_SOCKET_IP_HEADER]: "10.0.0.9",
+      }))).status,
+      401
+    );
+    assert.equal(
+      (await strictGateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, {
+        "x-forwarded-for": "198.51.100.2",
+        [INTERNAL_SOCKET_IP_HEADER]: "10.0.0.9",
+      }))).status,
+      401
+    );
+    assert.equal(
+      (await strictGateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, {
+        "x-forwarded-for": "198.51.100.3",
+        [INTERNAL_SOCKET_IP_HEADER]: "10.0.0.9",
+      }))).status,
+      429
+    );
+
+    // 2. trustProxy=true: distinct forwarded IPs get independent buckets
+    const { gateway: proxyGateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: "isolated-admin-session-secret-for-tests-only",
+        authRateLimit: { maxAttempts: 1, windowMs: 60_000 },
+        trustProxy: true,
+      },
+    });
+    assert.equal(
+      (await proxyGateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, {
+        "x-forwarded-for": "203.0.113.50",
+      }))).status,
+      401
+    );
+    assert.equal(
+      (await proxyGateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, {
+        "x-forwarded-for": "203.0.113.51",
+      }))).status,
+      401
+    );
+    assert.equal(
+      (await proxyGateway.fetch(post("/api/admin/login", { email: "nope@example.test", password: "bad" }, {
+        "x-forwarded-for": "203.0.113.50",
+      }))).status,
+      429
+    );
+
+    // 3. Cross-replica PgAuthRateLimiter shares attempts through PostgreSQL
+    const replicaA = new PgAuthRateLimiter(pg, { maxAttempts: 2, windowMs: 60_000 });
+    const replicaB = new PgAuthRateLimiter(pg, { maxAttempts: 2, windowMs: 60_000 });
+    const now = Date.now();
+    assert.equal((await replicaA.check("admin.login:shared-ip", now)).allowed, true);
+    assert.equal((await replicaB.check("admin.login:shared-ip", now + 100)).allowed, true);
+    const blocked = await replicaA.check("admin.login:shared-ip", now + 200);
+    assert.equal(blocked.allowed, false);
+    if (!blocked.allowed) {
+      assert.ok(blocked.retryAfterSeconds >= 1);
+    }
+  } finally {
+    await pg.close();
+  }
+});
+
+it("returns 503 from /healthz when PostgreSQL is unavailable and enforces production fail-fast guards", async () => {
+  const brokenPool = new OfflinePgPool();
+  const originalQuery = brokenPool.query.bind(brokenPool);
+  let failVersionQuery = false;
+  brokenPool.query = async (sql, params) => {
+    if (failVersionQuery && sql.includes("current_setting('server_version')")) {
+      throw new Error("simulated database outage");
+    }
+    return originalQuery(sql, params);
+  };
+  try {
+    const { gateway } = createProductionNodeListener({ pgPool: brokenPool, access: {} });
+    await gateway.ready();
+    failVersionQuery = true;
+    const res = await gateway.fetch(new Request("http://localhost/healthz"));
+    assert.equal(res.status, 503);
+    const body = (await res.json()) as { status: string; database: string; pgVersion: string | null };
+    assert.equal(body.status, "error");
+    assert.equal(body.database, "unavailable");
+    assert.equal(body.pgVersion, null);
+  } finally {
+    await brokenPool.close();
+  }
+
+  const prevNodeEnv = process.env["NODE_ENV"];
+  const prevWire = process.env["SUPER_PG_USE_WIRE"];
+  const prevPass = process.env["SUPER_PG_PASSWORD"];
+  try {
+    process.env["NODE_ENV"] = "production";
+    delete process.env["SUPER_PG_USE_WIRE"];
+    delete process.env["SUPER_PG_PASSWORD"];
+    assert.throws(() => resolvePgConfigFromEnv(), /SUPER_PG_PASSWORD/);
+    await assert.rejects(() => startProductionApiServer({ host: "127.0.0.1", port: 0 }), /SUPER_PG_USE_WIRE=1/);
+    assert.throws(() => createBackgroundMaintenanceDaemon(), /SUPER_PG_USE_WIRE=1/);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env["NODE_ENV"];
+    else process.env["NODE_ENV"] = prevNodeEnv;
+    if (prevWire === undefined) delete process.env["SUPER_PG_USE_WIRE"];
+    else process.env["SUPER_PG_USE_WIRE"] = prevWire;
+    if (prevPass === undefined) delete process.env["SUPER_PG_PASSWORD"];
+    else process.env["SUPER_PG_PASSWORD"] = prevPass;
+  }
+});
+
+it("enforces production CORS allowlist and supports channels/product GraphQL read queries", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        allowedCorsOrigins: ["https://shop.example.com"],
+      },
+    });
+    const allowedRes = await gateway.fetch(
+      new Request("http://localhost/rpc/catalog.search", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://shop.example.com",
+        },
+        body: JSON.stringify({ channelSlug: "us-retail" }),
+      })
+    );
+    assert.equal(allowedRes.status, 200);
+    assert.equal(allowedRes.headers.get("access-control-allow-origin"), "https://shop.example.com");
+
+    const blockedRes = await gateway.fetch(
+      new Request("http://localhost/rpc/catalog.search", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://evil.example.com",
+        },
+        body: JSON.stringify({ channelSlug: "us-retail" }),
+      })
+    );
+    assert.equal(blockedRes.status, 200);
+    assert.equal(blockedRes.headers.get("access-control-allow-origin"), null);
+
+    // GraphQL channels & single-product read support + mutation rejection
+    const gqlChannels = await gateway.fetch(
+      post("/graphql", { query: "{ channels { slug currencyCode } }" })
+    );
+    assert.equal(gqlChannels.status, 200);
+    const gqlChannelsJson = (await gqlChannels.json()) as {
+      data?: { channels?: Array<{ slug: string }> };
+    };
+    assert.ok(Array.isArray(gqlChannelsJson.data?.channels));
+
+    const gqlMutation = await gateway.fetch(
+      post("/graphql", { query: "mutation { createOrder { id } }" })
+    );
+    assert.equal(gqlMutation.status, 400);
+
+    const gqlSingleProduct = await gateway.fetch(
+      post("/graphql", {
+        query: 'query($slug: String, $channel: String) { product(slug: $slug, channel: $channel) { slug name variants { sku } } }',
+        variables: { slug: "nonexistent-slug", channel: "us-retail" },
+      })
+    );
+    assert.equal(gqlSingleProduct.status, 200);
+    const gqlSingleJson = (await gqlSingleProduct.json()) as { data?: { product: unknown } };
+    assert.equal(gqlSingleJson.data?.product, null);
+  } finally {
+    await pg.close();
   }
 });

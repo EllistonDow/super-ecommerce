@@ -192,17 +192,36 @@ describe("production-storefront", () => {
       "/rpc/carts.applyVoucher",
       "/rpc/customers.register",
       "/rpc/customers.login",
+      "/rpc/customers.listAddresses",
+      "/rpc/customers.saveAddress",
       "/rpc/payments.createIntent",
       "/rpc/checkout.complete",
       "/rpc/customers.listOrders",
+      "/rpc/customers.getOrder",
       "x-super-guest-token",
     ];
     for (const token of requiredEndpoints) {
       assert.ok(html.includes(token), `Missing required production RPC/header: ${token}`);
     }
 
+    assert.match(html, /id="pdp-detail-modal"/);
+    assert.match(html, /id="order-detail-modal"/);
+    assert.match(html, /id="customer-address-form"/);
+    assert.match(html, /data-open-pdp="/);
     assert.match(html, /https:\/\/js\.stripe\.com\/v3\//);
     assert.match(html, /pk_test_production_key/);
+  });
+
+  it("embeds syntactically valid inline JavaScript for PDP, addresses, and order details", () => {
+    const html = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+    });
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(match && match[1], "Expected inline storefront script");
+    // eslint-disable-next-line no-new-func
+    assert.doesNotThrow(() => new Function(match[1]));
   });
 
   it("escapes untrusted HTML and script sequences in product and channel inputs", () => {
