@@ -21,10 +21,12 @@ import {
   PgB2bOrganizationService,
   PgCustomersService,
   PgMsiInventoryService,
+  PgNotificationDeliveryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
   PgStripePaymentIntentService,
   PgTransactionalOutboxService,
+  type NotificationSenderPort,
   type OutboxDrainSummary,
   type OutboxSubscriber,
   type PaymentGatewayStrategy,
@@ -39,6 +41,9 @@ export interface BackgroundDaemonOptions {
   readonly outboxWebhookUrls?: readonly string[];
   readonly outboxWebhookTimeoutMs?: number;
   readonly outboxFetchImpl?: typeof fetch;
+  readonly notificationSender?: NotificationSenderPort;
+  readonly enableEmailNotifications?: boolean;
+  readonly storefrontBaseUrl?: string;
   readonly paymentGateway?: PaymentGatewayStrategy;
   readonly stripeSecretKey?: string;
   readonly stripeApiBaseUrl?: string;
@@ -167,21 +172,38 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
     pgPool,
   });
 
+  const notificationService = new PgNotificationDeliveryService({
+    pool: pgPool,
+    sender: options.notificationSender,
+    storefrontBaseUrl: options.storefrontBaseUrl,
+  });
+
   const webhookUrls =
     options.outboxWebhookUrls ?? parseWebhookUrls(process.env["SUPER_OUTBOX_WEBHOOK_URLS"]);
-  const subscribers =
-    options.outboxSubscribers ??
-    createHttpOutboxSubscribers({
-      urls: webhookUrls,
-      timeoutMs: options.outboxWebhookTimeoutMs,
-      fetchImpl: options.outboxFetchImpl,
-    });
+  const baseSubscribers: OutboxSubscriber[] = [
+    ...(options.outboxSubscribers ??
+      createHttpOutboxSubscribers({
+        urls: webhookUrls,
+        timeoutMs: options.outboxWebhookTimeoutMs,
+        fetchImpl: options.outboxFetchImpl,
+      })),
+  ];
+  const emailEnabled =
+    options.enableEmailNotifications ??
+    Boolean(
+      options.notificationSender ||
+        process.env["RESEND_API_KEY"]?.trim() ||
+        process.env["SMTP_HOST"]?.trim()
+    );
+  if (emailEnabled) {
+    baseSubscribers.push(notificationService.createOutboxEmailSubscriber());
+  }
 
   const outboxWorker = new OutboxRelayWorker({
     outboxService,
     signingSecret:
       options.outboxSigningSecret ?? process.env["SUPER_OUTBOX_SIGNING_SECRET"],
-    subscribers,
+    subscribers: baseSubscribers,
   });
   const reaperService = new PgReservationTtlReaperService({
     pool: pgPool,
@@ -249,6 +271,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
   return {
     pgPool,
     outboxWorker,
+    notificationService,
     reaperService,
     sagaRecovery,
     runSingleCycle,

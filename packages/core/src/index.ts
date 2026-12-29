@@ -19,6 +19,9 @@ export * from "./order-editing-workflow.ts";
 export * from "./discounts-vouchers.ts";
 export * from "./customer-self-service.ts";
 export * from "./catalog-taxonomy-i18n.ts";
+export * from "./catalog-admin-service.ts";
 export * from "./shipping-tax-engine.ts";
+export * from "./notification-adapters.ts";
+export * from "./s3-sigv4-storage.ts";
 export * from "./ports.ts";
 

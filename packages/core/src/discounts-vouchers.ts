@@ -12,6 +12,7 @@
  * 4. Catalogue and order-level promotions CRUD (`promotions` table).
  */
 
+import { randomUUID } from "node:crypto";
 import type {
   Bps,
   CandidateLineDiscount,
@@ -57,6 +58,11 @@ export interface VoucherRecord {
   readonly minOrderAmount: MinorUnits;
   readonly usageLimit: number | null;
   readonly usedCount: number;
+  readonly perCustomerLimit: number | null;
+  readonly startsAt: string | null;
+  readonly endsAt: string | null;
+  readonly applicableCategorySlugs: readonly string[];
+  readonly excludedProductSlugs: readonly string[];
   readonly isActive: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -69,22 +75,68 @@ export interface UpsertVoucherInput {
   readonly channelSlug?: string | null;
   readonly minOrderAmount?: MinorUnits | number;
   readonly usageLimit?: number | null;
+  readonly perCustomerLimit?: number | null;
+  readonly startsAt?: string | Date | null;
+  readonly endsAt?: string | Date | null;
+  readonly applicableCategorySlugs?: readonly string[];
+  readonly excludedProductSlugs?: readonly string[];
   readonly isActive?: boolean;
+}
+
+export interface VoucherRedemptionRecord {
+  readonly id: string;
+  readonly voucherCode: string;
+  readonly redeemerKey: string;
+  readonly customerId: string | null;
+  readonly guestEmail: string | null;
+  readonly checkoutId: string;
+  readonly orderId: string | null;
+  readonly status: "CONSUMED" | "RELEASED";
+  readonly createdAt: string;
+  readonly updatedAt: string;
 }
 
 export interface ResolveVoucherForCartInput {
   readonly code: string;
   readonly channelSlug: string;
   readonly subtotalNetAmount: MinorUnits;
+  readonly customerId?: string | null;
+  readonly guestEmail?: string | null;
+  readonly cartCategorySlugs?: readonly string[];
+  readonly cartProductSlugs?: readonly string[];
+  readonly nowIso?: string;
 }
 
 export type VoucherRejectionReason =
   | "INVALID_CODE"
   | "NOT_FOUND"
   | "INACTIVE"
+  | "NOT_STARTED"
+  | "EXPIRED"
   | "CHANNEL_MISMATCH"
+  | "CATEGORY_NOT_ELIGIBLE"
   | "MIN_ORDER_NOT_MET"
-  | "USAGE_LIMIT_REACHED";
+  | "USAGE_LIMIT_REACHED"
+  | "PER_CUSTOMER_LIMIT_REACHED";
+
+export interface ConsumeVoucherOptions {
+  readonly checkoutId?: string;
+  readonly customerId?: string | null;
+  readonly guestEmail?: string | null;
+  readonly orderId?: string | null;
+  readonly nowIso?: string;
+}
+
+export function buildVoucherRedeemerKey(params?: {
+  readonly customerId?: string | null;
+  readonly guestEmail?: string | null;
+}): string | null {
+  const cust = params?.customerId?.trim();
+  if (cust) return `cust:${cust}`;
+  const email = params?.guestEmail?.trim().toLowerCase();
+  if (email) return `guest:${email}`;
+  return null;
+}
 
 export interface ResolveVoucherForCartResult {
   readonly valid: boolean;
@@ -129,6 +181,11 @@ interface PgVoucherRow {
   min_order_amount: string;
   usage_limit: string | null;
   used_count: string;
+  per_customer_limit?: string | number | null;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  applicable_category_slugs_json?: string | readonly string[] | null;
+  excluded_product_slugs_json?: string | readonly string[] | null;
   is_active: boolean | string;
   created_at: string;
   updated_at: string;
@@ -274,6 +331,14 @@ function mapVoucherRow(row: PgVoucherRow): VoucherRecord {
         ? null
         : Number(row.usage_limit),
     usedCount: Number(row.used_count),
+    perCustomerLimit:
+      row.per_customer_limit === null || row.per_customer_limit === undefined
+        ? null
+        : Number(row.per_customer_limit),
+    startsAt: normalizeNullableIso(row.starts_at),
+    endsAt: normalizeNullableIso(row.ends_at),
+    applicableCategorySlugs: parseChannelSlugsJson(row.applicable_category_slugs_json),
+    excludedProductSlugs: parseChannelSlugsJson(row.excluded_product_slugs_json),
     isActive: parsePgBool(row.is_active),
     createdAt: normalizeIso(row.created_at),
     updatedAt: normalizeIso(row.updated_at),
@@ -325,8 +390,10 @@ export class PgDiscountsAndVouchersService {
     const safeLimit = clampLimit(limit);
     const res = await q.query<PgVoucherRow>(
       `SELECT code, discount_type, discount_value, channel_slug,
-              min_order_amount, usage_limit, used_count, is_active,
-              created_at, updated_at
+              min_order_amount, usage_limit, used_count,
+              per_customer_limit, starts_at, ends_at,
+              applicable_category_slugs_json, excluded_product_slugs_json,
+              is_active, created_at, updated_at
        FROM vouchers
        ORDER BY created_at DESC, code ASC
        LIMIT $1`,
@@ -347,8 +414,10 @@ export class PgDiscountsAndVouchersService {
     const q = this.getQueryable(tx);
     const res = await q.query<PgVoucherRow>(
       `SELECT code, discount_type, discount_value, channel_slug,
-              min_order_amount, usage_limit, used_count, is_active,
-              created_at, updated_at
+              min_order_amount, usage_limit, used_count,
+              per_customer_limit, starts_at, ends_at,
+              applicable_category_slugs_json, excluded_product_slugs_json,
+              is_active, created_at, updated_at
        FROM vouchers
        WHERE code = $1`,
       [normalized]
@@ -392,6 +461,43 @@ export class PgDiscountsAndVouchersService {
       usageLimit = input.usageLimit;
     }
 
+    let perCustomerLimit: number | null = null;
+    if (input.perCustomerLimit !== undefined && input.perCustomerLimit !== null) {
+      if (
+        typeof input.perCustomerLimit !== "number" ||
+        !Number.isInteger(input.perCustomerLimit) ||
+        input.perCustomerLimit < 1
+      ) {
+        throw new DiscountsVouchersValidationError(
+          "perCustomerLimit must be null or an integer >= 1"
+        );
+      }
+      perCustomerLimit = input.perCustomerLimit;
+    }
+
+    const startsAt = normalizeOptionalTimestamp(input.startsAt, "startsAt");
+    const endsAt = normalizeOptionalTimestamp(input.endsAt, "endsAt");
+    if (startsAt !== null && endsAt !== null && Date.parse(endsAt) < Date.parse(startsAt)) {
+      throw new DiscountsVouchersValidationError(
+        "Voucher endsAt must not be earlier than startsAt"
+      );
+    }
+
+    const applicableCategorySlugs = Array.from(
+      new Set(
+        (input.applicableCategorySlugs ?? [])
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    const excludedProductSlugs = Array.from(
+      new Set(
+        (input.excludedProductSlugs ?? [])
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+
     const isActive = input.isActive === undefined ? true : input.isActive;
     if (typeof isActive !== "boolean") {
       throw new DiscountsVouchersValidationError("isActive must be a boolean");
@@ -403,20 +509,35 @@ export class PgDiscountsAndVouchersService {
       const res = await q.query<PgVoucherRow>(
         `INSERT INTO vouchers (
           code, discount_type, discount_value, channel_slug,
-          min_order_amount, usage_limit, used_count, is_active,
-          created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8::timestamptz, $8::timestamptz)
+          min_order_amount, usage_limit, used_count,
+          per_customer_limit, starts_at, ends_at,
+          applicable_category_slugs_json, excluded_product_slugs_json,
+          is_active, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4,
+          $5, $6, 0,
+          $7, $8::timestamptz, $9::timestamptz,
+          $10::jsonb, $11::jsonb,
+          $12, $13::timestamptz, $13::timestamptz
+        )
         ON CONFLICT (code) DO UPDATE
         SET discount_type = EXCLUDED.discount_type,
             discount_value = EXCLUDED.discount_value,
             channel_slug = EXCLUDED.channel_slug,
             min_order_amount = EXCLUDED.min_order_amount,
             usage_limit = EXCLUDED.usage_limit,
+            per_customer_limit = EXCLUDED.per_customer_limit,
+            starts_at = EXCLUDED.starts_at,
+            ends_at = EXCLUDED.ends_at,
+            applicable_category_slugs_json = EXCLUDED.applicable_category_slugs_json,
+            excluded_product_slugs_json = EXCLUDED.excluded_product_slugs_json,
             is_active = EXCLUDED.is_active,
             updated_at = EXCLUDED.updated_at
         RETURNING code, discount_type, discount_value, channel_slug,
-                  min_order_amount, usage_limit, used_count, is_active,
-                  created_at, updated_at`,
+                  min_order_amount, usage_limit, used_count,
+                  per_customer_limit, starts_at, ends_at,
+                  applicable_category_slugs_json, excluded_product_slugs_json,
+                  is_active, created_at, updated_at`,
         [
           code,
           discountType,
@@ -424,6 +545,11 @@ export class PgDiscountsAndVouchersService {
           channelSlug,
           minOrderAmount.toString(),
           usageLimit,
+          perCustomerLimit,
+          startsAt,
+          endsAt,
+          JSON.stringify(applicableCategorySlugs),
+          JSON.stringify(excludedProductSlugs),
           isActive,
           nowIso,
         ]
@@ -443,8 +569,10 @@ export class PgDiscountsAndVouchersService {
              updated_at = $2::timestamptz
          WHERE code = $1
          RETURNING code, discount_type, discount_value, channel_slug,
-                   min_order_amount, usage_limit, used_count, is_active,
-                   created_at, updated_at`,
+                   min_order_amount, usage_limit, used_count,
+                   per_customer_limit, starts_at, ends_at,
+                   applicable_category_slugs_json, excluded_product_slugs_json,
+                   is_active, created_at, updated_at`,
         [normalized, nowIso]
       );
       const row = res.rows[0];
@@ -476,8 +604,43 @@ export class PgDiscountsAndVouchersService {
       return { valid: false, reason: "INACTIVE", voucher };
     }
 
+    const nowMs = Date.parse(input.nowIso ?? new Date().toISOString());
+    if (voucher.startsAt && Date.parse(voucher.startsAt) > nowMs) {
+      return { valid: false, reason: "NOT_STARTED", voucher };
+    }
+    if (voucher.endsAt && Date.parse(voucher.endsAt) < nowMs) {
+      return { valid: false, reason: "EXPIRED", voucher };
+    }
+
     if (voucher.channelSlug && voucher.channelSlug !== input.channelSlug) {
       return { valid: false, reason: "CHANNEL_MISMATCH", voucher };
+    }
+
+    if (
+      voucher.applicableCategorySlugs.length > 0 &&
+      input.cartCategorySlugs !== undefined
+    ) {
+      const allowedSet = new Set(voucher.applicableCategorySlugs.map((s) => s.toLowerCase()));
+      const hasMatch = input.cartCategorySlugs.some((slug) =>
+        allowedSet.has(slug.trim().toLowerCase())
+      );
+      if (!hasMatch) {
+        return { valid: false, reason: "CATEGORY_NOT_ELIGIBLE", voucher };
+      }
+    }
+
+    if (
+      voucher.excludedProductSlugs.length > 0 &&
+      input.cartProductSlugs !== undefined &&
+      input.cartProductSlugs.length > 0
+    ) {
+      const excludedSet = new Set(voucher.excludedProductSlugs.map((s) => s.toLowerCase()));
+      const hasEligibleProduct = input.cartProductSlugs.some(
+        (slug) => !excludedSet.has(slug.trim().toLowerCase())
+      );
+      if (!hasEligibleProduct) {
+        return { valid: false, reason: "CATEGORY_NOT_ELIGIBLE", voucher };
+      }
     }
 
     if (
@@ -489,6 +652,26 @@ export class PgDiscountsAndVouchersService {
 
     if (voucher.usageLimit !== null && voucher.usedCount >= voucher.usageLimit) {
       return { valid: false, reason: "USAGE_LIMIT_REACHED", voucher };
+    }
+
+    if (voucher.perCustomerLimit !== null) {
+      const redeemerKey = buildVoucherRedeemerKey({
+        customerId: input.customerId,
+        guestEmail: input.guestEmail,
+      });
+      if (redeemerKey) {
+        const q = this.getQueryable(tx);
+        const usedByCustomerRes = await q.query<{ cnt: string | number }>(
+          `SELECT COUNT(*) AS cnt
+           FROM voucher_redemptions
+           WHERE voucher_code = $1 AND redeemer_key = $2 AND status = 'CONSUMED'`,
+          [voucher.code, redeemerKey]
+        );
+        const priorUsed = Number(usedByCustomerRes.rows[0]?.cnt ?? 0);
+        if (priorUsed >= voucher.perCustomerLimit) {
+          return { valid: false, reason: "PER_CUSTOMER_LIMIT_REACHED", voucher };
+        }
+      }
     }
 
     const value: DiscountValue =
@@ -510,41 +693,179 @@ export class PgDiscountsAndVouchersService {
     };
   }
 
-  async consumeVoucherUsage(code: string, tx?: PgTxClient): Promise<boolean> {
+  /**
+   * Concurrency-safe atomic voucher consumption enforcing global `usage_limit`,
+   * active validity window (`starts_at` / `ends_at`), and `per_customer_limit`
+   * via row-level `FOR UPDATE` locking on the voucher row + `voucher_redemptions`.
+   */
+  async consumeVoucherUsage(
+    code: string,
+    tx?: PgTxClient,
+    options?: ConsumeVoucherOptions
+  ): Promise<boolean> {
     const normalized = normalizeVoucherCode(code);
-    const nowIso = new Date().toISOString();
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
 
     return await this.runInTx(tx, async (q) => {
-      const res = await q.query<PgVoucherRow>(
+      const lockRes = await q.query<PgVoucherRow>(
+        `SELECT code, discount_type, discount_value, channel_slug,
+                min_order_amount, usage_limit, used_count,
+                per_customer_limit, starts_at, ends_at,
+                applicable_category_slugs_json, excluded_product_slugs_json,
+                is_active, created_at, updated_at
+         FROM vouchers
+         WHERE code = $1
+         FOR UPDATE`,
+        [normalized]
+      );
+      const row = lockRes.rows[0];
+      if (!row) return false;
+      const voucher = mapVoucherRow(row);
+      if (!voucher.isActive) return false;
+      if (voucher.startsAt && Date.parse(voucher.startsAt) > nowMs) return false;
+      if (voucher.endsAt && Date.parse(voucher.endsAt) < nowMs) return false;
+      if (voucher.usageLimit !== null && voucher.usedCount >= voucher.usageLimit) {
+        return false;
+      }
+
+      const redeemerKey = buildVoucherRedeemerKey({
+        customerId: options?.customerId,
+        guestEmail: options?.guestEmail,
+      });
+
+      if (options?.checkoutId) {
+        const existingRedemption = await q.query<{ id: string; status: string }>(
+          `SELECT id, status FROM voucher_redemptions
+           WHERE voucher_code = $1 AND checkout_id = $2`,
+          [normalized, options.checkoutId]
+        );
+        if (existingRedemption.rows[0]?.status === "CONSUMED") {
+          return true;
+        }
+      }
+
+      if (voucher.perCustomerLimit !== null) {
+        if (!redeemerKey) return false;
+        const countRes = await q.query<{ cnt: string | number }>(
+          `SELECT COUNT(*) AS cnt
+           FROM voucher_redemptions
+           WHERE voucher_code = $1 AND redeemer_key = $2 AND status = 'CONSUMED'`,
+          [normalized, redeemerKey]
+        );
+        if (Number(countRes.rows[0]?.cnt ?? 0) >= voucher.perCustomerLimit) {
+          return false;
+        }
+      }
+
+      const upd = await q.query<PgVoucherRow>(
         `UPDATE vouchers
          SET used_count = used_count + 1,
              updated_at = $2::timestamptz
          WHERE code = $1
            AND is_active = true
            AND (usage_limit IS NULL OR used_count < usage_limit)
-         RETURNING *`,
+         RETURNING code`,
         [normalized, nowIso]
       );
-      return res.rows.length > 0;
+      if (upd.rows.length === 0) return false;
+
+      if (redeemerKey || options?.checkoutId) {
+        const checkoutRef = options?.checkoutId ?? `chk_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        const effectiveRedeemer = redeemerKey ?? `anon:${checkoutRef}`;
+        const redemptionId = `vred_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+        await q.query(
+          `INSERT INTO voucher_redemptions (
+             id, voucher_code, redeemer_key, customer_id, guest_email,
+             checkout_id, order_id, status, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'CONSUMED', $8::timestamptz, $8::timestamptz)
+           ON CONFLICT (voucher_code, checkout_id) DO UPDATE SET
+             status = 'CONSUMED',
+             order_id = COALESCE(EXCLUDED.order_id, voucher_redemptions.order_id),
+             updated_at = EXCLUDED.updated_at`,
+          [
+            redemptionId,
+            normalized,
+            effectiveRedeemer,
+            options?.customerId ?? null,
+            options?.guestEmail ? options.guestEmail.trim().toLowerCase() : null,
+            checkoutRef,
+            options?.orderId ?? null,
+            nowIso,
+          ]
+        );
+      }
+
+      return true;
     });
   }
 
-  async releaseVoucherUsage(code: string, tx?: PgTxClient): Promise<boolean> {
+  async releaseVoucherUsage(
+    code: string,
+    tx?: PgTxClient,
+    options?: { readonly checkoutId?: string }
+  ): Promise<boolean> {
     const normalized = normalizeVoucherCode(code);
     const nowIso = new Date().toISOString();
 
     return await this.runInTx(tx, async (q) => {
+      if (options?.checkoutId) {
+        const rel = await q.query<{ id: string }>(
+          `UPDATE voucher_redemptions
+           SET status = 'RELEASED', updated_at = $1::timestamptz
+           WHERE voucher_code = $2 AND checkout_id = $3 AND status = 'CONSUMED'
+           RETURNING id`,
+          [nowIso, normalized, options.checkoutId]
+        );
+        if (rel.rows.length === 0) {
+          // Fallback: if no redemption row existed (legacy), still decrement counter below
+        }
+      }
       const res = await q.query<PgVoucherRow>(
         `UPDATE vouchers
          SET used_count = used_count - 1,
              updated_at = $2::timestamptz
          WHERE code = $1
            AND used_count > 0
-         RETURNING *`,
+         RETURNING code`,
         [normalized, nowIso]
       );
       return res.rows.length > 0;
     });
+  }
+
+  async listVoucherRedemptions(
+    options?: { readonly voucherCode?: string; readonly limit?: number },
+    tx?: PgTxClient
+  ): Promise<readonly VoucherRedemptionRecord[]> {
+    const q = this.getQueryable(tx);
+    const safeLimit = clampLimit(options?.limit ?? 50);
+    const res = options?.voucherCode
+      ? await q.query<Record<string, unknown>>(
+          `SELECT * FROM voucher_redemptions
+           WHERE voucher_code = $1
+           ORDER BY created_at DESC
+           LIMIT $2`,
+          [normalizeVoucherCode(options.voucherCode), safeLimit]
+        )
+      : await q.query<Record<string, unknown>>(
+          `SELECT * FROM voucher_redemptions
+           ORDER BY created_at DESC
+           LIMIT $1`,
+          [safeLimit]
+        );
+    return res.rows.map((r) => ({
+      id: String(r["id"]),
+      voucherCode: String(r["voucher_code"]),
+      redeemerKey: String(r["redeemer_key"]),
+      customerId: r["customer_id"] ? String(r["customer_id"]) : null,
+      guestEmail: r["guest_email"] ? String(r["guest_email"]) : null,
+      checkoutId: String(r["checkout_id"]),
+      orderId: r["order_id"] ? String(r["order_id"]) : null,
+      status: String(r["status"]) === "RELEASED" ? "RELEASED" : "CONSUMED",
+      createdAt: normalizeIso(String(r["created_at"])),
+      updatedAt: normalizeIso(String(r["updated_at"])),
+    }));
   }
 
   async listPromotions(

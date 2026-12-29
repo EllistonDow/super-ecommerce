@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:net";
 import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
 import { InMemoryWorkflowStateStore, PgWorkflowStateStore } from "@super-ecommerce/workflow";
 import {
@@ -10,6 +11,7 @@ import {
   buildEditOrderWorkflow,
   buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
+  buildSigV4PresignedPutUrl,
   MsiInventoryService,
   OutboxRelayWorker,
   PgAdminAuthRbacService,
@@ -25,6 +27,9 @@ import {
   PgStripePaymentIntentService,
   PgStripeWebhookService,
   PgTransactionalOutboxService,
+  ResendHttpNotificationAdapter,
+  S3SigV4ObjectStorageAdapter,
+  SmtpTlsNotificationAdapter,
   UnbalancedJournalError,
   ReservationTtlReaperService,
   signStripeWebhookPayload,
@@ -3595,6 +3600,168 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
       assert.equal(fulfillments[1]?.lines[0]?.quantity, 1);
     } finally {
       await pg.close();
+    }
+  });
+
+  it("generates deterministic AWS SigV4 presigned S3/R2 URLs and sends transactional emails via zero-dep Resend HTTP and pure-Node SMTP", async () => {
+    // 1. Deterministic AWS SigV4 Presigned PUT URL
+    const fixedDate = new Date("2026-12-29T00:00:00.000Z");
+    const presignedA = buildSigV4PresignedPutUrl({
+      endpoint: "https://account123.r2.cloudflarestorage.com",
+      bucket: "super-media",
+      region: "auto",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      objectKey: "catalog/hero image.webp",
+      contentType: "image/webp",
+      expiresInSeconds: 900,
+      forcePathStyle: true,
+      nowDate: fixedDate,
+    });
+    const presignedB = buildSigV4PresignedPutUrl({
+      endpoint: "https://account123.r2.cloudflarestorage.com",
+      bucket: "super-media",
+      region: "auto",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      objectKey: "catalog/hero image.webp",
+      contentType: "image/webp",
+      expiresInSeconds: 900,
+      forcePathStyle: true,
+      nowDate: fixedDate,
+    });
+    assert.equal(presignedA.uploadUrl, presignedB.uploadUrl);
+    const parsedUrl = new URL(presignedA.uploadUrl);
+    assert.equal(parsedUrl.searchParams.get("X-Amz-Algorithm"), "AWS4-HMAC-SHA256");
+    assert.equal(
+      parsedUrl.searchParams.get("X-Amz-Credential"),
+      "AKIAIOSFODNN7EXAMPLE/20261229/auto/s3/aws4_request"
+    );
+    assert.equal(parsedUrl.searchParams.get("X-Amz-Date"), "20261229T000000Z");
+    assert.equal(parsedUrl.searchParams.get("X-Amz-SignedHeaders"), "content-type;host");
+    assert.match(parsedUrl.searchParams.get("X-Amz-Signature") ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(parsedUrl.pathname, "/super-media/catalog/hero%20image.webp");
+
+    const s3Adapter = new S3SigV4ObjectStorageAdapter({
+      endpoint: "https://account123.r2.cloudflarestorage.com",
+      bucket: "super-media",
+      region: "auto",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      publicBaseUrl: "https://cdn.brand.test",
+    });
+    const upload = await s3Adapter.createPresignedUpload({
+      filename: "../unsafe/Hero Shot.webp",
+      mimeType: "image/webp",
+      maxBytes: 2_000_000,
+      prefix: "products/pro75",
+    });
+    assert.match(upload.storageKey, /^products\/pro75\/[0-9a-f]{12}-Hero-Shot\.webp$/);
+    assert.equal(upload.publicUrl, `https://cdn.brand.test/${upload.storageKey}`);
+    assert.match(upload.uploadUrl, /X-Amz-Signature=[0-9a-f]{64}/);
+
+    // 2. Zero-dep Resend HTTP Adapter with zh-CN template
+    let capturedResendBody: Record<string, unknown> | null = null;
+    let capturedAuth = "";
+    const resend = new ResendHttpNotificationAdapter({
+      apiKey: "re_test_key_123",
+      fromEmail: "Store <orders@brand.test>",
+      fetchImpl: async (_url, init) => {
+        capturedAuth = new Headers(init?.headers).get("authorization") ?? "";
+        capturedResendBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({ id: "re_msg_999" });
+      },
+    });
+    const resendRes = await resend.send({
+      channel: "EMAIL",
+      recipient: "buyer@brand.test",
+      templateId: "order.created",
+      variables: {
+        locale: "zh-CN",
+        orderNumber: "SE-US-20261229-ABCDEF",
+        totalGrossDisplay: "USD 199.00",
+      },
+      idempotencyKey: "email:evt_1",
+    });
+    assert.equal(resendRes.messageId, "re_msg_999");
+    assert.equal(capturedAuth, "Bearer re_test_key_123");
+    assert.match(String(capturedResendBody?.["subject"]), /订单确认 · SE-US-20261229-ABCDEF/);
+    assert.match(String(capturedResendBody?.["html"]), /感谢您的下单/);
+
+    // 3. Pure-Node SMTP AUTH PLAIN Wire Protocol Test against ephemeral local TCP mock server
+    const smtpCommands: string[] = [];
+    let smtpDataReceived = "";
+    const server = createServer((socket) => {
+      let inData = false;
+      let buf = "";
+      socket.write("220 smtp.mock.local ESMTP Ready\r\n");
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (inData) {
+          const endIdx = buf.indexOf("\r\n.\r\n");
+          if (endIdx !== -1) {
+            smtpDataReceived += buf.slice(0, endIdx);
+            buf = buf.slice(endIdx + 5);
+            inData = false;
+            socket.write("250 2.0.0 OK queued\r\n");
+          }
+          return;
+        }
+        let nl = buf.indexOf("\r\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 2);
+          smtpCommands.push(line);
+          const upper = line.toUpperCase();
+          if (upper.startsWith("EHLO")) socket.write("250-smtp.mock.local\r\n250 AUTH PLAIN\r\n");
+          else if (upper.startsWith("AUTH PLAIN")) socket.write("235 2.7.0 Authentication successful\r\n");
+          else if (upper.startsWith("MAIL FROM:")) socket.write("250 OK\r\n");
+          else if (upper.startsWith("RCPT TO:")) socket.write("250 OK\r\n");
+          else if (upper === "DATA") {
+            inData = true;
+            socket.write("354 Start mail input\r\n");
+            break;
+          } else if (upper === "QUIT") {
+            socket.write("221 Bye\r\n");
+            socket.end();
+          }
+          nl = buf.indexOf("\r\n");
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    try {
+      const smtp = new SmtpTlsNotificationAdapter({
+        host: "127.0.0.1",
+        port: addr.port,
+        secure: false,
+        requireStartTls: false,
+        username: "mailer",
+        password: "secret-password",
+        fromEmail: "Orders <orders@brand.test>",
+      });
+      const smtpRes = await smtp.send({
+        channel: "EMAIL",
+        recipient: "alice@example.test",
+        templateId: "fulfillment.dispatched.v1",
+        variables: {
+          locale: "en-US",
+          orderNumber: "SE-US-20261229-XYZ",
+          carrier: "DHL",
+          trackingNumber: "DHL123456",
+        },
+      });
+      assert.match(smtpRes.messageId, /^<.+@super-ecommerce\.local>$/);
+      assert.ok(smtpCommands.some((c) => c.startsWith("AUTH PLAIN ")));
+      assert.ok(smtpCommands.includes("MAIL FROM:<orders@brand.test>"));
+      assert.ok(smtpCommands.includes("RCPT TO:<alice@example.test>"));
+      assert.match(smtpDataReceived, /Content-Type: multipart\/alternative/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

@@ -34,6 +34,8 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const [editReason, setEditReason] = useState("Pre-fulfillment customer line modification");
   const [carrier, setCarrier] = useState("DHL Express");
   const [trackingNumber, setTrackingNumber] = useState("TRK-2026-0001");
+  const [trackingUrl, setTrackingUrl] = useState("");
+  const [fulfillWarehouseId, setFulfillWarehouseId] = useState("");
   const [cancelReason, setCancelReason] = useState("Customer requested cancellation before dispatch");
   const [rmaReturnCondition, setRmaReturnCondition] = useState<"RESELLABLE" | "DAMAGED_QUARANTINE">("RESELLABLE");
 
@@ -50,6 +52,12 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const selectedOrderQuery = useQuery({
     queryKey: ["orders", "detail", editingOrderId],
     queryFn: () => rpc.orders.get(editingOrderId!),
+    enabled: Boolean(editingOrderId),
+  });
+
+  const selectedFulfillmentsQuery = useQuery({
+    queryKey: ["orders", "fulfillments", editingOrderId],
+    queryFn: () => rpc.orders.listFulfillments(editingOrderId!),
     enabled: Boolean(editingOrderId),
   });
 
@@ -176,14 +184,16 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         idempotencyKey: `spa-fulfill-${orderId}-${Date.now()}`,
         input: {
           orderId,
+          warehouseId: fulfillWarehouseId.trim() || undefined,
           carrier: carrier.trim() || undefined,
           trackingNumber: trackingNumber.trim() || undefined,
+          trackingUrl: trackingUrl.trim() || undefined,
         },
       }),
     onSuccess: (res) => {
       setMutationBanner(
         res.status === "COMPLETED" && res.output
-          ? `Fulfillment dispatched (${res.output.fulfillmentId})`
+          ? `Fulfillment dispatched (${res.output.fulfillmentId} -> ${res.output.orderFulfillmentStatusAfter ?? "FULFILLED"})`
           : `Fulfillment finished with status: ${res.status}`
       );
       setEditingOrderId(null);
@@ -718,7 +728,22 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
               </div>
             ) : null}
 
-            {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
+            {(selectedFulfillmentsQuery.data ?? []).length > 0 ? (
+              <div style={{ marginTop: "0.75rem", fontSize: "0.85rem" }}>
+                <strong>Dispatched Parcels:</strong>
+                <ul>
+                  {(selectedFulfillmentsQuery.data ?? []).map((f) => (
+                    <li key={f.fulfillmentId} className="mono">
+                      {f.warehouseId} · {f.carrier ?? "Courier"} · {f.trackingNumber ?? f.fulfillmentId}
+                      {f.trackingUrl ? ` (${f.trackingUrl})` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ||
+            selectedOrderQuery.data.fulfillmentStatus === "PARTIALLY_FULFILLED" ? (
               <div
                 style={{
                   marginTop: "0.9rem",
@@ -727,6 +752,15 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                 }}
               >
                 <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="oms-wh">Warehouse ID (optional partial parcel)</label>
+                    <input
+                      id="oms-wh"
+                      value={fulfillWarehouseId}
+                      onChange={(e) => setFulfillWarehouseId(e.target.value)}
+                      placeholder="blank = dispatch all remaining"
+                    />
+                  </div>
                   <div className="field">
                     <label htmlFor="oms-carrier">Carrier</label>
                     <input
@@ -743,14 +777,25 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                       onChange={(e) => setTrackingNumber(e.target.value)}
                     />
                   </div>
-                  <div className="field" style={{ gridColumn: "1 / -1" }}>
-                    <label htmlFor="oms-cancel-reason">Cancellation Reason</label>
+                  <div className="field">
+                    <label htmlFor="oms-tracking-url">Tracking URL (optional)</label>
                     <input
-                      id="oms-cancel-reason"
-                      value={cancelReason}
-                      onChange={(e) => setCancelReason(e.target.value)}
+                      id="oms-tracking-url"
+                      value={trackingUrl}
+                      onChange={(e) => setTrackingUrl(e.target.value)}
+                      placeholder="https://track.carrier.example/..."
                     />
                   </div>
+                  {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
+                    <div className="field" style={{ gridColumn: "1 / -1" }}>
+                      <label htmlFor="oms-cancel-reason">Cancellation Reason</label>
+                      <input
+                        id="oms-cancel-reason"
+                        value={cancelReason}
+                        onChange={(e) => setCancelReason(e.target.value)}
+                      />
+                    </div>
+                  ) : null}
                 </div>
                 <div className="btn-row" style={{ marginTop: "0.75rem" }}>
                   <button
@@ -759,16 +804,18 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                     disabled={fulfillMutation.isPending}
                     onClick={() => fulfillMutation.mutate(selectedOrderQuery.data!.orderId)}
                   >
-                    {fulfillMutation.isPending ? "Dispatching..." : "Dispatch Fulfillment"}
+                    {fulfillMutation.isPending ? "Dispatching..." : "Dispatch Parcel"}
                   </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={cancelMutation.isPending}
-                    onClick={() => cancelMutation.mutate(selectedOrderQuery.data!.orderId)}
-                  >
-                    {cancelMutation.isPending ? "Cancelling..." : "Cancel Order"}
-                  </button>
+                  {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={cancelMutation.isPending}
+                      onClick={() => cancelMutation.mutate(selectedOrderQuery.data!.orderId)}
+                    >
+                      {cancelMutation.isPending ? "Cancelling..." : "Cancel Order"}
+                    </button>
+                  ) : null}
                 </div>
               </div>
             ) : null}

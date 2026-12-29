@@ -365,6 +365,10 @@ export interface ChannelConfigDto {
   readonly name: string;
   readonly currencyCode: string;
   readonly defaultCountry: string;
+  readonly defaultLocale?: string;
+  readonly supportedLocales?: readonly string[];
+  readonly primaryHost?: string | null;
+  readonly freeShippingThresholdMinor?: string | null;
   readonly taxInclusionMode: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
   readonly stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
   readonly allocationStrategy: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
@@ -380,8 +384,150 @@ export interface VoucherDto {
   readonly minOrderAmount: string;
   readonly usageLimit: number | null;
   readonly usedCount: number;
+  readonly perCustomerLimit?: number | null;
+  readonly startsAt?: string | null;
+  readonly endsAt?: string | null;
+  readonly applicableCategorySlugs?: readonly string[];
+  readonly excludedProductSlugs?: readonly string[];
   readonly isActive: boolean;
   readonly updatedAt: string;
+}
+
+export interface VoucherRedemptionDto {
+  readonly id: string;
+  readonly voucherCode: string;
+  readonly redeemerKey: string;
+  readonly customerId: string | null;
+  readonly guestEmail: string | null;
+  readonly checkoutId: string;
+  readonly orderId: string | null;
+  readonly status: "CONSUMED" | "RELEASED";
+  readonly createdAt: string;
+}
+
+export interface AdminMediaAssetDto {
+  readonly assetId: string;
+  readonly storageKey: string;
+  readonly publicUrl: string;
+  readonly mimeType: string;
+  readonly byteSize: string;
+  readonly productId?: string;
+  readonly variantId?: string;
+  readonly altText?: string;
+  readonly sortOrder: number;
+  readonly isPrimary: boolean;
+  readonly createdAt: string;
+}
+
+export interface AdminProductSummaryDto {
+  readonly productId: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly taxClassSlug: string;
+  readonly primaryImageUrl: string | null;
+  readonly variants: readonly {
+    readonly variantId: string;
+    readonly sku: string;
+    readonly name: string;
+    readonly weightGrams: number;
+    readonly availableQuantity: number;
+    readonly listings: readonly {
+      readonly channelSlug: string;
+      readonly currencyCode: string;
+      readonly priceAmount: string;
+      readonly costAmount: string | null;
+      readonly isPublished: boolean;
+    }[];
+  }[];
+  readonly mediaAssets: readonly AdminMediaAssetDto[];
+  readonly updatedAt: string;
+}
+
+export interface CategoryTreeNodeDto {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly sortOrder: number;
+  readonly isActive: boolean;
+  readonly children: readonly CategoryTreeNodeDto[];
+}
+
+export interface CollectionDto {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly channelSlugs: readonly string[];
+  readonly isActive: boolean;
+}
+
+export interface ShippingMethodDto {
+  readonly id: string;
+  readonly channelSlug: string;
+  readonly code: string;
+  readonly carrier: string;
+  readonly serviceName: string;
+  readonly countries: readonly string[];
+  readonly pricingType: "FLAT" | "WEIGHT_TIERED" | "ORDER_VALUE_TIERED";
+  readonly baseAmountMinor: string;
+  readonly freeShippingMinOrderMinor?: string;
+  readonly estimatedDaysMin?: number;
+  readonly estimatedDaysMax?: number;
+  readonly isActive: boolean;
+}
+
+export interface TaxClassDto {
+  readonly slug: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface TaxRateDto {
+  readonly id: string;
+  readonly channelSlug: string;
+  readonly countryCode: string;
+  readonly regionCode?: string;
+  readonly postalPrefix?: string;
+  readonly taxClassSlug: string;
+  readonly rateBps: number;
+  readonly taxShipping: boolean;
+  readonly priority: number;
+  readonly isActive: boolean;
+}
+
+export interface NotificationDeliveryDto {
+  readonly id: string;
+  readonly eventType: string;
+  readonly channel: "EMAIL" | "SMS";
+  readonly providerId: string;
+  readonly recipient: string;
+  readonly locale: string;
+  readonly subject: string;
+  readonly status: "SENT" | "FAILED" | "SKIPPED";
+  readonly providerMessageId: string | null;
+  readonly errorMessage: string | null;
+  readonly createdAt: string;
+}
+
+export interface OrderFulfillmentDto {
+  readonly fulfillmentId: string;
+  readonly orderId: string;
+  readonly warehouseId: string;
+  readonly trackingNumber?: string;
+  readonly trackingUrl?: string;
+  readonly deliveryStatus?: string;
+  readonly carrier?: string;
+  readonly status: string;
+  readonly shippedAt?: string;
+  readonly lines: readonly {
+    readonly lineId: string;
+    readonly variantId: string;
+    readonly warehouseId: string;
+    readonly quantity: number;
+  }[];
 }
 
 export interface PromotionDto {
@@ -497,14 +643,20 @@ export function createAdminRpcClient(options?: {
         idempotencyKey: string;
         input: {
           orderId: string;
+          warehouseId?: string;
+          lines?: readonly { readonly lineId: string; readonly quantity: number; readonly warehouseId?: string }[];
           trackingNumber?: string;
+          trackingUrl?: string;
           carrier?: string;
         };
       }) =>
-        callRpc<{ status: string; output?: { fulfillmentId: string }; error?: string }>(
-          "orders.fulfill",
-          params
-        ),
+        callRpc<{
+          status: string;
+          output?: { fulfillmentId: string; orderFulfillmentStatusAfter?: string };
+          error?: string;
+        }>("orders.fulfill", params),
+      listFulfillments: (orderId: string) =>
+        callRpc<readonly OrderFulfillmentDto[]>("orders.listFulfillments", { orderId }),
       cancel: (params: {
         idempotencyKey: string;
         input: {
@@ -710,6 +862,11 @@ export function createAdminRpcClient(options?: {
     discounts: {
       listVouchers: (limit = 50) =>
         callRpc<readonly VoucherDto[]>("discounts.listVouchers", { limit }),
+      listVoucherRedemptions: (voucherCode?: string, limit = 50) =>
+        callRpc<readonly VoucherRedemptionDto[]>("discounts.listVoucherRedemptions", {
+          ...(voucherCode ? { voucherCode } : {}),
+          limit,
+        }),
       upsertVoucher: (params: {
         code: string;
         discountType: "PERCENTAGE" | "FIXED";
@@ -717,6 +874,11 @@ export function createAdminRpcClient(options?: {
         channelSlug?: string | null;
         minOrderAmount?: string;
         usageLimit?: number | null;
+        perCustomerLimit?: number | null;
+        startsAt?: string | null;
+        endsAt?: string | null;
+        applicableCategorySlugs?: readonly string[];
+        excludedProductSlugs?: readonly string[];
         isActive?: boolean;
       }) => callRpc<VoucherDto>("discounts.upsertVoucher", params),
       toggleVoucher: (code: string) =>
@@ -733,6 +895,178 @@ export function createAdminRpcClient(options?: {
         minSubtotalAmount?: string;
         isActive?: boolean;
       }) => callRpc<PromotionDto>("discounts.upsertPromotion", params),
+    },
+    catalogAdmin: {
+      listProducts: (params?: { q?: string; limit?: number }) =>
+        callRpc<readonly AdminProductSummaryDto[]>("catalogAdmin.listProducts", params ?? {}),
+      upsertProduct: (params: {
+        slug: string;
+        name: string;
+        description?: string;
+        taxClassSlug?: string;
+        variant: { sku: string; name: string; weightGrams?: number };
+        channelListing: {
+          channelSlug: string;
+          priceAmount: string;
+          costAmount?: string | null;
+          isPublished?: boolean;
+        };
+      }) => callRpc<AdminProductSummaryDto>("catalogAdmin.upsertProduct", params),
+    },
+    media: {
+      createPresignedUpload: (params: {
+        filename: string;
+        mimeType: string;
+        maxBytes: number;
+        prefix?: string;
+      }) =>
+        callRpc<{
+          providerId: string;
+          storageKey: string;
+          uploadUrl: string;
+          publicUrl: string;
+          expiresAt: string;
+          headers?: Record<string, string>;
+        }>("media.createPresignedUpload", params),
+      registerAsset: (params: {
+        storageKey: string;
+        publicUrl: string;
+        mimeType: string;
+        byteSize: string;
+        productId?: string;
+        altText?: string;
+        sortOrder?: number;
+        isPrimary?: boolean;
+      }) => callRpc<AdminMediaAssetDto>("media.registerAsset", params),
+      listAssets: (productId?: string) =>
+        callRpc<readonly AdminMediaAssetDto[]>(
+          "media.listAssets",
+          productId ? { productId } : {}
+        ),
+      reorderAssets: (params: {
+        productId: string;
+        orderedAssetIds: readonly string[];
+        primaryAssetId?: string;
+      }) => callRpc<readonly AdminMediaAssetDto[]>("media.reorderAssets", params),
+    },
+    taxonomy: {
+      getCategoryTree: (locale?: string) =>
+        callRpc<readonly CategoryTreeNodeDto[]>(
+          "taxonomy.getCategoryTree",
+          locale ? { locale } : {}
+        ),
+      upsertCategory: (params: {
+        id?: string;
+        parentId?: string | null;
+        slug: string;
+        name: string;
+        description?: string;
+        sortOrder?: number;
+        isActive?: boolean;
+      }) => callRpc<CategoryTreeNodeDto>("taxonomy.upsertCategory", params),
+      assignProductCategories: (productId: string, categoryIds: readonly string[]) =>
+        callRpc<{ productId: string; categoryIds: readonly string[] }>(
+          "taxonomy.assignProductCategories",
+          { productId, categoryIds }
+        ),
+      listCollections: (locale?: string) =>
+        callRpc<readonly CollectionDto[]>(
+          "taxonomy.listCollections",
+          locale ? { locale } : {}
+        ),
+      upsertCollection: (params: {
+        id?: string;
+        slug: string;
+        name: string;
+        description?: string;
+        channelSlugs?: readonly string[];
+        isActive?: boolean;
+      }) => callRpc<CollectionDto>("taxonomy.upsertCollection", params),
+      assignCollectionProducts: (
+        collectionId: string,
+        items: readonly { readonly productId: string; readonly pinnedRank?: number }[]
+      ) =>
+        callRpc<{ collectionId: string; count: number }>(
+          "taxonomy.assignCollectionProducts",
+          { collectionId, items }
+        ),
+    },
+    i18n: {
+      upsertTranslation: (params: {
+        entityType: "PRODUCT" | "VARIANT" | "CATEGORY" | "COLLECTION";
+        entityId: string;
+        locale: string;
+        fields: Record<string, string>;
+      }) => callRpc<unknown>("i18n.upsertTranslation", params),
+      listTranslations: (
+        entityType: "PRODUCT" | "VARIANT" | "CATEGORY" | "COLLECTION",
+        entityId: string
+      ) =>
+        callRpc<readonly { locale: string; fields: Record<string, string> }[]>(
+          "i18n.listTranslations",
+          { entityType, entityId }
+        ),
+    },
+    sites: {
+      updateChannelConfig: (params: {
+        slug: string;
+        defaultLocale?: string;
+        supportedLocales?: readonly string[];
+        primaryHost?: string | null;
+        freeShippingThresholdMinor?: string | null;
+      }) => callRpc<unknown>("sites.updateChannelConfig", params),
+    },
+    shipping: {
+      listMethods: (channelSlug?: string, includeInactive = true) =>
+        callRpc<readonly ShippingMethodDto[]>("shipping.listMethods", {
+          ...(channelSlug ? { channelSlug } : {}),
+          includeInactive,
+        }),
+      upsertMethod: (params: {
+        channelSlug: string;
+        code: string;
+        carrier: string;
+        serviceName: string;
+        countries?: readonly string[];
+        pricingType?: "FLAT" | "WEIGHT_TIERED" | "ORDER_VALUE_TIERED";
+        baseAmountMinor: string;
+        freeShippingMinOrderMinor?: string | null;
+        estimatedDaysMin?: number | null;
+        estimatedDaysMax?: number | null;
+        isActive?: boolean;
+      }) => callRpc<ShippingMethodDto>("shipping.upsertMethod", params),
+    },
+    tax: {
+      listClasses: () => callRpc<readonly TaxClassDto[]>("tax.listClasses"),
+      upsertClass: (params: { slug: string; name: string; description?: string }) =>
+        callRpc<TaxClassDto>("tax.upsertClass", params),
+      listRates: (channelSlug?: string, includeInactive = true) =>
+        callRpc<readonly TaxRateDto[]>("tax.listRates", {
+          ...(channelSlug ? { channelSlug } : {}),
+          includeInactive,
+        }),
+      upsertRate: (params: {
+        id?: string;
+        channelSlug: string;
+        countryCode: string;
+        regionCode?: string | null;
+        postalPrefix?: string | null;
+        taxClassSlug?: string;
+        rateBps: number;
+        taxShipping?: boolean;
+        priority?: number;
+        isActive?: boolean;
+      }) => callRpc<TaxRateDto>("tax.upsertRate", params),
+    },
+    notifications: {
+      listDeliveries: (limit = 50) =>
+        callRpc<readonly NotificationDeliveryDto[]>("notifications.listDeliveries", { limit }),
+      sendTest: (params: {
+        recipient: string;
+        locale?: string;
+        subject?: string;
+        message?: string;
+      }) => callRpc<NotificationDeliveryDto>("notifications.sendTest", params),
     },
   };
 }

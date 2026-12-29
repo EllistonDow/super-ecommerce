@@ -588,10 +588,39 @@ export class ProductionCheckoutService {
         ...orderLevelPromoBundle.candidateOrderDiscounts,
       ];
       if (cart.voucher_code && this.deps.discounts) {
+        const cartProductSlugs: string[] = [];
+        const cartCategorySlugs: string[] = [];
+        if (productIds.length > 0) {
+          const prodPlaceholders = productIds.map((_, i) => `$${i + 1}`).join(", ");
+          const prodSlugsRes = await tx.query<{ slug: string }>(
+            `SELECT slug FROM products WHERE id IN (${prodPlaceholders})`,
+            productIds
+          );
+          for (const row of prodSlugsRes.rows) cartProductSlugs.push(row.slug);
+
+          const pcRes = await tx.query<{ category_id: string }>(
+            `SELECT category_id FROM product_categories WHERE product_id IN (${prodPlaceholders})`,
+            productIds
+          );
+          const catIds = Array.from(new Set(pcRes.rows.map((r) => r.category_id)));
+          if (catIds.length > 0) {
+            const catPlaceholders = catIds.map((_, i) => `$${i + 1}`).join(", ");
+            const catRes = await tx.query<{ slug: string }>(
+              `SELECT slug FROM categories WHERE id IN (${catPlaceholders})`,
+              catIds
+            );
+            for (const row of catRes.rows) cartCategorySlugs.push(row.slug);
+          }
+        }
         const resolved = await this.deps.discounts.resolveActiveVoucherForCart({
           code: cart.voucher_code,
           channelSlug: cart.channel_slug,
           subtotalNetAmount: preDiscountMerchandiseNet,
+          customerId: owner.kind === "CUSTOMER" ? owner.customerId : null,
+          guestEmail: normalizedGuestEmail ?? null,
+          cartProductSlugs: cartProductSlugs.length > 0 ? cartProductSlugs : undefined,
+          cartCategorySlugs,
+          nowIso,
         }, tx);
         if (!resolved.valid || !resolved.voucher || !resolved.discountRecord) {
           throw new ProductionCheckoutError(
@@ -776,7 +805,11 @@ export class ProductionCheckoutService {
       if (rows.length) throw new ProductionCheckoutError(409, "Cart already has a prepared payment");
       let voucherConsumed = isTrueFlag(quote.voucher_consumed);
       if (quote.voucher_code && !voucherConsumed && this.deps.discounts) {
-        const consumed = await this.deps.discounts.consumeVoucherUsage(quote.voucher_code, tx);
+        const consumed = await this.deps.discounts.consumeVoucherUsage(quote.voucher_code, tx, {
+          checkoutId: quote.checkout_id,
+          customerId: quote.customer_id,
+          guestEmail: quote.guest_email ?? null,
+        });
         if (!consumed) {
           throw new ProductionCheckoutError(409, `Voucher '${quote.voucher_code}' usage limit reached or inactive`);
         }
@@ -822,7 +855,9 @@ export class ProductionCheckoutService {
         await this.deps.inventory.releaseAllocations(storedJson<ShipmentSlice[]>(quote.allocations_json), tx);
       }
       if (quote.voucher_code && isTrueFlag(quote.voucher_consumed) && this.deps.discounts) {
-        await this.deps.discounts.releaseVoucherUsage(quote.voucher_code, tx);
+        await this.deps.discounts.releaseVoucherUsage(quote.voucher_code, tx, {
+          checkoutId: quote.checkout_id,
+        });
       }
       const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
       if (storeCreditApplied > 0n && quote.store_credit_ledger_tx_id && quote.customer_id && this.deps.customers) {

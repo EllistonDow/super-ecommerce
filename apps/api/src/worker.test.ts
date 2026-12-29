@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
 import {
+  InMemoryNotificationAdapter,
+  PgCustomersService,
   PgMsiInventoryService,
   PgTransactionalOutboxService,
   verifyOutboundOutboxSignature,
@@ -107,6 +109,107 @@ describe("@super-ecommerce/api background maintenance daemon (worker.ts)", () =>
       assert.equal(cycle.reservationsReaped.totalUnitsReleased, 4);
       const slots = await inventory.listAllSlots(10);
       assert.equal(slots[0]!.quantityReserved, 0);
+    } finally {
+      await daemon.stop(true);
+    }
+  });
+
+  it("delivers idempotent multilingual transactional emails from Outbox events and audits them in notification_deliveries", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    const outboxService = new PgTransactionalOutboxService(pg);
+    const customersService = new PgCustomersService(pg);
+    const emailSender = new InMemoryNotificationAdapter();
+
+    const daemon = createBackgroundMaintenanceDaemon({
+      pgPool: pg,
+      notificationSender: emailSender,
+      enableEmailNotifications: true,
+      storefrontBaseUrl: "https://shop.brand.test",
+    });
+
+    try {
+      const cust = await customersService.createCustomer({
+        email: "member.notify@example.test",
+        fullName: "Member Notify",
+        defaultChannelSlug: "us-retail",
+        currencyCode: "USD",
+      });
+
+      await outboxService.enqueue({
+        eventType: "order.created",
+        aggregateType: "Order",
+        aggregateId: "ord_email_1",
+        channelSlug: "us-retail",
+        payload: {
+          orderId: "ord_email_1",
+          orderNumber: "SE-US-20261229-EMAIL1",
+          guestEmail: "guest.notify@example.test",
+          guestOrderAccessToken: "tok_guest_lookup_1234567890",
+          locale: "zh-CN",
+          totalGrossAmount: "19900",
+        },
+        nowIso: "2026-12-29T00:00:00.000Z",
+      });
+
+      await outboxService.enqueue({
+        eventType: "fulfillment.dispatched.v1",
+        aggregateType: "OrderFulfillment",
+        aggregateId: "ful_email_1",
+        channelSlug: "us-retail",
+        payload: {
+          fulfillmentId: "ful_email_1",
+          orderId: "ord_email_2",
+          customerId: cust.customerId,
+          carrier: "UPS",
+          trackingNumber: "1ZTRACK99",
+          trackingUrl: "https://track.ups.example/1ZTRACK99",
+          orderFulfillmentStatusAfter: "PARTIALLY_FULFILLED",
+        },
+        nowIso: "2026-12-29T00:00:00.000Z",
+      });
+
+      await outboxService.enqueue({
+        eventType: "customer.password_reset_requested",
+        aggregateType: "Customer",
+        aggregateId: cust.customerId,
+        channelSlug: "global",
+        payload: {
+          customerId: cust.customerId,
+          email: cust.email,
+          resetToken: "reset_tok_abcdef1234567890",
+          expiresAt: "2026-12-29T01:00:00.000Z",
+        },
+        nowIso: "2026-12-29T00:00:00.000Z",
+      });
+
+      const cycle = await daemon.runSingleCycle(Date.parse("2026-12-29T00:00:05.000Z"));
+      assert.equal(cycle.outbox.publishedCount, 3);
+      assert.equal(emailSender.sent.length, 3);
+
+      const orderEmail = emailSender.sent.find((m) => m.templateId === "order.created");
+      assert.equal(orderEmail?.recipient, "guest.notify@example.test");
+      assert.match(orderEmail?.subject ?? "", /订单确认/);
+      assert.match(String(orderEmail?.variables["actionUrl"]), /orders\/lookup\?order=SE-US-20261229-EMAIL1/);
+
+      const shipEmail = emailSender.sent.find((m) => m.templateId === "fulfillment.dispatched.v1");
+      assert.equal(shipEmail?.recipient, "member.notify@example.test");
+
+      const deliveries = await daemon.notificationService.listDeliveries(10);
+      assert.equal(deliveries.length, 3);
+      assert.equal(deliveries.every((d) => d.status === "SENT"), true);
+
+      // Idempotency: re-delivering same idempotencyKey returns cached audit row without double sending
+      const replay = await daemon.notificationService.deliverEmail({
+        idempotencyKey: deliveries[0]!.idempotencyKey,
+        eventId: deliveries[0]!.eventId,
+        eventType: deliveries[0]!.eventType,
+        recipient: deliveries[0]!.recipient,
+        templateId: deliveries[0]!.templateId,
+        variables: {},
+      });
+      assert.equal(replay.id, deliveries[0]!.id);
+      assert.equal(emailSender.sent.length, 3);
     } finally {
       await daemon.stop(true);
     }

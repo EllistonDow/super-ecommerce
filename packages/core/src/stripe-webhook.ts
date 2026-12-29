@@ -647,6 +647,11 @@ export class PgStripeWebhookService {
       await this.inventoryService.releaseAllocations(allocations, tx);
       if (binding.voucher_code && isPgTrue(binding.voucher_consumed)) {
         await tx.query(
+          `UPDATE voucher_redemptions SET status = 'RELEASED', updated_at = $1::timestamptz
+           WHERE voucher_code = $2 AND checkout_id = $3 AND status = 'CONSUMED'`,
+          [processedAt, binding.voucher_code, binding.checkout_id],
+        );
+        await tx.query(
           `UPDATE vouchers SET used_count = used_count - 1, updated_at = $1::timestamptz
            WHERE code = $2 AND used_count > 0`,
           [processedAt, binding.voucher_code],

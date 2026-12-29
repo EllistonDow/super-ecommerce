@@ -20,6 +20,9 @@ import { PimIntegrationPage } from "./routes/PimIntegrationPage.tsx";
 import { B2bPage } from "./routes/B2bPage.tsx";
 import { CustomersRbacPage } from "./routes/CustomersRbacPage.tsx";
 import { DiscountsPage } from "./routes/DiscountsPage.tsx";
+import { CatalogMediaPage } from "./routes/CatalogMediaPage.tsx";
+import { TaxonomyPage } from "./routes/TaxonomyPage.tsx";
+import { SitesShippingTaxPage } from "./routes/SitesShippingTaxPage.tsx";
 
 export interface AdminRouterContext {
   readonly rpc: AdminRpcClient;
@@ -109,6 +112,33 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   activeProps={{ "aria-current": "page" }}
                 >
                   <span>Customers &amp; RBAC</span>
+                </Link>
+              </li>
+              <li>
+                <Link
+                  to="/catalog"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>Catalog &amp; Media</span>
+                </Link>
+              </li>
+              <li>
+                <Link
+                  to="/taxonomy"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>Categories &amp; Collections</span>
+                </Link>
+              </li>
+              <li>
+                <Link
+                  to="/settings"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>Sites, Shipping &amp; Tax</span>
                 </Link>
               </li>
               <li>
@@ -217,6 +247,33 @@ const discountsRoute = createRoute({
   },
 });
 
+const catalogRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/catalog",
+  component: function CatalogRouteComponent() {
+    const { rpc } = catalogRoute.useRouteContext();
+    return <CatalogMediaPage rpc={rpc} />;
+  },
+});
+
+const taxonomyRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/taxonomy",
+  component: function TaxonomyRouteComponent() {
+    const { rpc } = taxonomyRoute.useRouteContext();
+    return <TaxonomyPage rpc={rpc} />;
+  },
+});
+
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings",
+  component: function SettingsRouteComponent() {
+    const { rpc } = settingsRoute.useRouteContext();
+    return <SitesShippingTaxPage rpc={rpc} />;
+  },
+});
+
 const routeTree = rootRoute.addChildren([
   overviewRoute,
   ordersRoute,
@@ -226,6 +283,9 @@ const routeTree = rootRoute.addChildren([
   pimRoute,
   b2bRoute,
   customersRoute,
+  catalogRoute,
+  taxonomyRoute,
+  settingsRoute,
   discountsRoute,
 ]);
 

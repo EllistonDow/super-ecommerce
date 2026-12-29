@@ -444,4 +444,132 @@ describe("@super-ecommerce/core — PgDiscountsAndVouchersService", () => {
       await pool.close();
     }
   });
+
+  it("enforces voucher validity windows, category scoping, and 20-way concurrent perCustomerLimit = 1 caps", async () => {
+    const { pool, service } = await createMigratedService();
+    try {
+      await service.upsertVoucher({
+        code: "WELCOME_ONCE",
+        discountType: "PERCENTAGE",
+        discountValue: 1_500n,
+        channelSlug: "us-retail",
+        minOrderAmount: 2_000n,
+        usageLimit: 100,
+        perCustomerLimit: 1,
+        startsAt: "2026-12-01T00:00:00.000Z",
+        endsAt: "2026-12-31T23:59:59.000Z",
+        applicableCategorySlugs: ["mechanical-keyboards"],
+        excludedProductSlugs: ["limited-edition-artisan"],
+        isActive: true,
+      });
+
+      // 1. Before startsAt -> NOT_STARTED
+      const early = await service.resolveActiveVoucherForCart({
+        code: "WELCOME_ONCE",
+        channelSlug: "us-retail",
+        subtotalNetAmount: 5_000n,
+        customerId: "cust_race_1",
+        cartCategorySlugs: ["mechanical-keyboards"],
+        nowIso: "2026-11-30T23:59:59.000Z",
+      });
+      assert.equal(early.valid, false);
+      assert.equal(early.reason, "NOT_STARTED");
+
+      // 2. After endsAt -> EXPIRED
+      const expired = await service.resolveActiveVoucherForCart({
+        code: "WELCOME_ONCE",
+        channelSlug: "us-retail",
+        subtotalNetAmount: 5_000n,
+        customerId: "cust_race_1",
+        cartCategorySlugs: ["mechanical-keyboards"],
+        nowIso: "2027-01-01T00:00:01.000Z",
+      });
+      assert.equal(expired.valid, false);
+      assert.equal(expired.reason, "EXPIRED");
+
+      // 3. Wrong category or only excluded product -> CATEGORY_NOT_ELIGIBLE
+      const wrongCat = await service.resolveActiveVoucherForCart({
+        code: "WELCOME_ONCE",
+        channelSlug: "us-retail",
+        subtotalNetAmount: 5_000n,
+        customerId: "cust_race_1",
+        cartCategorySlugs: ["desk-mats"],
+        nowIso: "2026-12-15T12:00:00.000Z",
+      });
+      assert.equal(wrongCat.valid, false);
+      assert.equal(wrongCat.reason, "CATEGORY_NOT_ELIGIBLE");
+
+      const excludedProd = await service.resolveActiveVoucherForCart({
+        code: "WELCOME_ONCE",
+        channelSlug: "us-retail",
+        subtotalNetAmount: 5_000n,
+        customerId: "cust_race_1",
+        cartCategorySlugs: ["mechanical-keyboards"],
+        cartProductSlugs: ["limited-edition-artisan"],
+        nowIso: "2026-12-15T12:00:00.000Z",
+      });
+      assert.equal(excludedProd.valid, false);
+      assert.equal(excludedProd.reason, "CATEGORY_NOT_ELIGIBLE");
+
+      // 4. 20 concurrent parallel requests by the SAME customer racing for perCustomerLimit = 1
+      const raceResults = await Promise.all(
+        Array.from({ length: 20 }, (_, idx) =>
+          service.consumeVoucherUsage("WELCOME_ONCE", undefined, {
+            checkoutId: `chk_race_${idx}`,
+            customerId: "cust_race_1",
+            nowIso: "2026-12-15T12:00:00.000Z",
+          })
+        )
+      );
+      assert.equal(raceResults.filter(Boolean).length, 1);
+      assert.equal(raceResults.filter((ok) => !ok).length, 19);
+
+      const winnerIdx = raceResults.findIndex((ok) => ok === true);
+      const winnerCheckoutId = `chk_race_${winnerIdx}`;
+
+      // Cart resolution now rejects cust_race_1 with PER_CUSTOMER_LIMIT_REACHED
+      const secondAttempt = await service.resolveActiveVoucherForCart({
+        code: "WELCOME_ONCE",
+        channelSlug: "us-retail",
+        subtotalNetAmount: 5_000n,
+        customerId: "cust_race_1",
+        cartCategorySlugs: ["mechanical-keyboards"],
+        nowIso: "2026-12-15T12:05:00.000Z",
+      });
+      assert.equal(secondAttempt.valid, false);
+      assert.equal(secondAttempt.reason, "PER_CUSTOMER_LIMIT_REACHED");
+
+      // A different customer (or guest email) can still redeem their own 1 allocation
+      const otherGuestOk = await service.consumeVoucherUsage("WELCOME_ONCE", undefined, {
+        checkoutId: "chk_guest_ok_1",
+        guestEmail: "fresh.guest@example.test",
+        nowIso: "2026-12-15T12:06:00.000Z",
+      });
+      assert.equal(otherGuestOk, true);
+      const guestSecond = await service.consumeVoucherUsage("WELCOME_ONCE", undefined, {
+        checkoutId: "chk_guest_ok_2",
+        guestEmail: "FRESH.GUEST@example.test",
+        nowIso: "2026-12-15T12:07:00.000Z",
+      });
+      assert.equal(guestSecond, false);
+
+      // Releasing winner's cancelled checkout frees cust_race_1 to retry legitimately
+      await service.releaseVoucherUsage("WELCOME_ONCE", undefined, {
+        checkoutId: winnerCheckoutId,
+      });
+      const retryOk = await service.consumeVoucherUsage("WELCOME_ONCE", undefined, {
+        checkoutId: "chk_race_retry_ok",
+        customerId: "cust_race_1",
+        nowIso: "2026-12-15T12:10:00.000Z",
+      });
+      assert.equal(retryOk, true);
+
+      const redemptions = await service.listVoucherRedemptions({ voucherCode: "WELCOME_ONCE" });
+      assert.equal(redemptions.length, 3);
+      assert.equal(redemptions.filter((r) => r.status === "CONSUMED").length, 2);
+      assert.equal(redemptions.filter((r) => r.status === "RELEASED").length, 1);
+    } finally {
+      await pool.close();
+    }
+  });
 });

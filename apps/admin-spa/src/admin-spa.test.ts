@@ -180,11 +180,62 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       channelSlug: "us-retail",
       minOrderAmount: "0",
       usageLimit: 5,
+      perCustomerLimit: 1,
       isActive: true,
     });
     assert.equal(savedVoucher.code, "SPA10");
+    assert.equal(savedVoucher.perCustomerLimit, 1);
     const vouchers = await rpc.discounts.listVouchers(10);
     assert.ok(vouchers.some((v) => v.code === "SPA10"));
+
+    // Sprint 4 Admin Catalog, Media Presign, Shipping/Tax & Notification RPCs
+    const createdProd = await rpc.catalogAdmin.upsertProduct({
+      slug: "spa-pro-mouse",
+      name: "SPA Pro Wireless Mouse",
+      description: "Magnesium ultralight mouse",
+      taxClassSlug: "STANDARD",
+      variant: { sku: "SKU-SPA-MOUSE", name: "Stealth Black", weightGrams: 54 },
+      channelListing: {
+        channelSlug: "jp-retail",
+        priceAmount: "14800",
+        costAmount: "6500",
+        isPublished: true,
+      },
+    });
+    assert.equal(createdProd.slug, "spa-pro-mouse");
+    const adminProducts = await rpc.catalogAdmin.listProducts({ q: "spa-pro" });
+    assert.equal(adminProducts.length, 1);
+
+    const presigned = await rpc.media.createPresignedUpload({
+      filename: "mouse-hero.webp",
+      mimeType: "image/webp",
+      maxBytes: 1_000_000,
+    });
+    assert.ok(presigned.uploadUrl && presigned.storageKey);
+    const asset1 = await rpc.media.registerAsset({
+      storageKey: presigned.storageKey,
+      publicUrl: presigned.publicUrl,
+      mimeType: "image/webp",
+      byteSize: "88000",
+      productId: createdProd.productId,
+      isPrimary: true,
+    });
+    assert.equal(asset1.isPrimary, true);
+    const reordered = await rpc.media.reorderAssets({
+      productId: createdProd.productId,
+      orderedAssetIds: [asset1.assetId],
+      primaryAssetId: asset1.assetId,
+    });
+    assert.equal(reordered.length, 1);
+
+    const testEmail = await rpc.notifications.sendTest({
+      recipient: "merchant@example.test",
+      locale: "zh-CN",
+    });
+    assert.equal(testEmail.status, "SENT");
+    const deliveries = await rpc.notifications.listDeliveries(10);
+    assert.equal(deliveries.length, 1);
+
     const metricsText = await rpc.getMetricsText();
     assert.match(metricsText, /super_commerce_http_requests_total/);
 
@@ -244,6 +295,9 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       const { CustomersRbacPage } = await vite.ssrLoadModule("/src/routes/CustomersRbacPage.tsx");
       const { DiscountsPage } = await vite.ssrLoadModule("/src/routes/DiscountsPage.tsx");
       const { InventoryOutboxPage } = await vite.ssrLoadModule("/src/routes/InventoryOutboxPage.tsx");
+      const { CatalogMediaPage } = await vite.ssrLoadModule("/src/routes/CatalogMediaPage.tsx");
+      const { TaxonomyPage } = await vite.ssrLoadModule("/src/routes/TaxonomyPage.tsx");
+      const { SitesShippingTaxPage } = await vite.ssrLoadModule("/src/routes/SitesShippingTaxPage.tsx");
 
       const queryClient = new QueryClient();
       queryClient.setQueryData(["ledger", "trialBalance", "USD"], {
@@ -471,6 +525,116 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(inventoryHtml, /MSI Stock Reservations &amp; TTL Holds/);
       assert.match(inventoryHtml, /rsv_live_1/);
       assert.match(inventoryHtml, /15 units/);
+
+      queryClient.setQueryData(["catalogAdmin", "listProducts", ""], [
+        {
+          productId: "prod_spa_1",
+          slug: "kronos-pro-75",
+          name: "Kronos Pro 75",
+          description: "Aluminum keyboard",
+          taxClassSlug: "STANDARD",
+          primaryImageUrl: null,
+          variants: [
+            {
+              variantId: "var_spa_1",
+              sku: "KR-PRO75-BLK",
+              name: "Matte Black",
+              weightGrams: 1100,
+              availableQuantity: 12,
+              listings: [
+                {
+                  channelSlug: "us-retail",
+                  currencyCode: "USD",
+                  priceAmount: "19900",
+                  costAmount: "8500",
+                  isPublished: true,
+                },
+              ],
+            },
+          ],
+          mediaAssets: [],
+          updatedAt: "2026-12-29T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["media", "listAssets", null], []);
+
+      const catalogHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(CatalogMediaPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(catalogHtml, /Catalog, Multi-Channel Pricing &amp; Media/);
+      assert.match(catalogHtml, /KR-PRO75-BLK/);
+      assert.match(catalogHtml, /USD 199\.00/);
+      assert.match(catalogHtml, /Generate SigV4 Presigned URL/);
+
+      queryClient.setQueryData(["taxonomy", "tree", "en-US"], [
+        {
+          id: "cat_1",
+          parentId: null,
+          slug: "keyboards",
+          name: "Mechanical Keyboards",
+          description: "",
+          sortOrder: 1,
+          isActive: true,
+          children: [],
+        },
+      ]);
+      queryClient.setQueryData(["taxonomy", "collections", "en-US"], [
+        {
+          id: "col_1",
+          slug: "bestsellers",
+          name: "Global Bestsellers",
+          description: "",
+          channelSlugs: ["us-retail"],
+          isActive: true,
+        },
+      ]);
+
+      const taxonomyHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(TaxonomyPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(taxonomyHtml, /Categories &amp; Merchandising Collections/);
+      assert.match(taxonomyHtml, /Mechanical Keyboards/);
+      assert.match(taxonomyHtml, /Global Bestsellers/);
+
+      queryClient.setQueryData(["channels", "listAll"], [
+        {
+          id: "ch_1",
+          slug: "us-retail",
+          name: "US Flagship",
+          currencyCode: "USD",
+          defaultCountry: "US",
+          defaultLocale: "en-US",
+          supportedLocales: ["en-US", "zh-CN"],
+          primaryHost: "us.brand.test",
+          taxInclusionMode: "TAX_EXCLUSIVE",
+          stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+          allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+          reservationTtlSeconds: 900,
+          isActive: true,
+        },
+      ]);
+      queryClient.setQueryData(["shipping", "listMethods"], []);
+      queryClient.setQueryData(["tax", "listRates"], []);
+      queryClient.setQueryData(["notifications", "listDeliveries"], []);
+
+      const settingsHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(SitesShippingTaxPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(settingsHtml, /Global Sites, Shipping, Tax &amp; Email Channels/);
+      assert.match(settingsHtml, /us\.brand\.test/);
+      assert.match(settingsHtml, /Send Test Email/);
     } finally {
       await vite.close();
     }

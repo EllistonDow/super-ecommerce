@@ -41,7 +41,9 @@ import {
   buildEditOrderWorkflow,
   buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
+  CatalogAdminValidationError,
   CatalogTaxonomyValidationError,
+  createObjectStorageFromEnv,
   CustomerSelfServiceError,
   GuestOrderClaimError,
   InvalidOrderCursorError,
@@ -49,6 +51,7 @@ import {
   parseLocalePrefixFromPathname,
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
+  PgCatalogAdminService,
   PgCatalogTaxonomyI18nService,
   PgCustomerAuthAndCartService,
   PgCustomerSelfService,
@@ -59,6 +62,7 @@ import {
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgMsiInventoryService,
+  PgNotificationDeliveryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
   PgShippingAndTaxService,
@@ -77,6 +81,8 @@ import {
   type EditOrderInput,
   type ListOrdersKeysetInput,
   type MsiInventoryServiceLike,
+  type NotificationSenderPort,
+  type ObjectStoragePort,
   type PaymentGatewayStrategy,
   type ProcessReturnRefundInput,
   type SaveCustomerAddressInput,
@@ -84,6 +90,7 @@ import {
   type StockReservationStatus,
   type SubmitB2bPurchaseOrderInput,
   type TaxQuoteRequest,
+  type UpsertAdminProductInput,
   type UpsertPromotionInput,
   type UpsertShippingMethodInput,
   type UpsertTaxClassInput,
@@ -124,6 +131,8 @@ export interface SuperCommerceGatewayOptions {
   readonly allowedCorsOrigins?: readonly string[];
   readonly maxGraphQlDepth?: number;
   readonly maxGraphQlAliases?: number;
+  readonly notificationSender?: NotificationSenderPort;
+  readonly objectStorage?: ObjectStoragePort;
 }
 
 export interface GraphQlSecurityInspection {
@@ -449,7 +458,13 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   });
 
   const taxonomyService = new PgCatalogTaxonomyI18nService(pgPool);
+  const catalogAdminService = new PgCatalogAdminService(pgPool, taxonomyService);
   const shippingTaxService = new PgShippingAndTaxService(pgPool);
+  const notificationService = new PgNotificationDeliveryService({
+    pool: pgPool,
+    sender: options.notificationSender,
+  });
+  const objectStorage: ObjectStoragePort = options.objectStorage ?? createObjectStorageFromEnv();
 
   let isReady = false;
   let readyPromise: Promise<void> | null = null;
@@ -779,6 +794,63 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         return shippingTaxService.quoteTax(request);
       },
     },
+    catalogAdmin: {
+      listProducts: async (params?: { q?: string; limit?: number }) => {
+        if (!isReady) await ensureReady();
+        return catalogAdminService.listProducts(params);
+      },
+      upsertProduct: async (input: UpsertAdminProductInput) => {
+        if (!isReady) await ensureReady();
+        return catalogAdminService.upsertProduct(input);
+      },
+    },
+    media: {
+      createPresignedUpload: async (input: {
+        filename: string;
+        mimeType: string;
+        maxBytes: number;
+        prefix?: string;
+      }) => {
+        if (!isReady) await ensureReady();
+        return {
+          providerId: objectStorage.providerId,
+          ...(await objectStorage.createPresignedUpload(input)),
+        };
+      },
+      registerAsset: async (
+        input: Parameters<typeof catalogAdminService.registerMediaAsset>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return catalogAdminService.registerMediaAsset(input);
+      },
+      listAssets: async (params?: { productId?: string; limit?: number }) => {
+        if (!isReady) await ensureReady();
+        return catalogAdminService.listMediaAssets(params);
+      },
+      reorderAssets: async (params: {
+        productId: string;
+        orderedAssetIds: readonly string[];
+        primaryAssetId?: string;
+      }) => {
+        if (!isReady) await ensureReady();
+        return catalogAdminService.reorderMediaAssets(params);
+      },
+    },
+    notifications: {
+      listDeliveries: async (limit = 50) => {
+        if (!isReady) await ensureReady();
+        return notificationService.listDeliveries(limit);
+      },
+      sendTest: async (params: {
+        recipient: string;
+        locale?: string;
+        subject?: string;
+        message?: string;
+      }) => {
+        if (!isReady) await ensureReady();
+        return notificationService.sendTestEmail(params);
+      },
+    },
     carts: {
       createOrGet: async (
         params: Parameters<typeof customerCartService.createOrGetActiveCart>[0]
@@ -1083,6 +1155,10 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           name: string;
           currency_code: string;
           default_country: string;
+          default_locale?: string | null;
+          supported_locales_json?: unknown;
+          primary_host?: string | null;
+          free_shipping_threshold_minor?: string | number | null;
           tax_inclusion_mode: "TAX_EXCLUSIVE" | "TAX_INCLUSIVE";
           stock_availability_mode: "DIRECT_CHANNEL_WAREHOUSES" | "SHIPPING_ZONE_INTERSECTION";
           allocation_strategy: "PRIORITIZE_RANK_ORDER" | "MINIMIZE_SPLIT_THEN_HIGH_STOCK";
@@ -1093,18 +1169,43 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
            ${includeInactive ? "" : "WHERE is_active = true"}
            ORDER BY slug ASC`
         );
-        return res.rows.map((row) => ({
-          id: row.id,
-          slug: row.slug,
-          name: row.name,
-          currencyCode: row.currency_code.trim(),
-          defaultCountry: row.default_country.trim(),
-          taxInclusionMode: row.tax_inclusion_mode,
-          stockAvailabilityMode: row.stock_availability_mode,
-          allocationStrategy: row.allocation_strategy,
-          reservationTtlSeconds: Number(row.reservation_ttl_seconds || "900"),
-          isActive: row.is_active === true || row.is_active === "true" || row.is_active === "t",
-        }));
+        return res.rows.map((row) => {
+          const parsedLocales = Array.isArray(row.supported_locales_json)
+            ? row.supported_locales_json.map(String)
+            : typeof row.supported_locales_json === "string"
+              ? (() => {
+                  try {
+                    const p = JSON.parse(row.supported_locales_json);
+                    return Array.isArray(p) ? p.map(String) : [];
+                  } catch {
+                    return [];
+                  }
+                })()
+              : [];
+          return {
+            id: row.id,
+            slug: row.slug,
+            name: row.name,
+            currencyCode: row.currency_code.trim(),
+            defaultCountry: row.default_country.trim(),
+            defaultLocale: row.default_locale?.trim() || "en-US",
+            supportedLocales:
+              parsedLocales.length > 0
+                ? parsedLocales
+                : [row.default_locale?.trim() || "en-US"],
+            primaryHost: row.primary_host ?? null,
+            freeShippingThresholdMinor:
+              row.free_shipping_threshold_minor !== null &&
+              row.free_shipping_threshold_minor !== undefined
+                ? String(row.free_shipping_threshold_minor)
+                : null,
+            taxInclusionMode: row.tax_inclusion_mode,
+            stockAvailabilityMode: row.stock_availability_mode,
+            allocationStrategy: row.allocation_strategy,
+            reservationTtlSeconds: Number(row.reservation_ttl_seconds || "900"),
+            isActive: row.is_active === true || row.is_active === "true" || row.is_active === "t",
+          };
+        });
       },
       upsert: async (input: {
         slug: string;
@@ -2726,6 +2827,8 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
               channelSlug: cart.channelSlug,
               subtotalNetAmount:
                 cart.pricing.totalNetAmount - cart.pricing.shippingNetAmount,
+              customerId: cart.customerId ?? (typeof raw["customerId"] === "string" ? raw["customerId"] : null),
+              guestEmail: typeof raw["guestEmail"] === "string" ? raw["guestEmail"] : null,
             });
             if (!resolved.valid || !resolved.voucher || !resolved.discountRecord) {
               return jsonResponse(
@@ -3001,9 +3104,149 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
                   : 0n,
               usageLimit:
                 typeof raw["usageLimit"] === "number" ? raw["usageLimit"] : null,
+              perCustomerLimit:
+                typeof raw["perCustomerLimit"] === "number" ? raw["perCustomerLimit"] : null,
+              startsAt:
+                typeof raw["startsAt"] === "string" && raw["startsAt"].trim()
+                  ? raw["startsAt"]
+                  : null,
+              endsAt:
+                typeof raw["endsAt"] === "string" && raw["endsAt"].trim()
+                  ? raw["endsAt"]
+                  : null,
+              applicableCategorySlugs: Array.isArray(raw["applicableCategorySlugs"])
+                ? raw["applicableCategorySlugs"].map(String)
+                : undefined,
+              excludedProductSlugs: Array.isArray(raw["excludedProductSlugs"])
+                ? raw["excludedProductSlugs"].map(String)
+                : undefined,
               isActive: typeof raw["isActive"] === "boolean" ? raw["isActive"] : true,
             });
             return jsonResponse({ ok: true, data: voucher });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
+        }
+        case "discounts.listVoucherRedemptions": {
+          const redemptions = await discountsService.listVoucherRedemptions({
+            voucherCode:
+              typeof body["voucherCode"] === "string" && body["voucherCode"].trim()
+                ? body["voucherCode"]
+                : undefined,
+            limit: typeof body["limit"] === "number" ? body["limit"] : 50,
+          });
+          return jsonResponse({ ok: true, data: redemptions });
+        }
+        case "catalogAdmin.listProducts": {
+          const products = await rpcClient.catalogAdmin.listProducts({
+            q: typeof body["q"] === "string" ? body["q"] : undefined,
+            limit: typeof body["limit"] === "number" ? body["limit"] : 50,
+          });
+          return jsonResponse({ ok: true, data: products });
+        }
+        case "catalogAdmin.upsertProduct": {
+          try {
+            const product = await rpcClient.catalogAdmin.upsertProduct(
+              body as unknown as UpsertAdminProductInput
+            );
+            return jsonResponse({ ok: true, data: product });
+          } catch (err) {
+            if (err instanceof CatalogAdminValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "media.createPresignedUpload": {
+          try {
+            const signed = await rpcClient.media.createPresignedUpload({
+              filename: String(body["filename"] ?? ""),
+              mimeType: String(body["mimeType"] ?? "application/octet-stream"),
+              maxBytes:
+                typeof body["maxBytes"] === "number" ? body["maxBytes"] : 10 * 1024 * 1024,
+              prefix: typeof body["prefix"] === "string" ? body["prefix"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: signed });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              400
+            );
+          }
+        }
+        case "media.registerAsset": {
+          try {
+            const asset = await rpcClient.media.registerAsset({
+              storageKey: String(body["storageKey"] ?? ""),
+              publicUrl: String(body["publicUrl"] ?? ""),
+              mimeType: String(body["mimeType"] ?? "application/octet-stream"),
+              byteSize: toBigIntMinor(body["byteSize"] ?? "0"),
+              productId: typeof body["productId"] === "string" ? body["productId"] : undefined,
+              variantId: typeof body["variantId"] === "string" ? body["variantId"] : undefined,
+              altText: typeof body["altText"] === "string" ? body["altText"] : undefined,
+              sortOrder: typeof body["sortOrder"] === "number" ? body["sortOrder"] : undefined,
+              isPrimary: typeof body["isPrimary"] === "boolean" ? body["isPrimary"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: asset });
+          } catch (err) {
+            if (err instanceof CatalogAdminValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "media.listAssets": {
+          const assets = await rpcClient.media.listAssets({
+            productId: typeof body["productId"] === "string" ? body["productId"] : undefined,
+            limit: typeof body["limit"] === "number" ? body["limit"] : 50,
+          });
+          return jsonResponse({ ok: true, data: assets });
+        }
+        case "media.reorderAssets": {
+          try {
+            const assets = await rpcClient.media.reorderAssets({
+              productId: String(body["productId"] ?? ""),
+              orderedAssetIds: Array.isArray(body["orderedAssetIds"])
+                ? body["orderedAssetIds"].map(String)
+                : [],
+              primaryAssetId:
+                typeof body["primaryAssetId"] === "string" ? body["primaryAssetId"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: assets });
+          } catch (err) {
+            if (err instanceof CatalogAdminValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "notifications.listDeliveries": {
+          const deliveries = await rpcClient.notifications.listDeliveries(
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: deliveries });
+        }
+        case "notifications.sendTest": {
+          try {
+            const delivery = await rpcClient.notifications.sendTest({
+              recipient: String(body["recipient"] ?? ""),
+              locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+              subject: typeof body["subject"] === "string" ? body["subject"] : undefined,
+              message: typeof body["message"] === "string" ? body["message"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: delivery });
           } catch (err) {
             return jsonResponse(
               { ok: false, error: err instanceof Error ? err.message : String(err) },
@@ -3278,7 +3521,10 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     customersService,
     customerSelfService,
     taxonomyService,
+    catalogAdminService,
     shippingTaxService,
+    notificationService,
+    objectStorage,
     paymentIntentService,
     orderEditWorkflow,
     workflowStore,

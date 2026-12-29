@@ -142,6 +142,7 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["rbac.listAuditLogs", "cockpit:read"],
   ["rbac.upsertRole", "configurator:deploy_dag"],
   ["discounts.listVouchers", "cockpit:read"],
+  ["discounts.listVoucherRedemptions", "cockpit:read"],
   ["discounts.listPromotions", "cockpit:read"],
   ["discounts.upsertVoucher", "msi:route_and_sync"],
   ["discounts.toggleVoucher", "msi:route_and_sync"],
@@ -159,6 +160,14 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["tax.upsertClass", "configurator:deploy_dag"],
   ["tax.listRates", "cockpit:read"],
   ["tax.upsertRate", "configurator:deploy_dag"],
+  ["catalogAdmin.listProducts", "cockpit:read"],
+  ["catalogAdmin.upsertProduct", "configurator:deploy_dag"],
+  ["media.createPresignedUpload", "configurator:deploy_dag"],
+  ["media.registerAsset", "configurator:deploy_dag"],
+  ["media.listAssets", "cockpit:read"],
+  ["media.reorderAssets", "configurator:deploy_dag"],
+  ["notifications.listDeliveries", "cockpit:read"],
+  ["notifications.sendTest", "configurator:deploy_dag"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";

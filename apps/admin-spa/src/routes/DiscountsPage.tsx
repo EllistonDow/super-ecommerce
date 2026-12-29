@@ -17,6 +17,10 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const [channelSlug, setChannelSlug] = useState("us-retail");
   const [minOrderMajor, setMinOrderMajor] = useState("50.00");
   const [usageLimit, setUsageLimit] = useState("100");
+  const [perCustomerLimit, setPerCustomerLimit] = useState("1");
+  const [voucherStartsAt, setVoucherStartsAt] = useState("");
+  const [voucherEndsAt, setVoucherEndsAt] = useState("");
+  const [applicableCategories, setApplicableCategories] = useState("");
   const [promoDialogOpen, setPromoDialogOpen] = useState(false);
   const [promoId, setPromoId] = useState("promo_holiday_10");
   const [promoName, setPromoName] = useState("Holiday 10% Off");
@@ -45,6 +49,7 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           : parseDecimalToMinorUnits(valueInput, "USD").toString();
       const minOrderAmount = parseDecimalToMinorUnits(minOrderMajor, "USD").toString();
       const parsedLimit = usageLimit.trim() ? Number.parseInt(usageLimit, 10) : null;
+      const parsedPerCust = perCustomerLimit.trim() ? Number.parseInt(perCustomerLimit, 10) : null;
       return rpc.discounts.upsertVoucher({
         code: code.trim().toUpperCase(),
         discountType,
@@ -52,6 +57,13 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         channelSlug: channelSlug.trim() || null,
         minOrderAmount,
         usageLimit: parsedLimit && parsedLimit > 0 ? parsedLimit : null,
+        perCustomerLimit: parsedPerCust && parsedPerCust > 0 ? parsedPerCust : null,
+        startsAt: voucherStartsAt.trim() || null,
+        endsAt: voucherEndsAt.trim() || null,
+        applicableCategorySlugs: applicableCategories
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
         isActive: true,
       });
     },
@@ -217,6 +229,7 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                   </td>
                   <td className="mono">
                     {v.usedCount} / {v.usageLimit ?? "∞"}
+                    {v.perCustomerLimit ? ` (${v.perCustomerLimit}/user)` : ""}
                   </td>
                   <td>
                     <div className="btn-row">
@@ -375,6 +388,43 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
               min={1}
               value={usageLimit}
               onChange={(e) => setUsageLimit(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="v-per-cust">Per-Customer Limit (blank = unlimited)</label>
+            <input
+              id="v-per-cust"
+              type="number"
+              min={1}
+              value={perCustomerLimit}
+              onChange={(e) => setPerCustomerLimit(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="v-starts">Starts At (ISO-8601, optional)</label>
+            <input
+              id="v-starts"
+              value={voucherStartsAt}
+              onChange={(e) => setVoucherStartsAt(e.target.value)}
+              placeholder="2026-12-01T00:00:00Z"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="v-ends">Ends At (ISO-8601, optional)</label>
+            <input
+              id="v-ends"
+              value={voucherEndsAt}
+              onChange={(e) => setVoucherEndsAt(e.target.value)}
+              placeholder="2026-12-31T23:59:59Z"
+            />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="v-cats">Applicable Category Slugs (comma-separated, optional)</label>
+            <input
+              id="v-cats"
+              value={applicableCategories}
+              onChange={(e) => setApplicableCategories(e.target.value)}
+              placeholder="mechanical-keyboards, accessories"
             />
           </div>
           <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
