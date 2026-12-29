@@ -241,6 +241,37 @@ export function renderTransactionalEmailTemplate(params: {
       break;
     }
 
+    case "fulfillment.delivered.v1": {
+      const orderRef = strVar(v, "orderNumber") || strVar(v, "orderId", "ORDER");
+      const carrier = strVar(v, "carrier", "Courier");
+      const tracking = strVar(v, "trackingNumber", "N/A");
+      const location = strVar(v, "location");
+      if (locale === "zh-CN") {
+        subject = subject || `包裹已签收 · ${orderRef}`;
+        headline = `您的订单 ${orderRef} 已完成派送`;
+        bodyLines = [
+          `承运商：${carrier} · 运单号：${tracking}`,
+          ...(location ? [`签收地点：${location}`] : []),
+        ];
+      } else if (locale === "de-DE") {
+        subject = subject || `Zugestellt · ${orderRef}`;
+        headline = `Ihre Bestellung ${orderRef} wurde zugestellt`;
+        bodyLines = [`${carrier} · ${tracking}${location ? ` (${location})` : ""}`];
+      } else if (locale === "ja-JP") {
+        subject = subject || `配達完了のお知らせ · ${orderRef}`;
+        headline = `ご注文 ${orderRef} のお届けが完了しました`;
+        bodyLines = [`配送業者：${carrier} ・ 追跡番号：${tracking}`];
+      } else {
+        subject = subject || `Delivered · ${orderRef}`;
+        headline = `Your order ${orderRef} has been delivered`;
+        bodyLines = [
+          `Carrier: ${carrier} · Tracking: ${tracking}`,
+          ...(location ? [`Location: ${location}`] : []),
+        ];
+      }
+      break;
+    }
+
     case "cart.abandoned.v1": {
       const cartId = strVar(v, "cartId");
       const wave = strVar(v, "wave", "1");
@@ -658,6 +689,7 @@ export function createNotificationSenderFromEnv(
 const EMAIL_OUTBOX_EVENT_TYPES = new Set([
   "order.created",
   "fulfillment.dispatched.v1",
+  "fulfillment.delivered.v1",
   "customer.password_reset_requested",
   "rma.approved",
   "rma.rejected",

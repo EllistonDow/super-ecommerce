@@ -512,6 +512,15 @@ export interface NotificationDeliveryDto {
   readonly createdAt: string;
 }
 
+export interface FxRateDto {
+  readonly baseCurrency: string;
+  readonly quoteCurrency: string;
+  readonly rateMicros: string;
+  readonly source: string;
+  readonly effectiveAt: string;
+  readonly updatedAt: string;
+}
+
 export interface B2cBusinessMetricsDto {
   readonly channelSlug: string;
   readonly currencyCode: string;
@@ -1091,6 +1100,16 @@ export function createAdminRpcClient(options?: {
     analytics: {
       getB2cMetrics: (params?: { channelSlug?: string; currencyCode?: string }) =>
         callRpc<B2cBusinessMetricsDto>("analytics.getB2cMetrics", params ?? {}),
+    },
+    fx: {
+      listRates: (baseCurrency?: string) =>
+        callRpc<readonly FxRateDto[]>("fx.listRates", baseCurrency ? { baseCurrency } : {}),
+      upsertRate: (params: {
+        baseCurrency: string;
+        quoteCurrency: string;
+        rateMicros: string;
+        source?: string;
+      }) => callRpc<FxRateDto>("fx.upsertRate", params),
     },
   };
 }

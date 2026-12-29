@@ -18,9 +18,12 @@ import {
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
   PgB2cGrowthAndComplianceService,
+  PgCarrierTrackingService,
   PgCustomerAuthAndCartService,
   PgCustomersService,
   PgDoubleEntryLedgerService,
+  PgFxRateService,
+  PgLoyaltyProgramService,
   PgMsiInventoryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
@@ -32,6 +35,7 @@ import {
   ResendHttpNotificationAdapter,
   S3SigV4ObjectStorageAdapter,
   SmtpTlsNotificationAdapter,
+  signCarrierWebhookPayload,
   UnbalancedJournalError,
   ReservationTtlReaperService,
   signStripeWebhookPayload,
@@ -4025,6 +4029,199 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
       const preservedOrder = await ordersRepo.getOrder("ord_verified_1");
       assert.equal(preservedOrder?.order.pricing.totalGrossAmount, 20_000n);
       assert.equal(preservedOrder?.order.shippingAddress, undefined);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("executes exact BigInt multi-currency FX conversion, signed carrier tracking webhooks, and VIP loyalty points-to-store-credit redemption", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const outbox = new PgTransactionalOutboxService(pg);
+      const customers = new PgCustomersService(pg);
+      const fx = new PgFxRateService(pg);
+      const carrierSecret = "whsec_carrier_test_secret_32bytes_ok";
+      const carrier = new PgCarrierTrackingService({
+        pool: pg,
+        endpointSecrets: [carrierSecret],
+        outbox,
+      });
+      const loyalty = new PgLoyaltyProgramService({
+        pool: pg,
+        customersService: customers,
+        outbox,
+      });
+
+      // 1. Exact BigInt FX conversion across 2-decimal, 0-decimal (JPY), 3-decimal (KWD) + inverse fallback
+      await fx.upsertRate({
+        baseCurrency: "USD",
+        quoteCurrency: "JPY",
+        rateMicros: 154_250_000n, // 1 USD = 154.25 JPY
+        source: "ECB_TEST",
+      });
+      await fx.upsertRate({
+        baseCurrency: "USD",
+        quoteCurrency: "KWD",
+        rateMicros: 306_500n, // 1 USD = 0.306500 KWD
+        source: "ECB_TEST",
+      });
+
+      const usdToJpy = await fx.convertAmount({
+        amountMinor: 10_000n, // $100.00
+        fromCurrency: "USD",
+        toCurrency: "JPY",
+      });
+      assert.equal(usdToJpy.convertedAmountMinor, 15_425n); // ¥15,425
+      assert.equal(usdToJpy.inverseUsed, false);
+
+      const usdToKwd = await fx.convertAmount({
+        amountMinor: 10_000n, // $100.00
+        fromCurrency: "USD",
+        toCurrency: "KWD",
+      });
+      assert.equal(usdToKwd.convertedAmountMinor, 30_650n); // KWD 30.650
+
+      // Inverse fallback: JPY -> USD
+      const jpyToUsd = await fx.convertAmount({
+        amountMinor: 15_425n,
+        fromCurrency: "JPY",
+        toCurrency: "USD",
+      });
+      assert.equal(jpyToUsd.inverseUsed, true);
+      assert.equal(jpyToUsd.convertedAmountMinor, 10_000n);
+
+      // 2. Signed Carrier Tracking Webhook -> advances fulfillment to DELIVERED & emits fulfillment.delivered.v1
+      await pg.query(
+        `INSERT INTO orders (id, checkout_id, channel_slug, guest_email, currency_code, total_gross_amount, payment_status, fulfillment_status)
+         VALUES ('ord_track_1', 'chk_track_1', 'us-retail', 'track@example.test', 'USD', 5000, 'CAPTURED', 'FULFILLED')`
+      );
+      await pg.query(
+        `INSERT INTO order_fulfillments (fulfillment_id, order_id, warehouse_id, tracking_number, carrier, status, delivery_status, created_by)
+         VALUES ('ful_track_1', 'ord_track_1', 'WH-1', '1ZCARRIER999', 'UPS', 'FULFILLED', 'SHIPPED', 'ops')`
+      );
+
+      const transitBody = JSON.stringify({
+        eventId: "evt_carrier_1",
+        carrier: "UPS",
+        trackingNumber: "1ZCARRIER999",
+        deliveryStatus: "IN_TRANSIT",
+        location: "Oakland, CA",
+        description: "Departed regional sort facility",
+      });
+      // Bad signature rejected with 401
+      await assert.rejects(() =>
+        carrier.handleRawWebhook({
+          rawBody: transitBody,
+          signatureHeader: `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)}`,
+        })
+      );
+
+      const transitRes = await carrier.handleRawWebhook({
+        rawBody: transitBody,
+        signatureHeader: signCarrierWebhookPayload({ rawBody: transitBody, secret: carrierSecret }),
+      });
+      assert.equal(transitRes.duplicate, false);
+      assert.equal(transitRes.matchedFulfillmentId, "ful_track_1");
+
+      const deliveredBody = JSON.stringify({
+        eventId: "evt_carrier_2",
+        carrier: "UPS",
+        trackingNumber: "1ZCARRIER999",
+        deliveryStatus: "DELIVERED",
+        location: "San Francisco, CA",
+        description: "Left at front door",
+      });
+      const delivSig = signCarrierWebhookPayload({ rawBody: deliveredBody, secret: carrierSecret });
+      const delivRes = await carrier.handleRawWebhook({
+        rawBody: deliveredBody,
+        signatureHeader: delivSig,
+      });
+      assert.equal(delivRes.duplicate, false);
+      // Replay of same eventId is idempotent duplicate
+      const delivDup = await carrier.handleRawWebhook({
+        rawBody: deliveredBody,
+        signatureHeader: delivSig,
+      });
+      assert.equal(delivDup.duplicate, true);
+
+      // Out-of-order late IN_TRANSIT event does NOT downgrade DELIVERED
+      const lateBody = JSON.stringify({
+        eventId: "evt_carrier_3_late",
+        carrier: "UPS",
+        trackingNumber: "1ZCARRIER999",
+        deliveryStatus: "IN_TRANSIT",
+        location: "Hub",
+      });
+      await carrier.handleRawWebhook({
+        rawBody: lateBody,
+        signatureHeader: signCarrierWebhookPayload({ rawBody: lateBody, secret: carrierSecret }),
+      });
+
+      const fulAfter = await pg.query<{ delivery_status: string; delivered_at: string | null }>(
+        `SELECT delivery_status, delivered_at FROM order_fulfillments WHERE fulfillment_id = 'ful_track_1'`
+      );
+      assert.equal(fulAfter.rows[0]?.delivery_status, "DELIVERED");
+      assert.ok(fulAfter.rows[0]?.delivered_at);
+      assert.equal((await carrier.listTrackingEvents({ orderId: "ord_track_1" })).length, 3);
+
+      // 3. VIP Loyalty Tiers & Atomic Points-to-Store-Credit Redemption
+      const cust = await customers.createCustomer({
+        email: "vip.loyalty@example.test",
+        fullName: "VIP Loyalty",
+        defaultChannelSlug: "us-retail",
+        currencyCode: "USD",
+      });
+
+      // Earn 3,000 pts -> upgrades BRONZE -> SILVER (1.25x earn multiplier!)
+      const earn1 = await loyalty.earnPoints({
+        customerId: cust.customerId,
+        basePoints: 3_000n,
+        reason: "First flagship purchase",
+        referenceType: "ORDER",
+        referenceId: "ord_vip_1",
+        idempotencyKey: "loy_earn_1",
+      });
+      assert.equal(earn1.awardedPoints, 3_000n);
+      assert.equal(earn1.tierUpgraded, true);
+      assert.equal(earn1.account.tier, "SILVER");
+      assert.equal(earn1.account.earnMultiplierBps, 12_500);
+
+      // Second earn of 1,000 base pts at SILVER earns 1,250 pts!
+      const earn2 = await loyalty.earnPoints({
+        customerId: cust.customerId,
+        basePoints: 1_000n,
+        reason: "Repeat purchase",
+        idempotencyKey: "loy_earn_2",
+      });
+      assert.equal(earn2.awardedPoints, 1_250n);
+      assert.equal(earn2.account.pointsBalance, 4_250n);
+
+      // Atomically redeem 2,000 pts -> $20.00 (2000c) store credit!
+      const redeem = await loyalty.redeemPointsToStoreCredit({
+        customerId: cust.customerId,
+        pointsToRedeem: 2_000n,
+        currencyCode: "USD",
+        idempotencyKey: "loy_redeem_1",
+      });
+      assert.equal(redeem.account.pointsBalance, 2_250n);
+      assert.equal(redeem.storeCreditAwardedMinor, 2_000n);
+      assert.equal(redeem.newStoreCreditBalanceMinor, 2_000n);
+      assert.equal(await customers.getBalance(cust.customerId), 2_000n);
+
+      // Overdraft redemption blocked cleanly (409)
+      await assert.rejects(() =>
+        loyalty.redeemPointsToStoreCredit({
+          customerId: cust.customerId,
+          pointsToRedeem: 5_000n,
+          idempotencyKey: "loy_redeem_overdraft",
+        })
+      );
+
+      const pendingTypes = (await outbox.listPending()).map((e) => e.eventType);
+      assert.ok(pendingTypes.includes("fulfillment.delivered.v1"));
+      assert.ok(pendingTypes.includes("loyalty.tier_upgraded.v1"));
+      assert.ok(pendingTypes.includes("loyalty.points_redeemed.v1"));
     } finally {
       await pg.close();
     }

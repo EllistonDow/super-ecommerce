@@ -9,12 +9,17 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
   const sitesCaptionId = useId();
   const shippingCaptionId = useId();
   const taxCaptionId = useId();
+  const fxCaptionId = useId();
   const notifyCaptionId = useId();
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [shipDialogOpen, setShipDialogOpen] = useState(false);
   const [taxDialogOpen, setTaxDialogOpen] = useState(false);
+  const [fxDialogOpen, setFxDialogOpen] = useState(false);
   const [siteDialogSlug, setSiteDialogSlug] = useState<string | null>(null);
+  const [fxBase, setFxBase] = useState("USD");
+  const [fxQuote, setFxQuote] = useState("EUR");
+  const [fxRateMicros, setFxRateMicros] = useState("925000");
 
   // Site i18n/host form
   const [siteDefaultLocale, setSiteDefaultLocale] = useState("en-US");
@@ -62,6 +67,10 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
   const deliveriesQuery = useQuery({
     queryKey: ["notifications", "listDeliveries"],
     queryFn: () => rpc.notifications.listDeliveries(30),
+  });
+  const fxRatesQuery = useQuery({
+    queryKey: ["fx", "listRates"],
+    queryFn: () => rpc.fx.listRates(),
   });
 
   const updateSiteMutation = useMutation({
@@ -157,6 +166,29 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
     },
   });
 
+  const upsertFxMutation = useMutation({
+    mutationFn: () =>
+      rpc.fx.upsertRate({
+        baseCurrency: fxBase.trim().toUpperCase(),
+        quoteCurrency: fxQuote.trim().toUpperCase(),
+        rateMicros: fxRateMicros.trim(),
+        source: "ADMIN_STUDIO",
+      }),
+    onSuccess: (r) => {
+      setStatusMessage(`Saved FX rate ${r.baseCurrency}/${r.quoteCurrency} = ${Number(r.rateMicros) / 1_000_000}`);
+      setFxDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["fx"] });
+    },
+    onError: (err) => {
+      setStatusMessage(`FX save failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  function handleFxSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    upsertFxMutation.mutate();
+  }
+
   function handleSiteSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     updateSiteMutation.mutate();
@@ -173,6 +205,7 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
   const channels = channelsQuery.data ?? [];
   const shippingMethods = shippingQuery.data ?? [];
   const taxRates = taxRatesQuery.data ?? [];
+  const fxRates = fxRatesQuery.data ?? [];
   const deliveries = deliveriesQuery.data ?? [];
 
   return (
@@ -195,6 +228,9 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </button>
           <button type="button" className="btn" onClick={() => setTaxDialogOpen(true)}>
             Add Tax Rule
+          </button>
+          <button type="button" className="btn" onClick={() => setFxDialogOpen(true)}>
+            Add FX Rate
           </button>
         </div>
       </header>
@@ -355,6 +391,49 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
                     <span className={`badge ${r.taxShipping ? "badge-ok" : ""}`}>
                       {r.taxShipping ? "YES" : "NO"}
                     </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div
+        style={{ marginTop: "1.5rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={fxCaptionId}
+      >
+        <table className="data-table">
+          <caption id={fxCaptionId}>Multi-Currency FX Exchange Rates (Micro-Unit Exact BigInt)</caption>
+          <thead>
+            <tr>
+              <th scope="col">Pair</th>
+              <th scope="col">Exchange Rate</th>
+              <th scope="col">Micros</th>
+              <th scope="col">Source</th>
+            </tr>
+          </thead>
+          <tbody>
+            {fxRates.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_FX_RATES
+                </th>
+                <td colSpan={3}>No multi-currency FX exchange rates configured yet.</td>
+              </tr>
+            ) : (
+              fxRates.map((fx) => (
+                <tr key={`${fx.baseCurrency}-${fx.quoteCurrency}`}>
+                  <th scope="row" className="mono">
+                    {fx.baseCurrency} / {fx.quoteCurrency}
+                  </th>
+                  <td className="mono">{(Number(fx.rateMicros) / 1_000_000).toFixed(6)}</td>
+                  <td className="mono">{fx.rateMicros}</td>
+                  <td>
+                    <span className="badge">{fx.source}</span>
                   </td>
                 </tr>
               ))
@@ -627,6 +706,31 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
               disabled={upsertTaxMutation.isPending}
             >
               Save Tax Rule
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
+      <LightDismissDialog
+        open={fxDialogOpen}
+        title="Add or Update Multi-Currency FX Rate"
+        onClose={() => setFxDialogOpen(false)}
+      >
+        <form onSubmit={handleFxSubmit} className="form-grid">
+          <div className="field">
+            <label htmlFor="fx-base">Base Currency (ISO-3)</label>
+            <input id="fx-base" value={fxBase} onChange={(e) => setFxBase(e.target.value.toUpperCase())} required maxLength={3} />
+          </div>
+          <div className="field">
+            <label htmlFor="fx-quote">Quote Currency (ISO-3)</label>
+            <input id="fx-quote" value={fxQuote} onChange={(e) => setFxQuote(e.target.value.toUpperCase())} required maxLength={3} />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="fx-micros">Rate in Micros (1000000 = 1.000000)</label>
+            <input id="fx-micros" value={fxRateMicros} onChange={(e) => setFxRateMicros(e.target.value)} required pattern="\d+" />
+          </div>
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button type="submit" className="btn btn-primary" disabled={upsertFxMutation.isPending}>
+              Save FX Rate
             </button>
           </div>
         </form>

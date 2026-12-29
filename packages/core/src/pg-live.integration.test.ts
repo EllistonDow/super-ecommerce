@@ -8,24 +8,35 @@
 
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { PgPool, runMigrations } from "@super-ecommerce/db";
+import { PgPool, queryCatalogMultilingualPg, runMigrations } from "@super-ecommerce/db";
 import { PgWorkflowStateStore } from "@super-ecommerce/workflow";
 import {
   buildCompleteCheckoutWorkflow,
   buildEditOrderWorkflow,
+  buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
   listOrderEditsFromPg,
   OutboxRelayWorker,
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
+  PgB2cGrowthAndComplianceService,
+  PgCarrierTrackingService,
+  PgCatalogAdminService,
+  PgCatalogTaxonomyI18nService,
   PgCustomerAuthAndCartService,
   PgCustomersService,
+  PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
+  PgFxRateService,
+  PgLoyaltyProgramService,
   PgMsiInventoryService,
+  PgOrdersRepository,
   PgReservationTtlReaperService,
+  PgShippingAndTaxService,
   PgStripePaymentIntentService,
   PgStripeWebhookService,
   PgTransactionalOutboxService,
+  signCarrierWebhookPayload,
   signStripeWebhookPayload,
   verifyOutboundOutboxSignature,
   type PaymentGatewayStrategy,
@@ -716,5 +727,251 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     assert.equal(tb.isBalanced, true);
     assert.equal(tb.grandTotalDebits, 49_500n);
     assert.equal(tb.grandTotalCredits, 49_500n);
+  });
+
+  it("executes Global Multi-Site B2C suite (CJK search, shipping/tax, 20-way concurrent per-customer voucher cap, partial fulfillment, carrier webhook, FX, loyalty & GDPR) on real PostgreSQL", async () => {
+    await resetTransactionalTables(pool);
+    await pool.query(`
+      TRUNCATE TABLE
+        voucher_redemptions,
+        vouchers,
+        shipping_methods,
+        tax_rates,
+        fx_exchange_rates,
+        carrier_tracking_events,
+        loyalty_ledger_entries,
+        loyalty_accounts,
+        product_reviews,
+        customer_wishlists,
+        abandoned_cart_reminders
+      RESTART IDENTITY CASCADE
+    `);
+
+    const wfStore = new PgWorkflowStateStore(pool);
+    const inv = new PgMsiInventoryService(pool);
+    const outbox = new PgTransactionalOutboxService(pool);
+    const ordersRepo = new PgOrdersRepository(pool);
+    const customers = new PgCustomersService(pool);
+    const discounts = new PgDiscountsAndVouchersService(pool);
+    const taxonomy = new PgCatalogTaxonomyI18nService(pool);
+    const catalogAdmin = new PgCatalogAdminService(pool, taxonomy);
+    const shipTax = new PgShippingAndTaxService(pool);
+    const fx = new PgFxRateService(pool);
+    const loyalty = new PgLoyaltyProgramService({ pool, customersService: customers, outbox });
+    const growth = new PgB2cGrowthAndComplianceService({ pool, outbox });
+    const carrierSecret = "whsec_pg_live_carrier_32bytes_ok";
+    const carrier = new PgCarrierTrackingService({
+      pool,
+      endpointSecrets: [carrierSecret],
+      outbox,
+    });
+
+    // 1. Seed channel + product via PgCatalogAdminService + zh-CN translation -> real PG CJK search
+    await pool.query(
+      `INSERT INTO channels (slug, name, currency_code, default_country, tax_inclusion_mode)
+       VALUES ('us-retail', 'US Retail', 'USD', 'US', 'TAX_EXCLUSIVE')
+       ON CONFLICT (slug) DO NOTHING`
+    );
+    const sku = `SKU-LIVE-CJK-${Date.now()}`;
+    const slug = `live-cjk-kb-${Date.now()}`;
+    await inv.upsertExternalSlots([
+      {
+        warehouseId: "WH-PG-A",
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        variantId: sku,
+        quantityOnHand: 2,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+      {
+        warehouseId: "WH-PG-B",
+        priorityRank: 2,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        variantId: sku,
+        quantityOnHand: 5,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+    ]);
+    const prod = await catalogAdmin.upsertProduct({
+      slug,
+      name: "Live CJK Mechanical Keyboard",
+      taxClassSlug: "STANDARD",
+      variant: { sku, name: "Obsidian", weightGrams: 1_100 },
+      channelListing: {
+        channelSlug: "us-retail",
+        priceAmount: 20_000n,
+        costAmount: 8_000n,
+        isPublished: true,
+      },
+    });
+    await taxonomy.upsertTranslation({
+      entityType: "PRODUCT",
+      entityId: prod.productId,
+      locale: "zh-CN",
+      fields: { name: "实时客制化机械键盘" },
+    });
+    const cjkSearch = await queryCatalogMultilingualPg(pool, {
+      channelSlug: "us-retail",
+      locale: "zh-CN",
+      queryText: "客制化机械键盘",
+    });
+    assert.ok(cjkSearch.hits.some((h) => h.projection.productSlug === slug));
+
+    // 2. Real PostgreSQL 20-way concurrent race for perCustomerLimit = 1 voucher!
+    await discounts.upsertVoucher({
+      code: "PG_LIVE_ONCE",
+      discountType: "PERCENTAGE",
+      discountValue: 1_000n,
+      usageLimit: 50,
+      perCustomerLimit: 1,
+      isActive: true,
+    });
+    const race = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        discounts.consumeVoucherUsage("PG_LIVE_ONCE", undefined, {
+          checkoutId: `pg_live_race_${i}`,
+          customerId: "cust_pg_race_1",
+        })
+      )
+    );
+    assert.equal(race.filter(Boolean).length, 1);
+    assert.equal(race.filter((x) => !x).length, 19);
+
+    // 3. Shipping & Tax table rules + multi-parcel partial fulfillment + carrier delivery webhook
+    await shipTax.upsertShippingMethod({
+      channelSlug: "us-retail",
+      code: "live-ground",
+      carrier: "UPS",
+      serviceName: "Ground",
+      countries: ["US"],
+      pricingType: "FLAT",
+      baseAmountMinor: 999n,
+      freeShippingMinOrderMinor: 15_000n,
+    });
+    const quotedShip = await shipTax.quoteRates({
+      channelSlug: "us-retail",
+      currencyCode: "USD",
+      destinationCountry: "US",
+      totalWeightGrams: 1_100,
+      subtotalNetAmount: 20_000n,
+    });
+    assert.equal(quotedShip[0]?.amountMinor, 0n);
+
+    const authCart = new PgCustomerAuthAndCartService(pool);
+    const reg = await authCart.registerCustomer({
+      email: "pg-live-b2c@example.test",
+      passwordPlain: "StrongLivePass6!",
+      fullName: "Live B2C Shopper",
+    });
+
+    const checkoutWf = buildCompleteCheckoutWorkflow({
+      inventoryService: inv,
+      paymentGateway: {
+        async capture(p) {
+          return { transactionId: `pi_${p.checkoutId}`, provider: "stripe", capturedAmount: p.amount };
+        },
+        async voidOrRefund() {},
+      },
+      outboxService: outbox,
+      pgPool: pool,
+    });
+    const chk = await checkoutWf.execute(
+      {
+        checkoutId: "chk_pg_live_split_1",
+        channelSlug: "us-retail",
+        customerId: reg.customer.customerId,
+        stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+        allocationStrategy: "PRIORITIZE_RANK_ORDER",
+        paymentToken: "tok_live",
+        cart: {
+          currencyCode: "USD",
+          taxMode: "TAX_EXCLUSIVE",
+          shippingBaseAmount: 0n,
+          shippingTaxRateBps: 0,
+          lines: [
+            { lineId: "L-1", variantId: sku, quantity: 3, baseUnitPrice: 20_000n, taxRateBps: 0 },
+          ],
+        },
+      },
+      { idempotencyKey: "idem_pg_live_split_1", store: wfStore }
+    );
+    assert.equal(chk.status, "COMPLETED");
+    const orderId = chk.output!.orderId;
+
+    const fulfillWf = buildFulfillmentDispatchWorkflow({
+      inventoryService: inv,
+      outboxService: outbox,
+      ordersRepository: ordersRepo,
+      pgPool: pool,
+    });
+    const p1 = await fulfillWf.execute(
+      {
+        orderId,
+        warehouseId: "WH-PG-A",
+        carrier: "UPS",
+        trackingNumber: "1ZPGLIVE001",
+        trackingUrl: "https://track.ups.example/1ZPGLIVE001",
+      },
+      { idempotencyKey: "idem_pg_live_p1", store: wfStore }
+    );
+    assert.equal(p1.status, "COMPLETED");
+    assert.equal(p1.output?.orderFulfillmentStatusAfter, "PARTIALLY_FULFILLED");
+
+    const delivBody = JSON.stringify({
+      eventId: "evt_pg_live_delivered_1",
+      carrier: "UPS",
+      trackingNumber: "1ZPGLIVE001",
+      deliveryStatus: "DELIVERED",
+      location: "Seattle, WA",
+    });
+    const whRes = await carrier.handleRawWebhook({
+      rawBody: delivBody,
+      signatureHeader: signCarrierWebhookPayload({ rawBody: delivBody, secret: carrierSecret }),
+    });
+    assert.equal(whRes.matchedFulfillmentId, p1.output?.fulfillmentId);
+
+    // 4. FX conversion + Loyalty VIP redemption + Verified Review + BI Metrics + GDPR Anonymization on real PG
+    await fx.upsertRate({ baseCurrency: "USD", quoteCurrency: "JPY", rateMicros: 150_000_000n });
+    const fxConv = await fx.convertAmount({ amountMinor: 60_000n, fromCurrency: "USD", toCurrency: "JPY" });
+    assert.equal(fxConv.convertedAmountMinor, 90_000n);
+
+    const earned = await loyalty.earnPoints({
+      customerId: reg.customer.customerId,
+      basePoints: 3_000n,
+      reason: "Live PG order earn",
+      idempotencyKey: "pg_live_loy_1",
+    });
+    assert.equal(earned.account.tier, "SILVER");
+    const redeemed = await loyalty.redeemPointsToStoreCredit({
+      customerId: reg.customer.customerId,
+      pointsToRedeem: 1_000n,
+      idempotencyKey: "pg_live_loy_redeem_1",
+    });
+    assert.equal(redeemed.newStoreCreditBalanceMinor, 1_000n);
+
+    const rev = await growth.submitReview({
+      customerId: reg.customer.customerId,
+      productId: prod.productId,
+      rating: 5,
+      title: "Verified PG16 review",
+      body: "Runs like butter on real PostgreSQL",
+    });
+    assert.equal(rev.isVerifiedPurchase, true);
+
+    const bi = await growth.getB2cBusinessMetrics({ channelSlug: "us-retail" });
+    assert.equal(bi.orderCount, 1);
+    assert.equal(bi.gmvGrossMinor, 60_000n);
+    assert.equal(bi.estimatedGrossMarginBps, 6_000);
+
+    const anon = await growth.anonymizeCustomerAccount({
+      customerId: reg.customer.customerId,
+      reason: "Live PG GDPR verification",
+    });
+    assert.equal(anon.scrubbedOrdersCount, 1);
+    assert.equal(await authCart.isCustomerSessionActive(reg.customer.customerId, 1), false);
   });
 });

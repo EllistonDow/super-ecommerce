@@ -35,6 +35,7 @@ export interface ProductionAccessOptions {
   readonly pimWebhookToken?: string;
   readonly pimWebhookSource?: string;
   readonly stripeWebhookSecrets?: readonly string[];
+  readonly carrierWebhookSecrets?: readonly string[];
   readonly checkoutPolicy?: ProductionCheckoutPolicy;
   readonly authRateLimit?: AuthRateLimitOptions;
   readonly authRateLimiter?: AuthRateLimiter;
@@ -60,6 +61,8 @@ export function productionAccessFromEnv(env: NodeJS.ProcessEnv = process.env): P
     pimWebhookSource: env["SUPER_PIM_WEBHOOK_SOURCE"],
     stripeWebhookSecrets: [env["STRIPE_WEBHOOK_SECRET"], env["STRIPE_WEBHOOK_PREVIOUS_SECRET"]]
       .filter((secret): secret is string => Boolean(secret?.trim())),
+    carrierWebhookSecrets: [env["CARRIER_WEBHOOK_SECRET"], env["CARRIER_WEBHOOK_PREVIOUS_SECRET"]]
+      .filter((secret): secret is string => Boolean(secret?.trim())),
     checkoutPolicy: productionCheckoutPolicyFromEnv(env),
     trustProxy: env["SUPER_TRUSTED_PROXY"] === "1" || env["SUPER_TRUSTED_PROXY"] === "true",
     allowedCorsOrigins: parseCorsOriginsEnv(env["SUPER_CORS_ORIGINS"]),
@@ -68,6 +71,10 @@ export function productionAccessFromEnv(env: NodeJS.ProcessEnv = process.env): P
 
 export function productionStripeSecrets(access: ProductionAccessOptions): string[] {
   return (access.stripeWebhookSecrets ?? []).map((secret) => secret.trim()).filter(Boolean);
+}
+
+export function productionCarrierSecrets(access: ProductionAccessOptions): string[] {
+  return (access.carrierWebhookSecrets ?? []).map((secret) => secret.trim()).filter(Boolean);
 }
 
 function equalToken(expected: string, presented: string | undefined): boolean {
@@ -90,6 +97,8 @@ const PUBLIC_RPC = new Set([
   "shipping.freeShippingProgress",
   "tax.quote",
   "reviews.list",
+  "fx.listRates",
+  "fx.convert",
 ]);
 const CUSTOMER_RPC = new Set([
   "customers.register", "customers.login", "customers.me",
@@ -101,6 +110,7 @@ const CUSTOMER_RPC = new Set([
   "orders.lookupGuest",
   "reviews.submit",
   "wishlist.list", "wishlist.add", "wishlist.remove",
+  "loyalty.getAccount", "loyalty.listLedger", "loyalty.redeemToStoreCredit",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
@@ -175,6 +185,9 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["reviews.moderate", "configurator:deploy_dag"],
   ["analytics.getB2cMetrics", "cockpit:read"],
   ["carts.scanAbandoned", "msi:route_and_sync"],
+  ["fx.upsertRate", "configurator:deploy_dag"],
+  ["loyalty.earnPoints", "configurator:deploy_dag"],
+  ["fulfillments.listTrackingEvents", "cockpit:read"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";
@@ -372,6 +385,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
   const pimToken = configuredSecret(access.pimWebhookToken);
   const pimSource = access.pimWebhookSource?.trim();
   const stripeEnabled = productionStripeSecrets(access).length > 0;
+  const carrierEnabled = productionCarrierSecrets(access).length > 0;
   const customerSecret = configuredSecret(access.customerSessionSecret);
   const customerEnabled = Boolean(customerSecret && customerSecret !== secret);
   const trustProxy = Boolean(access.trustProxy);
@@ -701,6 +715,9 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
       if (pathname === "/api/pim/webhook") return pimWebhook(request);
       if (pathname === "/webhooks/stripe") {
         return stripeEnabled ? noStore(await core.fetch(request)) : deny(503, "Production Stripe webhook is not configured");
+      }
+      if (pathname === "/webhooks/carrier") {
+        return carrierEnabled ? noStore(await core.fetch(request)) : deny(503, "Production carrier webhook is not configured");
       }
       if (pathname === "/mcp") {
         const admin = await requireAdmin(request, "mcp:diagnose");

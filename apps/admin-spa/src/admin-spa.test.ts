@@ -236,6 +236,16 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
     const deliveries = await rpc.notifications.listDeliveries(10);
     assert.equal(deliveries.length, 1);
 
+    const savedFx = await rpc.fx.upsertRate({
+      baseCurrency: "USD",
+      quoteCurrency: "JPY",
+      rateMicros: "155000000",
+      source: "ADMIN_SPA",
+    });
+    assert.equal(savedFx.quoteCurrency, "JPY");
+    const fxRates = await rpc.fx.listRates();
+    assert.ok(fxRates.some((r) => r.baseCurrency === "USD" && r.quoteCurrency === "JPY"));
+
     const metricsText = await rpc.getMetricsText();
     assert.match(metricsText, /super_commerce_http_requests_total/);
 
@@ -624,6 +634,15 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       queryClient.setQueryData(["shipping", "listMethods"], []);
       queryClient.setQueryData(["tax", "listRates"], []);
       queryClient.setQueryData(["notifications", "listDeliveries"], []);
+      queryClient.setQueryData(["fx", "listRates"], [
+        {
+          baseCurrency: "USD",
+          quoteCurrency: "EUR",
+          rateMicros: "925000",
+          source: "ADMIN",
+          updatedAt: "2026-12-29T00:00:00.000Z",
+        },
+      ]);
 
       const settingsHtml = renderToStaticMarkup(
         createElement(
@@ -634,6 +653,8 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       );
       assert.match(settingsHtml, /Global Sites, Shipping, Tax &amp; Email Channels/);
       assert.match(settingsHtml, /us\.brand\.test/);
+      assert.match(settingsHtml, /Multi-Currency FX Exchange Rates/);
+      assert.match(settingsHtml, /USD \/ EUR/);
       assert.match(settingsHtml, /Send Test Email/);
     } finally {
       await vite.close();

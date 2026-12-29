@@ -130,6 +130,30 @@ function mapMediaRow(row: Record<string, unknown>): AdminMediaAssetRecord {
   };
 }
 
+function parseProductDescription(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith('"') || trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (typeof parsed === "string") return parsed;
+        if (parsed && typeof parsed === "object" && "text" in parsed) {
+          return String((parsed as { text?: unknown }).text ?? "");
+        }
+      } catch {
+        return raw;
+      }
+    }
+    return raw;
+  }
+  if (typeof raw === "object" && "text" in raw) {
+    return String((raw as { text?: unknown }).text ?? "");
+  }
+  return String(raw);
+}
+
 export class PgCatalogAdminService {
   private readonly pool: PgPoolLike;
   private readonly taxonomyService?: PgCatalogTaxonomyI18nService;
@@ -239,7 +263,7 @@ export class PgCatalogAdminService {
         productId,
         slug: String(p["slug"]),
         name: String(p["name"]),
-        description: String(p["description"] ?? ""),
+        description: parseProductDescription(p["description"]),
         taxClassSlug: String(p["tax_class_slug"] ?? "STANDARD"),
         primaryImageUrl: mediaAssets[0]?.publicUrl ?? null,
         variants,
@@ -297,8 +321,8 @@ export class PgCatalogAdminService {
       if (!productTypeId) {
         productTypeId = randomUUID();
         await tx.query(
-          `INSERT INTO product_types (id, slug, name, attribute_schema)
-           VALUES ($1, $2, $3, '{}'::jsonb)`,
+          `INSERT INTO product_types (id, slug, name)
+           VALUES ($1, $2, $3)`,
           [productTypeId, typeSlug, typeSlug.replace(/-/g, " ").toUpperCase()]
         );
       }
@@ -309,18 +333,19 @@ export class PgCatalogAdminService {
         [slug]
       );
       const pid = existingProd.rows[0]?.id ?? input.productId?.trim() ?? randomUUID();
+      const descriptionJson = JSON.stringify(input.description?.trim() ?? "");
       if (existingProd.rows[0]) {
         await tx.query(
           `UPDATE products
-           SET name = $1, description = $2, tax_class_slug = $3, updated_at = $4::timestamptz
+           SET name = $1, description = $2::jsonb, tax_class_slug = $3, updated_at = $4::timestamptz
            WHERE id = $5`,
-          [name, input.description?.trim() ?? "", taxClassSlug, nowIso, pid]
+          [name, descriptionJson, taxClassSlug, nowIso, pid]
         );
       } else {
         await tx.query(
           `INSERT INTO products (id, product_type_id, slug, name, description, tax_class_slug, attributes, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $7::timestamptz, $7::timestamptz)`,
-          [pid, productTypeId, slug, name, input.description?.trim() ?? "", taxClassSlug, nowIso]
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, '{}'::jsonb, $7::timestamptz, $7::timestamptz)`,
+          [pid, productTypeId, slug, name, descriptionJson, taxClassSlug, nowIso]
         );
       }
 

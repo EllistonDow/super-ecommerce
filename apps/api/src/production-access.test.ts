@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { OfflinePgPool, resolvePgConfigFromEnv, runMigrations } from "@super-ecommerce/db";
-import { PgAdminAuthRbacService, ROLE_PERMISSION_MATRIX, signStripeWebhookPayload } from "@super-ecommerce/core";
+import {
+  PgAdminAuthRbacService,
+  ROLE_PERMISSION_MATRIX,
+  signCarrierWebhookPayload,
+  signStripeWebhookPayload,
+} from "@super-ecommerce/core";
 import { SAMPLE_AKENEO_PIM_EXPORT } from "@super-ecommerce/configurator";
 import { createProductionNodeListener, startProductionApiServer } from "./prod-server.ts";
 import { INTERNAL_SOCKET_IP_HEADER, PgAuthRateLimiter } from "./production-access.ts";
@@ -3005,6 +3010,228 @@ it("serves modular multi-route SSR storefront, enforces verified reviews, wishli
     // Old customer Bearer token is immediately invalid (401)
     const afterAnonMe = await gateway.fetch(post("/rpc/customers.me", {}, custHeaders));
     assert.equal(afterAnonMe.status, 401);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("serves Sprint 6 production FX rates, signed carrier tracking webhooks, and VIP loyalty redemption", async () => {
+  const pg = new OfflinePgPool();
+  const adminSecret = "isolated-admin-session-secret-for-sprint6-tests";
+  const customerSecret = "isolated-customer-session-secret-for-sprint6-tests";
+  const carrierSecret = "carrier-webhook-secret-minimum-32-bytes-long";
+  try {
+    await runMigrations(pg);
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: adminSecret,
+        customerSessionSecret: customerSecret,
+        carrierWebhookSecrets: [carrierSecret],
+      },
+    });
+    await gateway.ready();
+
+    // Create admin + customer sessions
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "GLOBAL_OPS_S6",
+      displayName: "Global Ops Sprint 6",
+      permissions: ["cockpit:read", "configurator:deploy_dag"],
+    });
+    await adminAuth.createAdminUser({
+      email: "ops-s6@example.test",
+      displayName: "Ops S6",
+      passwordPlain: "StrongOpsPass6!",
+      roleSlug: "GLOBAL_OPS_S6",
+    });
+    const adminLogin = await gateway.fetch(
+      post("/api/admin/login", { email: "ops-s6@example.test", password: "StrongOpsPass6!" })
+    );
+    assert.equal(adminLogin.status, 200);
+    const adminToken = ((await adminLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const adminHeaders = { authorization: `Bearer ${adminToken}` };
+
+    const regRes = await gateway.fetch(
+      post("/rpc/customers.register", {
+        fullName: "VIP Shopper",
+        email: "vip-s6@example.test",
+        password: "StrongVipPassword6!",
+      })
+    );
+    assert.equal(regRes.status, 200);
+    const { customer, sessionToken: custToken } = (
+      (await regRes.json()) as { data: { customer: { customerId: string }; sessionToken: string } }
+    ).data;
+    const custHeaders = { authorization: `Bearer ${custToken}` };
+
+    // 1. Admin upserts USD/EUR FX rate -> public fx.listRates & fx.convert work
+    const unauthFx = await gateway.fetch(
+      post("/rpc/fx.upsertRate", { baseCurrency: "USD", quoteCurrency: "EUR", rateMicros: "920000" })
+    );
+    assert.equal(unauthFx.status, 401);
+
+    const upsertFx = await gateway.fetch(
+      post(
+        "/rpc/fx.upsertRate",
+        { baseCurrency: "USD", quoteCurrency: "EUR", rateMicros: "920000", source: "ECB" },
+        adminHeaders
+      )
+    );
+    assert.equal(upsertFx.status, 200);
+
+    const convertRes = await gateway.fetch(
+      post("/rpc/fx.convert", {
+        amountMinor: "10000",
+        fromCurrency: "USD",
+        toCurrency: "EUR",
+      })
+    );
+    assert.equal(convertRes.status, 200);
+    const convData = ((await convertRes.json()) as {
+      data: { convertedAmountMinor: string; inverseUsed: boolean };
+    }).data;
+    assert.equal(convData.convertedAmountMinor, "9200");
+    assert.equal(convData.inverseUsed, false);
+
+    // 2. Signed carrier tracking webhook (POST /webhooks/carrier)
+    await gateway.ordersRepo.upsertOrder({
+      orderId: "ord_s6_carrier",
+      checkoutId: "chk_s6_carrier",
+      channelSlug: "us-retail",
+      customerId: customer.customerId,
+      currencyCode: "USD",
+      pricing: {
+        currencyCode: "USD",
+        taxMode: "TAX_EXCLUSIVE",
+        shippingNetAmount: 0n,
+        shippingTaxAmount: 0n,
+        shippingGrossAmount: 0n,
+        shippingDiscountAmount: 0n,
+        totalNetAmount: 10_000n,
+        totalTaxAmount: 0n,
+        totalGrossAmount: 10_000n,
+        lines: [],
+      },
+      shipments: [],
+      paymentStatus: "CAPTURED",
+      fulfillmentStatus: "FULFILLED",
+      createdAt: new Date().toISOString(),
+    });
+    await pg.query(
+      `INSERT INTO order_fulfillments (
+         fulfillment_id, order_id, warehouse_id, tracking_number, carrier, status, delivery_status, created_by
+       ) VALUES ('ful_s6_1', 'ord_s6_carrier', 'WH-US-1', 'DHL-S6-999', 'DHL', 'FULFILLED', 'SHIPPED', 'ops-s6')`
+    );
+
+    const carrierBody = JSON.stringify({
+      eventId: "evt_dhl_s6_1",
+      carrier: "DHL",
+      trackingNumber: "DHL-S6-999",
+      deliveryStatus: "DELIVERED",
+      location: "Berlin Hub",
+      description: "Signed at reception",
+      occurredAt: new Date().toISOString(),
+    });
+
+    // Forged signature rejected with 401
+    const badSigRes = await gateway.fetch(
+      new Request("http://localhost/webhooks/carrier", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-super-carrier-signature": `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)}`,
+        },
+        body: carrierBody,
+      })
+    );
+    assert.equal(badSigRes.status, 401);
+
+    // Valid HMAC-SHA256 signature accepted (200) and transitions fulfillment -> DELIVERED
+    const goodSig = signCarrierWebhookPayload({ rawBody: carrierBody, secret: carrierSecret });
+    const okCarrierRes = await gateway.fetch(
+      new Request("http://localhost/webhooks/carrier", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-super-carrier-signature": goodSig,
+        },
+        body: carrierBody,
+      })
+    );
+    assert.equal(okCarrierRes.status, 200);
+    const okCarrierJson = ((await okCarrierRes.json()) as {
+      data: { matchedFulfillmentId: string | null; duplicate: boolean; deliveryStatus: string };
+    }).data;
+    assert.equal(okCarrierJson.matchedFulfillmentId, "ful_s6_1");
+    assert.equal(okCarrierJson.duplicate, false);
+    assert.equal(okCarrierJson.deliveryStatus, "DELIVERED");
+
+    const trackingRes = await gateway.fetch(
+      post("/rpc/fulfillments.listTrackingEvents", { orderId: "ord_s6_carrier" }, adminHeaders)
+    );
+    assert.equal(trackingRes.status, 200);
+    const trackingEvents = ((await trackingRes.json()) as {
+      data: Array<{ eventId: string; deliveryStatus: string }>;
+    }).data;
+    assert.equal(trackingEvents.length, 1);
+    assert.equal(trackingEvents[0]!.deliveryStatus, "DELIVERED");
+
+    // 3. VIP Loyalty earnPoints (Admin) + Customer self-service redeemToStoreCredit
+    const earnRes = await gateway.fetch(
+      post(
+        "/rpc/loyalty.earnPoints",
+        {
+          customerId: customer.customerId,
+          basePoints: "3000",
+          reason: "Order reward",
+          idempotencyKey: "s6-earn-1",
+        },
+        adminHeaders
+      )
+    );
+    assert.equal(earnRes.status, 200);
+    const earnData = ((await earnRes.json()) as {
+      data: { account: { tier: string; pointsBalance: string } };
+    }).data;
+    assert.equal(earnData.account.tier, "SILVER");
+    assert.equal(earnData.account.pointsBalance, "3000");
+
+    // Cross-customer loyalty lookup is forbidden (403)
+    const snoopLoyalty = await gateway.fetch(
+      post("/rpc/loyalty.getAccount", { customerId: "someone_else" }, custHeaders)
+    );
+    assert.equal(snoopLoyalty.status, 403);
+
+    // Redeem 1500 points -> 1500 minor units of store credit
+    const redeemRes = await gateway.fetch(
+      post(
+        "/rpc/loyalty.redeemToStoreCredit",
+        {
+          pointsToRedeem: "1500",
+          currencyCode: "USD",
+          idempotencyKey: "s6-redeem-1",
+        },
+        custHeaders
+      )
+    );
+    assert.equal(redeemRes.status, 200);
+    const redeemData = ((await redeemRes.json()) as {
+      data: {
+        account: { pointsBalance: string; tier: string };
+        storeCreditAwardedMinor: string;
+        newStoreCreditBalanceMinor: string;
+      };
+    }).data;
+    assert.equal(redeemData.account.pointsBalance, "1500");
+    assert.equal(redeemData.account.tier, "SILVER");
+    assert.equal(redeemData.storeCreditAwardedMinor, "1500");
+    assert.equal(redeemData.newStoreCreditBalanceMinor, "1500");
+
+    const ledgerRes = await gateway.fetch(post("/rpc/loyalty.listLedger", {}, custHeaders));
+    assert.equal(ledgerRes.status, 200);
+    const ledgerEntries = ((await ledgerRes.json()) as { data: Array<{ entryType: string }> }).data;
+    assert.equal(ledgerEntries.length, 2);
   } finally {
     await pg.close();
   }

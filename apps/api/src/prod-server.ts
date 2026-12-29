@@ -20,6 +20,7 @@ import {
   createProductionHttpAccess,
   INTERNAL_SOCKET_IP_HEADER,
   productionAccessFromEnv,
+  productionCarrierSecrets,
   productionStripeSecrets,
   type ProductionAccessOptions,
 } from "./production-access.ts";
@@ -60,6 +61,7 @@ export function createProductionNodeListener(
   const core = createSuperCommerceGateway({
     ...gatewayOptions,
     stripeEndpointSecrets: productionStripeSecrets(access),
+    carrierWebhookSecrets: productionCarrierSecrets(access),
     productionSettlement: true,
     customerSessionSecret: access.customerSessionSecret?.trim(),
     allowedCorsOrigins: gatewayOptions.allowedCorsOrigins ?? access.allowedCorsOrigins,

@@ -46,6 +46,7 @@ import {
   CatalogTaxonomyValidationError,
   createObjectStorageFromEnv,
   CustomerSelfServiceError,
+  FxCarrierLoyaltyError,
   GuestOrderClaimError,
   InvalidOrderCursorError,
   listOrderEditsFromPg,
@@ -53,6 +54,7 @@ import {
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
   PgB2cGrowthAndComplianceService,
+  PgCarrierTrackingService,
   PgCatalogAdminService,
   PgCatalogTaxonomyI18nService,
   PgCustomerAuthAndCartService,
@@ -63,6 +65,8 @@ import {
   type TranslatableEntityType,
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
+  PgFxRateService,
+  PgLoyaltyProgramService,
   PgMsiInventoryService,
   PgNotificationDeliveryService,
   PgOrdersRepository,
@@ -131,6 +135,7 @@ export interface SuperCommerceGatewayOptions {
   readonly inventoryService?: MsiInventoryServiceLike;
   readonly paymentGateway?: PaymentGatewayStrategy;
   readonly stripeEndpointSecrets?: string | readonly string[];
+  readonly carrierWebhookSecrets?: string | readonly string[];
   readonly stripe?: { readonly stripeSecretKey?: string; readonly fetchImpl?: typeof fetch };
   readonly stripePublishableKey?: string;
   readonly productionSettlement?: boolean;
@@ -473,6 +478,17 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   });
   const growthService = new PgB2cGrowthAndComplianceService({
     pool: pgPool,
+    outbox: outboxService,
+  });
+  const fxService = new PgFxRateService(pgPool);
+  const carrierTrackingService = new PgCarrierTrackingService({
+    pool: pgPool,
+    endpointSecrets: options.carrierWebhookSecrets ?? ["whsec_carrier_super_ecommerce_2026"],
+    outbox: outboxService,
+  });
+  const loyaltyService = new PgLoyaltyProgramService({
+    pool: pgPool,
+    customersService,
     outbox: outboxService,
   });
   const objectStorage: ObjectStoragePort = options.objectStorage ?? createObjectStorageFromEnv();
@@ -905,6 +921,48 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       getB2cMetrics: async (params?: { channelSlug?: string; currencyCode?: string }) => {
         if (!isReady) await ensureReady();
         return growthService.getB2cBusinessMetrics(params);
+      },
+    },
+    fx: {
+      listRates: async (baseCurrency?: string) => {
+        if (!isReady) await ensureReady();
+        return fxService.listRates(baseCurrency);
+      },
+      upsertRate: async (input: Parameters<typeof fxService.upsertRate>[0]) => {
+        if (!isReady) await ensureReady();
+        return fxService.upsertRate(input);
+      },
+      convert: async (input: Parameters<typeof fxService.convertAmount>[0]) => {
+        if (!isReady) await ensureReady();
+        return fxService.convertAmount(input);
+      },
+    },
+    loyalty: {
+      getAccount: async (customerId: string) => {
+        if (!isReady) await ensureReady();
+        return loyaltyService.getAccount(customerId);
+      },
+      earnPoints: async (input: Parameters<typeof loyaltyService.earnPoints>[0]) => {
+        if (!isReady) await ensureReady();
+        return loyaltyService.earnPoints(input);
+      },
+      redeemToStoreCredit: async (
+        input: Parameters<typeof loyaltyService.redeemPointsToStoreCredit>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return loyaltyService.redeemPointsToStoreCredit(input);
+      },
+      listLedger: async (customerId: string, limit?: number) => {
+        if (!isReady) await ensureReady();
+        return loyaltyService.listLedger(customerId, limit);
+      },
+    },
+    fulfillments: {
+      listTrackingEvents: async (
+        params: Parameters<typeof carrierTrackingService.listTrackingEvents>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return carrierTrackingService.listTrackingEvents(params);
       },
     },
     carts: {
@@ -1778,6 +1836,33 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           return jsonResponse({ ok: false, error: err.message }, 400);
         }
         throw err;
+      }
+    }
+
+    // 0b. Signed Carrier Tracking Webhook Endpoint: POST /webhooks/carrier
+    if (req.method === "POST" && url.pathname === "/webhooks/carrier") {
+      if (!isReady) await ensureReady();
+      const rawBody = await req.text();
+      const signatureHeader = req.headers.get("x-super-carrier-signature");
+      try {
+        const result = await carrierTrackingService.handleRawWebhook({
+          rawBody,
+          signatureHeader,
+        });
+        adminSseBus.publish({
+          type: "webhook.carrier",
+          channel: "fulfillment",
+          summary: `Carrier tracking ${result.deliveryStatus} (${result.eventId})`,
+        });
+        return jsonResponse({ ok: true, data: result }, 200);
+      } catch (err) {
+        if (err instanceof FxCarrierLoyaltyError) {
+          return jsonResponse({ ok: false, error: err.message }, err.status);
+        }
+        return jsonResponse(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500
+        );
       }
     }
 
@@ -3564,6 +3649,131 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           });
           return jsonResponse({ ok: true, data: scan });
         }
+        case "fx.listRates": {
+          const rates = await rpcClient.fx.listRates(
+            typeof body["baseCurrency"] === "string" ? body["baseCurrency"] : undefined
+          );
+          return jsonResponse({ ok: true, data: rates });
+        }
+        case "fx.upsertRate": {
+          try {
+            const rate = await rpcClient.fx.upsertRate({
+              baseCurrency: String(body["baseCurrency"] ?? ""),
+              quoteCurrency: String(body["quoteCurrency"] ?? ""),
+              rateMicros: toBigIntMinor(body["rateMicros"] ?? "0"),
+              source: typeof body["source"] === "string" ? body["source"] : undefined,
+              effectiveAt: typeof body["effectiveAt"] === "string" ? body["effectiveAt"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: rate });
+          } catch (err) {
+            if (err instanceof FxCarrierLoyaltyError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "fx.convert": {
+          try {
+            const conv = await rpcClient.fx.convert({
+              amountMinor: toBigIntMinor(body["amountMinor"] ?? "0"),
+              fromCurrency: String(body["fromCurrency"] ?? ""),
+              toCurrency: String(body["toCurrency"] ?? ""),
+            });
+            return jsonResponse({ ok: true, data: conv });
+          } catch (err) {
+            if (err instanceof FxCarrierLoyaltyError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "loyalty.getAccount": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const acct = await rpcClient.loyalty.getAccount(customerId);
+          return jsonResponse({ ok: true, data: acct });
+        }
+        case "loyalty.listLedger": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const ledger = await rpcClient.loyalty.listLedger(
+            customerId,
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: ledger });
+        }
+        case "loyalty.earnPoints": {
+          try {
+            const res = await rpcClient.loyalty.earnPoints({
+              customerId: String(body["customerId"] ?? ""),
+              basePoints: toBigIntMinor(body["basePoints"] ?? "0"),
+              applyTierMultiplier:
+                typeof body["applyTierMultiplier"] === "boolean"
+                  ? body["applyTierMultiplier"]
+                  : true,
+              entryType:
+                body["entryType"] === "EARN_BONUS" || body["entryType"] === "ADJUSTMENT"
+                  ? body["entryType"]
+                  : "EARN_ORDER",
+              reason: String(body["reason"] ?? "Points awarded"),
+              referenceType:
+                typeof body["referenceType"] === "string" ? body["referenceType"] : undefined,
+              referenceId:
+                typeof body["referenceId"] === "string" ? body["referenceId"] : undefined,
+              idempotencyKey: String(body["idempotencyKey"] ?? `loy_${Date.now()}`),
+            });
+            return jsonResponse({ ok: true, data: res });
+          } catch (err) {
+            if (err instanceof FxCarrierLoyaltyError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "loyalty.redeemToStoreCredit": {
+          try {
+            const res = await rpcClient.loyalty.redeemToStoreCredit({
+              customerId: String(body["customerId"] ?? ""),
+              pointsToRedeem: toBigIntMinor(body["pointsToRedeem"] ?? "0"),
+              currencyCode:
+                typeof body["currencyCode"] === "string" ? body["currencyCode"] : undefined,
+              minorUnitsPerPoint:
+                typeof body["minorUnitsPerPoint"] === "number"
+                  ? body["minorUnitsPerPoint"]
+                  : undefined,
+              idempotencyKey: String(body["idempotencyKey"] ?? `redeem_${Date.now()}`),
+            });
+            return jsonResponse({ ok: true, data: res });
+          } catch (err) {
+            if (err instanceof FxCarrierLoyaltyError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "fulfillments.listTrackingEvents": {
+          const events = await rpcClient.fulfillments.listTrackingEvents({
+            orderId: typeof body["orderId"] === "string" ? body["orderId"] : undefined,
+            fulfillmentId:
+              typeof body["fulfillmentId"] === "string" ? body["fulfillmentId"] : undefined,
+            trackingNumber:
+              typeof body["trackingNumber"] === "string" ? body["trackingNumber"] : undefined,
+            limit: typeof body["limit"] === "number" ? body["limit"] : 50,
+          });
+          return jsonResponse({ ok: true, data: events });
+        }
         case "discounts.toggleVoucher": {
           try {
             const voucher = await rpcClient.discounts.toggleVoucher(String(body["code"] ?? ""));
@@ -3835,6 +4045,9 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     shippingTaxService,
     notificationService,
     growthService,
+    fxService,
+    carrierTrackingService,
+    loyaltyService,
     objectStorage,
     paymentIntentService,
     orderEditWorkflow,
