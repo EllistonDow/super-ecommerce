@@ -12,8 +12,12 @@ import {
   OfflinePgPool,
   PgPool,
   PgWireClient,
+  queryCatalogMultilingualPg,
+  resolveLocaleFallbackChain,
   runMigrations,
   serializeWithBigInt,
+  tokenizeMultilingual,
+  upsertCatalogProjection,
   validateDynamicAttributes,
 } from "./index.ts";
 import type { AttributeDefinition, CatalogChannelProjectionRecord, ChannelRecord } from "./index.ts";
@@ -535,7 +539,7 @@ describe("@super-ecommerce/db", () => {
     const pg = new OfflinePgPool();
     try {
       const firstRun = await runMigrations(pg);
-      assert.deepEqual(firstRun.appliedVersions, ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013"]);
+      assert.deepEqual(firstRun.appliedVersions, ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014"]);
 
       const secondRun = await runMigrations(pg);
       assert.deepEqual(secondRun.appliedVersions, []);
@@ -678,6 +682,153 @@ describe("@super-ecommerce/db", () => {
       assert.equal(deserializeWithBigInt(castRes.rows[0]!.b!), false);
       assert.equal(deserializeWithBigInt(castRes.rows[0]!.n!), null);
       assert.equal(castRes.rows[0]!.sql_null, null);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("queries PostgreSQL multilingual catalog projections across CJK (Chinese/Japanese), European diacritics, categories, sorting, and locale fallback", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      // 1. Tokenizer & BCP-47 fallback verification
+      const zhTokens = tokenizeMultilingual("静音机械键盘");
+      assert.ok(zhTokens.includes("机械"));
+      assert.ok(zhTokens.includes("键盘"));
+      const deTokens = tokenizeMultilingual("Über Präzision Tastatur");
+      assert.ok(deTokens.includes("uber"));
+      assert.ok(deTokens.includes("prazision"));
+      assert.deepEqual(resolveLocaleFallbackChain("zh_cn", "en-US"), ["zh-CN", "zh", "en-US", "en"]);
+
+      // 2. Persist multilingual catalog projections
+      const prodA: CatalogChannelProjectionRecord = {
+        channelSlug: "global-b2c",
+        productId: "30000000-0000-4000-8000-000000000001",
+        productSlug: "kronos-field-75",
+        productName: "Kronos Field 75 Keyboard",
+        currencyCode: "USD",
+        minEffectivePrice: 28_000n,
+        maxEffectivePrice: 28_000n,
+        isInStock: true,
+        totalAvailableQty: 12,
+        mergedAttributes: { color: ["obsidian"] },
+        categorySlugs: ["keyboards"],
+        collectionSlugs: ["spring-drop"],
+        translations: {
+          "zh-CN": {
+            productName: "克罗诺斯 75 静音机械键盘",
+            variants: { "KR-KB75-TI": "钛金黑曜石" },
+          },
+          "ja-JP": {
+            productName: "クロノス 75 静音メカニカルキーボード",
+          },
+          "de-DE": {
+            productName: "Kronos Field 75 Mechanische Tastatur",
+          },
+        },
+        variantsSnapshot: [
+          {
+            variantId: "30000000-0000-4000-8000-000000000011",
+            sku: "KR-KB75-TI",
+            name: "Titanium Obsidian",
+            effectivePrice: 28_000n,
+            availableQuantity: 12,
+            isInStock: true,
+            attributes: { color: "obsidian" },
+          },
+        ],
+      };
+
+      const prodB: CatalogChannelProjectionRecord = {
+        channelSlug: "global-b2c",
+        productId: "30000000-0000-4000-8000-000000000002",
+        productSlug: "kronos-desk-mat",
+        productName: "Kronos Wool Desk Mat",
+        currencyCode: "USD",
+        minEffectivePrice: 4_500n,
+        maxEffectivePrice: 4_500n,
+        isInStock: true,
+        totalAvailableQty: 40,
+        mergedAttributes: { color: ["charcoal"] },
+        categorySlugs: ["accessories"],
+        collectionSlugs: ["spring-drop"],
+        translations: {
+          "zh-CN": { productName: "克罗诺斯 羊毛桌垫" },
+        },
+        variantsSnapshot: [
+          {
+            variantId: "30000000-0000-4000-8000-000000000022",
+            sku: "KR-MAT-CH",
+            name: "Charcoal",
+            effectivePrice: 4_500n,
+            availableQuantity: 40,
+            isInStock: true,
+            attributes: { color: "charcoal" },
+          },
+        ],
+      };
+
+      await upsertCatalogProjection(pg, prodA, "PIM");
+      await upsertCatalogProjection(pg, prodB, "PIM");
+
+      // Chinese CJK query recalls prodA and returns localized zh-CN title + variant name!
+      const zhSearch = await queryCatalogMultilingualPg(pg, {
+        channelSlug: "global-b2c",
+        locale: "zh-CN",
+        queryText: "机械键盘",
+      });
+      assert.equal(zhSearch.engine, "POSTGRESQL_MULTILINGUAL");
+      assert.equal(zhSearch.hits.length, 1);
+      assert.equal(zhSearch.hits[0]?.projection.productSlug, "kronos-field-75");
+      assert.equal(zhSearch.hits[0]?.projection.productName, "克罗诺斯 75 静音机械键盘");
+      assert.equal(zhSearch.hits[0]?.projection.variantsSnapshot[0]?.name, "钛金黑曜石");
+
+      // Japanese Katakana query recalls prodA and returns localized ja-JP title!
+      const jaSearch = await queryCatalogMultilingualPg(pg, {
+        channelSlug: "global-b2c",
+        locale: "ja-JP",
+        queryText: "キーボード",
+      });
+      assert.equal(jaSearch.hits.length, 1);
+      assert.equal(jaSearch.hits[0]?.projection.productName, "クロノス 75 静音メカニカルキーボード");
+
+      // German query recalls prodA
+      const deSearch = await queryCatalogMultilingualPg(pg, {
+        channelSlug: "global-b2c",
+        locale: "de-DE",
+        queryText: "Tastatur",
+      });
+      assert.equal(deSearch.hits.length, 1);
+      assert.equal(deSearch.hits[0]?.projection.productName, "Kronos Field 75 Mechanische Tastatur");
+
+      // Exact SKU match ranks #1 with matchedBy === "EXACT_SKU"
+      const skuSearch = await queryCatalogMultilingualPg(pg, {
+        channelSlug: "global-b2c",
+        queryText: "KR-MAT-CH",
+      });
+      assert.equal(skuSearch.hits[0]?.matchedBy, "EXACT_SKU");
+      assert.equal(skuSearch.hits[0]?.projection.productSlug, "kronos-desk-mat");
+
+      // Collection filter + PRICE_ASC vs PRICE_DESC sorting
+      const asc = await queryCatalogMultilingualPg(pg, {
+        channelSlug: "global-b2c",
+        collectionSlug: "spring-drop",
+        sortBy: "PRICE_ASC",
+      });
+      assert.deepEqual(
+        asc.hits.map((h) => h.projection.productSlug),
+        ["kronos-desk-mat", "kronos-field-75"]
+      );
+
+      const desc = await queryCatalogMultilingualPg(pg, {
+        channelSlug: "global-b2c",
+        collectionSlug: "spring-drop",
+        sortBy: "PRICE_DESC",
+      });
+      assert.deepEqual(
+        desc.hits.map((h) => h.projection.productSlug),
+        ["kronos-field-75", "kronos-desk-mat"]
+      );
     } finally {
       await pg.close();
     }

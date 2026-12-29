@@ -2077,3 +2077,292 @@ it("wires multi-channel checkout, shipping address, readable orderNumber, active
     await pg.close();
   }
 });
+
+it("supports global multi-site i18n, taxonomy/collections, CJK PostgreSQL search, locale-prefixed storefront routes, and hreflang sitemap", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const adminSecret = "isolated-admin-session-secret-for-tests-only";
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: { adminSessionSecret: adminSecret },
+    });
+    await gateway.ready();
+
+    // Provision super admin for taxonomy & i18n writes
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "CATALOG_ADMIN",
+      displayName: "Catalog Admin",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    await adminAuth.createAdminUser({
+      email: "catalog-admin@example.test",
+      displayName: "Catalog Admin",
+      passwordPlain: "StrongCatalogPass1!",
+      roleSlug: "CATALOG_ADMIN",
+    });
+    const loginRes = await gateway.fetch(
+      post("/api/admin/login", { email: "catalog-admin@example.test", password: "StrongCatalogPass1!" })
+    );
+    assert.equal(loginRes.status, 200);
+    const adminToken = ((await loginRes.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const adminHeaders = { authorization: `Bearer ${adminToken}` };
+
+    // Seed US & EU channels + product + projection
+    const usId = "40000000-0000-4000-8000-000000000001";
+    const euId = "40000000-0000-4000-8000-000000000002";
+    const typeId = "40000000-0000-4000-8000-000000000003";
+    const prodId = "40000000-0000-4000-8000-000000000004";
+    const varId = "40000000-0000-4000-8000-000000000005";
+
+    await pg.query(
+      `INSERT INTO channels (id, slug, name, currency_code, default_country, tax_inclusion_mode)
+       VALUES ($1, 'us-retail', 'US Retail', 'USD', 'US', 'TAX_EXCLUSIVE')`,
+      [usId]
+    );
+    await pg.query(
+      `INSERT INTO channels (id, slug, name, currency_code, default_country, tax_inclusion_mode)
+       VALUES ($1, 'eu-flagship', 'EU Flagship', 'EUR', 'DE', 'TAX_INCLUSIVE')`,
+      [euId]
+    );
+    await pg.query(`INSERT INTO product_types (id, slug, name) VALUES ($1, 'peripherals', 'Peripherals')`, [typeId]);
+    await pg.query(
+      `INSERT INTO products (id, product_type_id, slug, name) VALUES ($1, $2, 'kronos-pro-75', 'Kronos Pro 75')`,
+      [prodId, typeId]
+    );
+    await pg.query(
+      `INSERT INTO product_variants (id, product_id, sku, name) VALUES ($1, $2, 'KR-PRO75-BLK', 'Matte Black')`,
+      [varId, prodId]
+    );
+    await pg.query(
+      `INSERT INTO catalog_channel_projections (
+         channel_slug, product_id, product_slug, product_name, currency_code,
+         min_effective_price, max_effective_price, is_in_stock, total_available_qty,
+         merged_attributes, variants_snapshot
+       ) VALUES (
+         'us-retail', $1::uuid, 'kronos-pro-75', 'Kronos Pro 75', 'USD',
+         19900, 19900, true, 15, '{}'::jsonb, $2::jsonb
+       )`,
+      [
+        prodId,
+        JSON.stringify([
+          {
+            variantId: varId,
+            sku: "KR-PRO75-BLK",
+            name: "Matte Black",
+            effectivePrice: "19900",
+            availableQuantity: 15,
+            isInStock: true,
+            attributes: {},
+          },
+        ]),
+      ]
+    );
+
+    // 1. Configure multi-site locales & primary host via Admin RPC
+    const usCfgRes = await gateway.fetch(
+      post(
+        "/rpc/sites.updateChannelConfig",
+        {
+          slug: "us-retail",
+          defaultLocale: "en-US",
+          supportedLocales: ["en-US", "zh-CN", "ja-JP"],
+          primaryHost: "us.brand.test",
+          freeShippingThresholdMinor: "10000",
+        },
+        adminHeaders
+      )
+    );
+    assert.equal(usCfgRes.status, 200);
+
+    const euCfgRes = await gateway.fetch(
+      post(
+        "/rpc/sites.updateChannelConfig",
+        {
+          slug: "eu-flagship",
+          defaultLocale: "de-DE",
+          supportedLocales: ["de-DE", "en-GB"],
+          primaryHost: "eu.brand.test",
+        },
+        adminHeaders
+      )
+    );
+    assert.equal(euCfgRes.status, 200);
+
+    // 2. Create hierarchical categories + merchandising collection + assign to product
+    const rootCatRes = await gateway.fetch(
+      post("/rpc/taxonomy.upsertCategory", { slug: "hardware", name: "Hardware", sortOrder: 1 }, adminHeaders)
+    );
+    assert.equal(rootCatRes.status, 200);
+    const rootCat = ((await rootCatRes.json()) as { data: { id: string } }).data;
+
+    const childCatRes = await gateway.fetch(
+      post(
+        "/rpc/taxonomy.upsertCategory",
+        { parentId: rootCat.id, slug: "mechanical-keyboards", name: "Mechanical Keyboards", sortOrder: 1 },
+        adminHeaders
+      )
+    );
+    assert.equal(childCatRes.status, 200);
+    const childCat = ((await childCatRes.json()) as { data: { id: string } }).data;
+
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/taxonomy.assignProductCategories",
+            { productId: prodId, categoryIds: [childCat.id] },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+
+    const colRes = await gateway.fetch(
+      post(
+        "/rpc/taxonomy.upsertCollection",
+        { slug: "bestsellers", name: "Bestsellers", channelSlugs: ["us-retail"] },
+        adminHeaders
+      )
+    );
+    assert.equal(colRes.status, 200);
+    const col = ((await colRes.json()) as { data: { id: string } }).data;
+
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/taxonomy.assignCollectionProducts",
+            { collectionId: col.id, items: [{ productId: prodId, pinnedRank: 1 }] },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+
+    // 3. Upsert Chinese (zh-CN) & Japanese (ja-JP) translations -> immediately updates search projections!
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/i18n.upsertTranslation",
+            {
+              entityType: "CATEGORY",
+              entityId: childCat.id,
+              locale: "zh-CN",
+              fields: { name: "机械键盘专区" },
+            },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/i18n.upsertTranslation",
+            {
+              entityType: "PRODUCT",
+              entityId: prodId,
+              locale: "zh-CN",
+              fields: { name: "克罗诺斯 Pro 75 客制化机械键盘" },
+            },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/i18n.upsertTranslation",
+            {
+              entityType: "VARIANT",
+              entityId: "KR-PRO75-BLK",
+              locale: "zh-CN",
+              fields: { name: "哑光曜石黑" },
+            },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+
+    // 4. Public category tree returns localized Chinese category name
+    const treeRes = await gateway.fetch(
+      post("/rpc/taxonomy.getCategoryTree", { locale: "zh-CN" })
+    );
+    assert.equal(treeRes.status, 200);
+    const tree = ((await treeRes.json()) as {
+      data: { slug: string; children: { slug: string; name: string }[] }[];
+    }).data;
+    assert.equal(tree[0]?.slug, "hardware");
+    assert.equal(tree[0]?.children[0]?.name, "机械键盘专区");
+
+    // 5. Public multilingual PG search recalls Chinese query + filters by category & collection
+    const zhSearchRes = await gateway.fetch(
+      post("/rpc/catalog.multilingualSearch", {
+        channelSlug: "us-retail",
+        locale: "zh-CN",
+        queryText: "客制化机械键盘",
+        categorySlug: "mechanical-keyboards",
+        collectionSlug: "bestsellers",
+      })
+    );
+    assert.equal(zhSearchRes.status, 200);
+    const zhSearchData = ((await zhSearchRes.json()) as {
+      data: {
+        engine: string;
+        totalCount: number;
+        hits: { projection: { productName: string; variantsSnapshot: { name: string }[] } }[];
+      };
+    }).data;
+    assert.equal(zhSearchData.engine, "POSTGRESQL_MULTILINGUAL");
+    assert.equal(zhSearchData.totalCount, 1);
+    assert.equal(zhSearchData.hits[0]?.projection.productName, "克罗诺斯 Pro 75 客制化机械键盘");
+    assert.equal(zhSearchData.hits[0]?.projection.variantsSnapshot[0]?.name, "哑光曜石黑");
+
+    // 6. Multi-site host + locale resolution via public sites.resolve
+    const siteRes = await gateway.fetch(
+      post("/rpc/sites.resolve", {
+        host: "eu.brand.test:443",
+        pathname: "/en-GB/products/kronos-pro-75",
+      })
+    );
+    assert.equal(siteRes.status, 200);
+    const siteData = ((await siteRes.json()) as {
+      data: { channel: { slug: string }; resolvedLocale: string; strippedPath: string };
+    }).data;
+    assert.equal(siteData.channel.slug, "eu-flagship");
+    assert.equal(siteData.resolvedLocale, "en-GB");
+    assert.equal(siteData.strippedPath, "/products/kronos-pro-75");
+
+    // 7. Localized storefront route GET /zh-CN/products/kronos-pro-75 & multi-locale sitemap.xml
+    const localizedPdp = await gateway.fetch(
+      new Request("http://us.brand.test/zh-CN/products/kronos-pro-75")
+    );
+    assert.equal(localizedPdp.status, 200);
+    assert.equal(localizedPdp.headers.get("content-language"), "zh-CN");
+    const pdpHtml = await localizedPdp.text();
+    assert.match(pdpHtml, /<html lang="zh-CN">/);
+    assert.match(pdpHtml, /克罗诺斯 Pro 75 客制化机械键盘/);
+    assert.match(pdpHtml, /hreflang="zh-CN"/);
+    assert.match(pdpHtml, /hreflang="ja-JP"/);
+
+    const sitemapRes = await gateway.fetch(new Request("http://us.brand.test/sitemap.xml"));
+    assert.equal(sitemapRes.status, 200);
+    const sitemapXml = await sitemapRes.text();
+    assert.match(sitemapXml, /xmlns:xhtml="http:\/\/www\.w3\.org\/1999\/xhtml"/);
+    assert.match(sitemapXml, /hreflang="zh-CN"/);
+    assert.match(sitemapXml, /\/zh-CN\/products\/kronos-pro-75/);
+  } finally {
+    await pg.close();
+  }
+});

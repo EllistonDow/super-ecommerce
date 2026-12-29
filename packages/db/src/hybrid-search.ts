@@ -7,6 +7,7 @@
  */
 
 import type { CatalogChannelProjectionRecord } from "./schema-types.ts";
+import { tokenizeMultilingual } from "./multilingual-search.ts";
 
 export interface HybridSearchQueryInput {
   readonly channelSlug: string;
@@ -89,15 +90,7 @@ const TRIGRAM_OFFSET = 32;
 const TRIGRAM_DIMS = VECTOR_DIMENSIONS - TRIGRAM_OFFSET;
 
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, " ")
-    .split(/\s+/)
-    .flatMap((tok) => {
-      if (!tok) return [];
-      const parts = tok.split("-").filter(Boolean);
-      return parts.length > 1 ? [tok, ...parts] : [tok];
-    });
+  return tokenizeMultilingual(text);
 }
 
 function fnv1a32(str: string): number {
@@ -211,11 +204,35 @@ function buildProjectionSearchDocument(proj: CatalogChannelProjectionRecord): {
     }
   }
 
+  const translationTexts: string[] = [];
+  if (proj.translations) {
+    for (const locFields of Object.values(proj.translations)) {
+      if (locFields.productName) {
+        const toks = tokenize(locFields.productName);
+        weightedTokens.push(...toks, ...toks, ...toks);
+        translationTexts.push(locFields.productName);
+      }
+      if (locFields.description) {
+        weightedTokens.push(...tokenize(locFields.description));
+        translationTexts.push(locFields.description);
+      }
+      if (locFields.variants) {
+        for (const vName of Object.values(locFields.variants)) {
+          if (vName) {
+            weightedTokens.push(...tokenize(vName));
+            translationTexts.push(vName);
+          }
+        }
+      }
+    }
+  }
+
   const rawSearchText = [
     proj.productName,
     proj.productSlug,
     ...variantTexts,
     ...attrTexts,
+    ...translationTexts,
   ].join(" ");
 
   return { weightedTokens, rawSearchText };

@@ -9,3 +9,4 @@ export * from "./offline-pg.ts";
 export * from "./pg-container-bootstrap.ts";
 export * from "./saleor-live-projector.ts";
 export * from "./hybrid-search.ts";
+export * from "./multilingual-search.ts";

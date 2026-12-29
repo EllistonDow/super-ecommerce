@@ -18,6 +18,13 @@ export interface ChannelRecord {
   readonly name: string;
   readonly currencyCode: string;
   readonly defaultCountry: string;
+  readonly defaultLocale?: string;
+  readonly supportedLocales?: readonly string[];
+  readonly primaryHost?: string;
+  readonly checkoutEnabled?: boolean;
+  readonly defaultTaxRateBps?: number;
+  readonly defaultShippingMinor?: MinorUnits;
+  readonly freeShippingThresholdMinor?: MinorUnits;
   readonly taxInclusionMode: TaxInclusionMode;
   readonly stockAvailabilityMode: StockAvailabilityMode;
   readonly allocationStrategy: AllocationStrategy;
@@ -99,6 +106,14 @@ export interface VariantProjectionSnapshot {
   readonly attributes: DynamicAttributesMap;
 }
 
+export interface LocalizedCatalogFields {
+  readonly productName?: string;
+  readonly description?: string;
+  readonly metaTitle?: string;
+  readonly metaDescription?: string;
+  readonly variants?: Readonly<Record<string, string>>;
+}
+
 export interface CatalogChannelProjectionRecord {
   readonly channelSlug: string;
   readonly productId: string;
@@ -111,4 +126,10 @@ export interface CatalogChannelProjectionRecord {
   readonly totalAvailableQty: number;
   readonly mergedAttributes: Readonly<Record<string, readonly (string | number | boolean)[]>>;
   readonly variantsSnapshot: readonly VariantProjectionSnapshot[];
+  readonly translations?: Readonly<Record<string, LocalizedCatalogFields>>;
+  readonly categorySlugs?: readonly string[];
+  readonly collectionSlugs?: readonly string[];
+  readonly primaryMediaUrl?: string;
+  readonly mediaGallery?: readonly string[];
+  readonly resolvedLocale?: string;
 }

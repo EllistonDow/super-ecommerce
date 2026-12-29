@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { OfflinePgPool } from "@super-ecommerce/db";
 import {
   parseCookieHeader,
+  parseLocalePrefixFromPathname,
   PgAdminAuthRbacService,
   SEEDED_ADMIN_ACCOUNTS,
   type AdminPermission,
@@ -75,7 +76,17 @@ function equalToken(expected: string, presented: string | undefined): boolean {
   return timingSafeEqual(digest(expected), digest(presented));
 }
 
-const PUBLIC_RPC = new Set(["catalog.search", "catalog.hybridSearch", "channels.list", "pricing.calculate"]);
+const PUBLIC_RPC = new Set([
+  "catalog.search",
+  "catalog.multilingualSearch",
+  "catalog.hybridSearch",
+  "channels.list",
+  "pricing.calculate",
+  "taxonomy.listCategories",
+  "taxonomy.getCategoryTree",
+  "taxonomy.listCollections",
+  "sites.resolve",
+]);
 const CUSTOMER_RPC = new Set([
   "customers.register", "customers.login", "customers.me",
   "customers.requestPasswordReset", "customers.confirmPasswordReset",
@@ -129,6 +140,13 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["discounts.upsertVoucher", "msi:route_and_sync"],
   ["discounts.toggleVoucher", "msi:route_and_sync"],
   ["discounts.upsertPromotion", "msi:route_and_sync"],
+  ["taxonomy.upsertCategory", "configurator:deploy_dag"],
+  ["taxonomy.assignProductCategories", "configurator:deploy_dag"],
+  ["taxonomy.upsertCollection", "configurator:deploy_dag"],
+  ["taxonomy.assignCollectionProducts", "configurator:deploy_dag"],
+  ["i18n.upsertTranslation", "configurator:deploy_dag"],
+  ["i18n.listTranslations", "cockpit:read"],
+  ["sites.updateChannelConfig", "configurator:deploy_dag"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";
@@ -564,12 +582,15 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     const { pathname } = new URL(request.url);
     if (request.method === "OPTIONS") return core.fetch(request);
     if (pathname === ADMIN_LOGIN_PATH && (request.method === "GET" || request.method === "POST")) return login(request);
+    const localeRoute = parseLocalePrefixFromPathname(pathname);
     if (
       request.method === "GET" &&
       (pathname === "/" ||
         pathname === "/robots.txt" ||
         pathname === "/sitemap.xml" ||
-        pathname.startsWith("/products/"))
+        pathname.startsWith("/products/") ||
+        localeRoute.strippedPath === "/" ||
+        localeRoute.strippedPath.startsWith("/products/"))
     ) {
       return noStore(await core.fetch(request));
     }

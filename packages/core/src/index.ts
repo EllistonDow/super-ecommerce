@@ -18,5 +18,6 @@ export * from "./stripe-payment-intent.ts";
 export * from "./order-editing-workflow.ts";
 export * from "./discounts-vouchers.ts";
 export * from "./customer-self-service.ts";
+export * from "./catalog-taxonomy-i18n.ts";
 export * from "./ports.ts";
 

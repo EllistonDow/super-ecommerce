@@ -43,6 +43,9 @@ export interface ProductionStorefrontRenderInput {
   readonly projections: readonly CatalogChannelProjectionRecord[];
   readonly stripePublishableKey?: string;
   readonly initialProductSlug?: string;
+  readonly activeLocale?: string;
+  readonly supportedLocales?: readonly string[];
+  readonly siteOrigin?: string;
 }
 
 function escapeXml(value: string): string {
@@ -70,17 +73,42 @@ export function renderProductionRobotsTxt(origin: string): string {
 
 export function renderProductionSitemapXml(
   origin: string,
-  productSlugs: readonly string[]
+  productSlugs: readonly string[],
+  locales?: readonly string[]
 ): string {
   const base = origin.replace(/\/+$/, "");
-  const urls = [
-    `${base}/`,
-    ...productSlugs.map((slug) => `${base}/products/${encodeURIComponent(slug)}`),
-  ];
-  const entries = urls
-    .map((loc) => `  <url><loc>${escapeXml(loc)}</loc></url>`)
-    .join("\n");
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
+  const uniqueLocales = locales
+    ? [...new Set(locales.map((l) => l.trim()).filter(Boolean))]
+    : [];
+
+  if (uniqueLocales.length <= 1) {
+    const urls = [
+      `${base}/`,
+      ...productSlugs.map((slug) => `${base}/products/${encodeURIComponent(slug)}`),
+    ];
+    const entries = urls
+      .map((loc) => `  <url><loc>${escapeXml(loc)}</loc></url>`)
+      .join("\n");
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
+  }
+
+  const paths = ["/", ...productSlugs.map((slug) => `/products/${encodeURIComponent(slug)}`)];
+  const entries: string[] = [];
+  for (const path of paths) {
+    const suffix = path === "/" ? "/" : path;
+    const alternates = uniqueLocales
+      .map(
+        (loc) =>
+          `    <xhtml:link rel="alternate" hreflang="${escapeXml(loc)}" href="${escapeXml(`${base}/${encodeURIComponent(loc)}${suffix}`)}" />`
+      )
+      .join("\n");
+    for (const loc of uniqueLocales) {
+      entries.push(
+        `  <url>\n    <loc>${escapeXml(`${base}/${encodeURIComponent(loc)}${suffix}`)}</loc>\n${alternates}\n  </url>`
+      );
+    }
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${entries.join("\n")}\n</urlset>\n`;
 }
 
 const PRODUCTION_STOREFRONT_CSS = `
@@ -729,14 +757,33 @@ export function renderProductionStorefrontHtml(
   const stripeScriptTag = normalizedStripeKey
     ? `<script src="https://js.stripe.com/v3/" defer></script>`
     : "";
+  const htmlLang = input.activeLocale?.trim() || activeChannel.defaultLocale || "en";
+  const supportedLocales =
+    input.supportedLocales && input.supportedLocales.length > 0
+      ? input.supportedLocales
+      : (activeChannel.supportedLocales ?? []);
+  const siteBase = (input.siteOrigin ?? "").replace(/\/+$/, "");
+  const canonicalPath = focusedProduct
+    ? `/products/${encodeURIComponent(focusedProduct.productSlug)}`
+    : "/";
+  const hreflangTags =
+    supportedLocales.length > 1
+      ? supportedLocales
+          .map((loc) => {
+            const href = `${siteBase}/${encodeURIComponent(loc)}${canonicalPath}`;
+            return `<link rel="alternate" hreflang="${escapeHtml(loc)}" href="${escapeHtml(href)}" />`;
+          })
+          .join("\n  ")
+      : "";
 
   return `<!doctype html>
-<html lang="en">
+<html lang="${escapeHtml(htmlLang)}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(pageTitle)}</title>
   <meta name="description" content="${escapeHtml(pageDescription)}" />
+  ${hreflangTags}
   <style>${PRODUCTION_STOREFRONT_CSS}</style>
   ${stripeScriptTag}
 </head>

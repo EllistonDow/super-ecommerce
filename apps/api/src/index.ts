@@ -21,9 +21,13 @@ import {
   type CartCalculationInput,
 } from "@super-ecommerce/kernel";
 import {
+  localizeCatalogProjection,
   OfflinePgPool,
+  queryCatalogMultilingualPg,
   runMigrations,
   type CatalogChannelProjectionRecord,
+  type CatalogSortBy,
+  type MultilingualCatalogQuery,
   type PgPoolLike,
 } from "@super-ecommerce/db";
 import {
@@ -37,16 +41,20 @@ import {
   buildEditOrderWorkflow,
   buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
+  CatalogTaxonomyValidationError,
   CustomerSelfServiceError,
   InvalidOrderCursorError,
   listOrderEditsFromPg,
+  parseLocalePrefixFromPathname,
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
+  PgCatalogTaxonomyI18nService,
   PgCustomerAuthAndCartService,
   PgCustomerSelfService,
   PgCustomersService,
   type CustomerRmaRequestStatus,
   type CustomerRmaRequestType,
+  type TranslatableEntityType,
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgMsiInventoryService,
@@ -432,6 +440,8 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     outbox: outboxService,
   });
 
+  const taxonomyService = new PgCatalogTaxonomyI18nService(pgPool);
+
   let isReady = false;
   let readyPromise: Promise<void> | null = null;
   async function ensureReady(): Promise<void> {
@@ -465,15 +475,144 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
    */
   const rpcClient = {
     catalog: {
-      search: async (query: CatalogHybridSearchQuery) => {
-        if (!pgPim) return mcpServer.searchCatalogHybrid(query);
+      search: async (
+        query: CatalogHybridSearchQuery & {
+          readonly locale?: string;
+          readonly defaultLocale?: string;
+          readonly categorySlug?: string;
+          readonly collectionSlug?: string;
+          readonly minPriceAmount?: bigint;
+          readonly sortBy?: CatalogSortBy;
+          readonly offset?: number;
+        }
+      ) => {
         if (!isReady) await ensureReady();
+        const hasPgRows = await pgPool.query<{ product_id: string }>(
+          `SELECT product_id::text AS product_id FROM catalog_channel_projections WHERE channel_slug = $1 LIMIT 1`,
+          [query.channelSlug]
+        );
+        if (hasPgRows.rows.length > 0) {
+          const pgResult = await queryCatalogMultilingualPg(pgPool, {
+            channelSlug: query.channelSlug,
+            locale: query.locale,
+            defaultLocale: query.defaultLocale,
+            queryText: query.queryText,
+            categorySlug: query.categorySlug,
+            collectionSlug: query.collectionSlug,
+            inStockOnly: query.inStockOnly,
+            minPriceAmount: query.minPriceAmount,
+            maxPriceAmount: query.maxPriceAmount,
+            attributeFilters: query.attributeFilters,
+            sortBy: query.sortBy,
+            limit: query.limit,
+            offset: query.offset,
+          });
+          return pgResult.hits.map((hit) => hit.projection);
+        }
+        if (!pgPim) {
+          const items = mcpServer.searchCatalogHybrid(query);
+          return query.locale
+            ? items.map((p) => localizeCatalogProjection(p, query.locale, query.defaultLocale))
+            : items;
+        }
         const report = await mcpServer.searchPublishedCatalog(query);
-        return report.hits.map((hit) => hit.projection);
+        return report.hits.map((hit) =>
+          query.locale
+            ? localizeCatalogProjection(hit.projection, query.locale, query.defaultLocale)
+            : hit.projection
+        );
       },
-      hybridSearch: async (query: CatalogHybridSearchQuery) => {
+      multilingualSearch: async (query: MultilingualCatalogQuery) => {
+        if (!isReady) await ensureReady();
+        return queryCatalogMultilingualPg(pgPool, query);
+      },
+      hybridSearch: async (
+        query: CatalogHybridSearchQuery & {
+          readonly locale?: string;
+          readonly defaultLocale?: string;
+        }
+      ) => {
         if (pgPim && !isReady) await ensureReady();
-        return mcpServer.searchPublishedCatalog(query);
+        const report = await mcpServer.searchPublishedCatalog(query);
+        if (!query.locale) return report;
+        return {
+          ...report,
+          hits: report.hits.map((hit) => ({
+            ...hit,
+            projection: localizeCatalogProjection(
+              hit.projection,
+              query.locale,
+              query.defaultLocale
+            ),
+          })),
+        };
+      },
+    },
+    taxonomy: {
+      upsertCategory: async (
+        input: Parameters<typeof taxonomyService.upsertCategory>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.upsertCategory(input);
+      },
+      listCategories: async (
+        options?: Parameters<typeof taxonomyService.listCategories>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.listCategories(options);
+      },
+      getCategoryTree: async (
+        options?: Parameters<typeof taxonomyService.getCategoryTree>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.getCategoryTree(options);
+      },
+      assignProductCategories: async (productId: string, categoryIds: readonly string[]) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.assignProductCategories(productId, categoryIds);
+      },
+      upsertCollection: async (
+        input: Parameters<typeof taxonomyService.upsertCollection>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.upsertCollection(input);
+      },
+      listCollections: async (
+        options?: Parameters<typeof taxonomyService.listCollections>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.listCollections(options);
+      },
+      assignCollectionProducts: async (
+        collectionId: string,
+        items: readonly { readonly productId: string; readonly pinnedRank?: number }[]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.assignCollectionProducts(collectionId, items);
+      },
+    },
+    i18n: {
+      upsertTranslation: async (
+        input: Parameters<typeof taxonomyService.upsertTranslation>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.upsertTranslation(input);
+      },
+      listTranslations: async (entityType: TranslatableEntityType, entityId: string) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.listTranslations(entityType, entityId);
+      },
+    },
+    sites: {
+      resolve: async (input: Parameters<typeof taxonomyService.resolveSiteContext>[0]) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.resolveSiteContext(input);
+      },
+      updateChannelConfig: async (
+        input: Parameters<typeof taxonomyService.updateChannelSiteConfig>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return taxonomyService.updateChannelSiteConfig(input);
       },
     },
     orders: {
@@ -1045,13 +1184,19 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           },
         });
       }
-      const activeChannels = await rpcClient.channels.list(false);
+      const activeChannels = await taxonomyService.listSiteChannels(false);
       const slugs = new Set<string>();
+      const allLocales = new Set<string>();
       for (const ch of activeChannels) {
+        for (const loc of ch.supportedLocales ?? []) allLocales.add(loc);
         const items = await rpcClient.catalog.search({ channelSlug: ch.slug });
         for (const item of items) slugs.add(item.productSlug);
       }
-      const xml = renderProductionSitemapXml(url.origin, [...slugs].sort());
+      const xml = renderProductionSitemapXml(
+        url.origin,
+        [...slugs].sort(),
+        allLocales.size > 1 ? [...allLocales] : undefined
+      );
       sitemapCache = { origin: url.origin, xml, expiresAtMs: nowMs + SITEMAP_CACHE_TTL_MS };
       return new Response(xml, {
         status: 200,
@@ -1062,12 +1207,16 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       });
     }
 
-    if (req.method === "GET" && (url.pathname === "/" || url.pathname.startsWith("/products/"))) {
+    const localePath = parseLocalePrefixFromPathname(url.pathname);
+    if (
+      req.method === "GET" &&
+      (localePath.strippedPath === "/" || localePath.strippedPath.startsWith("/products/"))
+    ) {
       let productSlug: string | undefined;
-      if (url.pathname.startsWith("/products/")) {
+      if (localePath.strippedPath.startsWith("/products/")) {
         try {
           productSlug = decodeURIComponent(
-            url.pathname.slice("/products/".length).replace(/\/+$/, "")
+            localePath.strippedPath.slice("/products/".length).replace(/\/+$/, "")
           );
         } catch {
           return new Response("Invalid product slug encoding", {
@@ -1076,25 +1225,19 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           });
         }
       }
-      const activeChannels = await rpcClient.channels.list(false);
-      const fallbackChannel = {
-        id: "ch-us-retail",
-        slug: "us-retail",
-        name: "US Flagship",
-        currencyCode: "USD",
-        defaultCountry: "US",
-        taxInclusionMode: "TAX_EXCLUSIVE" as const,
-        stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES" as const,
-        allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK" as const,
-        reservationTtlSeconds: 900,
-        isActive: true,
-      };
-      const channels = activeChannels.length > 0 ? activeChannels : [fallbackChannel];
-      const requestedSlug = url.searchParams.get("channel") ?? channels[0]!.slug;
-      const activeChannel =
-        channels.find((c) => c.slug === requestedSlug) ?? channels[0]!;
+      if (!isReady) await ensureReady();
+      const siteContext = await taxonomyService.resolveSiteContext({
+        host: req.headers.get("host") ?? url.host,
+        pathname: url.pathname,
+        channelSlug: url.searchParams.get("channel") ?? undefined,
+        locale: url.searchParams.get("locale") ?? undefined,
+        acceptLanguage: req.headers.get("accept-language"),
+      });
+      const activeChannel = siteContext.channel;
       const catalogProjections = await rpcClient.catalog.search({
         channelSlug: activeChannel.slug,
+        locale: siteContext.resolvedLocale,
+        defaultLocale: activeChannel.defaultLocale,
       });
       if (productSlug && !catalogProjections.some((p) => p.productSlug === productSlug)) {
         return new Response("Product not found", {
@@ -1104,9 +1247,12 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       }
       const html = renderProductionStorefrontHtml({
         activeChannel,
-        channels,
+        channels: siteContext.channels,
         projections: catalogProjections,
         initialProductSlug: productSlug,
+        activeLocale: siteContext.resolvedLocale,
+        supportedLocales: siteContext.supportedLocales,
+        siteOrigin: url.origin,
         stripePublishableKey:
           options.stripePublishableKey ?? process.env["STRIPE_PUBLISHABLE_KEY"],
       });
@@ -1114,6 +1260,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         status: 200,
         headers: {
           "content-type": "text/html; charset=utf-8",
+          "content-language": siteContext.resolvedLocale,
           "cache-control": "no-cache",
         },
       });
@@ -1359,14 +1506,52 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     ): Promise<Response> {
       switch (procedure) {
         case "catalog.search": {
-          const hits = await rpcClient.catalog.search(
-            body as unknown as CatalogHybridSearchQuery
-          );
+          const rawQ = body as Record<string, unknown>;
+          const hits = await rpcClient.catalog.search({
+            channelSlug: String(rawQ["channelSlug"] ?? "us-retail"),
+            locale: typeof rawQ["locale"] === "string" ? rawQ["locale"] : undefined,
+            defaultLocale: typeof rawQ["defaultLocale"] === "string" ? rawQ["defaultLocale"] : undefined,
+            queryText: typeof rawQ["queryText"] === "string" ? rawQ["queryText"] : undefined,
+            categorySlug: typeof rawQ["categorySlug"] === "string" ? rawQ["categorySlug"] : undefined,
+            collectionSlug: typeof rawQ["collectionSlug"] === "string" ? rawQ["collectionSlug"] : undefined,
+            inStockOnly: rawQ["inStockOnly"] === true,
+            minPriceAmount:
+              rawQ["minPriceAmount"] !== undefined ? toBigIntMinor(rawQ["minPriceAmount"]) : undefined,
+            maxPriceAmount:
+              rawQ["maxPriceAmount"] !== undefined ? toBigIntMinor(rawQ["maxPriceAmount"]) : undefined,
+            attributeFilters: rawQ["attributeFilters"] as Record<string, string | number | boolean> | undefined,
+            sortBy: typeof rawQ["sortBy"] === "string" ? (rawQ["sortBy"] as CatalogSortBy) : undefined,
+            limit: typeof rawQ["limit"] === "number" ? rawQ["limit"] : undefined,
+            offset: typeof rawQ["offset"] === "number" ? rawQ["offset"] : undefined,
+          });
           return jsonResponse({ ok: true, data: hits });
+        }
+        case "catalog.multilingualSearch": {
+          const rawQ = body as Record<string, unknown>;
+          const report = await rpcClient.catalog.multilingualSearch({
+            channelSlug: String(rawQ["channelSlug"] ?? "us-retail"),
+            locale: typeof rawQ["locale"] === "string" ? rawQ["locale"] : undefined,
+            defaultLocale: typeof rawQ["defaultLocale"] === "string" ? rawQ["defaultLocale"] : undefined,
+            queryText: typeof rawQ["queryText"] === "string" ? rawQ["queryText"] : undefined,
+            categorySlug: typeof rawQ["categorySlug"] === "string" ? rawQ["categorySlug"] : undefined,
+            collectionSlug: typeof rawQ["collectionSlug"] === "string" ? rawQ["collectionSlug"] : undefined,
+            inStockOnly: rawQ["inStockOnly"] === true,
+            minPriceAmount:
+              rawQ["minPriceAmount"] !== undefined ? toBigIntMinor(rawQ["minPriceAmount"]) : undefined,
+            maxPriceAmount:
+              rawQ["maxPriceAmount"] !== undefined ? toBigIntMinor(rawQ["maxPriceAmount"]) : undefined,
+            attributeFilters: rawQ["attributeFilters"] as Record<string, string | number | boolean> | undefined,
+            sortBy: typeof rawQ["sortBy"] === "string" ? (rawQ["sortBy"] as CatalogSortBy) : undefined,
+            limit: typeof rawQ["limit"] === "number" ? rawQ["limit"] : undefined,
+            offset: typeof rawQ["offset"] === "number" ? rawQ["offset"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: report });
         }
         case "catalog.hybridSearch": {
           const rawQ = body as unknown as CatalogHybridSearchQuery & {
             maxPriceAmount?: string | number | bigint;
+            locale?: string;
+            defaultLocale?: string;
           };
           const report = await rpcClient.catalog.hybridSearch({
             ...rawQ,
@@ -1376,6 +1561,164 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
                 : undefined,
           });
           return jsonResponse({ ok: true, data: report });
+        }
+        case "taxonomy.listCategories": {
+          const list = await rpcClient.taxonomy.listCategories({
+            locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+            defaultLocale: typeof body["defaultLocale"] === "string" ? body["defaultLocale"] : undefined,
+            activeOnly: body["activeOnly"] !== false,
+          });
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "taxonomy.getCategoryTree": {
+          const tree = await rpcClient.taxonomy.getCategoryTree({
+            locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+            defaultLocale: typeof body["defaultLocale"] === "string" ? body["defaultLocale"] : undefined,
+            activeOnly: body["activeOnly"] !== false,
+          });
+          return jsonResponse({ ok: true, data: tree });
+        }
+        case "taxonomy.upsertCategory": {
+          try {
+            const cat = await rpcClient.taxonomy.upsertCategory({
+              id: typeof body["id"] === "string" ? body["id"] : undefined,
+              parentId: typeof body["parentId"] === "string" ? body["parentId"] : null,
+              slug: String(body["slug"] ?? ""),
+              name: String(body["name"] ?? ""),
+              description: typeof body["description"] === "string" ? body["description"] : null,
+              sortOrder: typeof body["sortOrder"] === "number" ? body["sortOrder"] : 0,
+              isActive: typeof body["isActive"] === "boolean" ? body["isActive"] : true,
+            });
+            return jsonResponse({ ok: true, data: cat });
+          } catch (err) {
+            if (err instanceof CatalogTaxonomyValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "taxonomy.assignProductCategories": {
+          const productId = String(body["productId"] ?? "").trim();
+          const categoryIds = Array.isArray(body["categoryIds"])
+            ? (body["categoryIds"] as unknown[]).map((v) => String(v))
+            : [];
+          if (!productId) return jsonResponse({ ok: false, error: "productId is required" }, 400);
+          const assigned = await rpcClient.taxonomy.assignProductCategories(productId, categoryIds);
+          return jsonResponse({ ok: true, data: { productId, categoryIds: assigned } });
+        }
+        case "taxonomy.listCollections": {
+          const list = await rpcClient.taxonomy.listCollections({
+            channelSlug: typeof body["channelSlug"] === "string" ? body["channelSlug"] : undefined,
+            locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+            defaultLocale: typeof body["defaultLocale"] === "string" ? body["defaultLocale"] : undefined,
+            activeOnly: body["activeOnly"] !== false,
+          });
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "taxonomy.upsertCollection": {
+          try {
+            const col = await rpcClient.taxonomy.upsertCollection({
+              id: typeof body["id"] === "string" ? body["id"] : undefined,
+              slug: String(body["slug"] ?? ""),
+              name: String(body["name"] ?? ""),
+              description: typeof body["description"] === "string" ? body["description"] : null,
+              channelSlugs: Array.isArray(body["channelSlugs"])
+                ? (body["channelSlugs"] as unknown[]).map((v) => String(v))
+                : [],
+              startsAt: typeof body["startsAt"] === "string" ? body["startsAt"] : null,
+              endsAt: typeof body["endsAt"] === "string" ? body["endsAt"] : null,
+              isActive: typeof body["isActive"] === "boolean" ? body["isActive"] : true,
+            });
+            return jsonResponse({ ok: true, data: col });
+          } catch (err) {
+            if (err instanceof CatalogTaxonomyValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "taxonomy.assignCollectionProducts": {
+          const collectionId = String(body["collectionId"] ?? "").trim();
+          const items = Array.isArray(body["items"])
+            ? (body["items"] as { productId: string; pinnedRank?: number }[])
+            : [];
+          if (!collectionId) return jsonResponse({ ok: false, error: "collectionId is required" }, 400);
+          await rpcClient.taxonomy.assignCollectionProducts(collectionId, items);
+          return jsonResponse({ ok: true, data: { collectionId, count: items.length } });
+        }
+        case "i18n.upsertTranslation": {
+          try {
+            const saved = await rpcClient.i18n.upsertTranslation({
+              entityType: String(body["entityType"] ?? "") as TranslatableEntityType,
+              entityId: String(body["entityId"] ?? ""),
+              locale: String(body["locale"] ?? ""),
+              fields:
+                body["fields"] && typeof body["fields"] === "object"
+                  ? (body["fields"] as Record<string, unknown>)
+                  : {},
+            });
+            return jsonResponse({ ok: true, data: saved });
+          } catch (err) {
+            if (err instanceof CatalogTaxonomyValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "i18n.listTranslations": {
+          const list = await rpcClient.i18n.listTranslations(
+            String(body["entityType"] ?? "") as TranslatableEntityType,
+            String(body["entityId"] ?? "")
+          );
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "sites.resolve": {
+          const site = await rpcClient.sites.resolve({
+            host: typeof body["host"] === "string" ? body["host"] : undefined,
+            pathname: typeof body["pathname"] === "string" ? body["pathname"] : undefined,
+            channelSlug: typeof body["channelSlug"] === "string" ? body["channelSlug"] : undefined,
+            locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+            acceptLanguage:
+              typeof body["acceptLanguage"] === "string" ? body["acceptLanguage"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: site });
+        }
+        case "sites.updateChannelConfig": {
+          try {
+            const updated = await rpcClient.sites.updateChannelConfig({
+              slug: String(body["slug"] ?? ""),
+              defaultLocale: typeof body["defaultLocale"] === "string" ? body["defaultLocale"] : undefined,
+              supportedLocales: Array.isArray(body["supportedLocales"])
+                ? (body["supportedLocales"] as unknown[]).map((v) => String(v))
+                : undefined,
+              primaryHost:
+                body["primaryHost"] === null
+                  ? null
+                  : typeof body["primaryHost"] === "string"
+                    ? body["primaryHost"]
+                    : undefined,
+              checkoutEnabled:
+                typeof body["checkoutEnabled"] === "boolean" ? body["checkoutEnabled"] : undefined,
+              defaultTaxRateBps:
+                typeof body["defaultTaxRateBps"] === "number" ? body["defaultTaxRateBps"] : undefined,
+              defaultShippingMinor:
+                body["defaultShippingMinor"] !== undefined
+                  ? toBigIntMinor(body["defaultShippingMinor"])
+                  : undefined,
+              freeShippingThresholdMinor:
+                body["freeShippingThresholdMinor"] === null
+                  ? null
+                  : body["freeShippingThresholdMinor"] !== undefined
+                    ? toBigIntMinor(body["freeShippingThresholdMinor"])
+                    : undefined,
+            });
+            return jsonResponse({ ok: true, data: updated });
+          } catch (err) {
+            if (err instanceof CatalogTaxonomyValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
         }
         case "orders.list": {
           try {
@@ -2654,6 +2997,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     customerCartService,
     customersService,
     customerSelfService,
+    taxonomyService,
     paymentIntentService,
     orderEditWorkflow,
     workflowStore,
