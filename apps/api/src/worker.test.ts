@@ -210,6 +210,23 @@ describe("@super-ecommerce/api background maintenance daemon (worker.ts)", () =>
       });
       assert.equal(replay.id, deliveries[0]!.id);
       assert.equal(emailSender.sent.length, 3);
+
+      // Abandoned cart scanner discovers idle cart and delivers cart.abandoned.v1 email in the same cycle!
+      await pg.query(
+        `INSERT INTO carts (cart_id, channel_slug, currency_code, tax_mode, customer_id, status, updated_at)
+         VALUES ('cart_abandoned_worker_1', 'us-retail', 'USD', 'TAX_EXCLUSIVE', $1, 'ACTIVE', '2026-12-28T00:00:00.000Z'::timestamptz)`,
+        [cust.customerId]
+      );
+      await pg.query(
+        `INSERT INTO cart_lines (id, cart_id, line_id, variant_id, sku, title, quantity, base_unit_price)
+         VALUES ('cl_ab_1', 'cart_abandoned_worker_1', 'line_1', 'var_1', 'SKU-AB', 'Kronos Pad', 2, 4500)`
+      );
+      const abCycle = await daemon.runSingleCycle(Date.parse("2026-12-28T02:30:00.000Z"));
+      assert.equal(abCycle.abandonedCarts.wave1EnqueuedCount, 1);
+      assert.equal(abCycle.outbox.publishedCount, 1);
+      const abEmail = emailSender.sent.find((m) => m.templateId === "cart.abandoned.v1");
+      assert.equal(abEmail?.recipient, "member.notify@example.test");
+      assert.match(String(abEmail?.variables["actionUrl"]), /checkout\?cartId=cart_abandoned_worker_1/);
     } finally {
       await daemon.stop(true);
     }

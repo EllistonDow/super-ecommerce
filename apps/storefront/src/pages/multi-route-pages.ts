@@ -1,0 +1,505 @@
+/**
+ * Modular Multi-Route B2C Storefront SSR Pages (`apps/storefront/src/pages/multi-route-pages.ts`):
+ * 1. `renderStorefrontCategoryPageHtml`    -> `/:locale/c/:categorySlug`
+ * 2. `renderStorefrontSearchPageHtml`      -> `/:locale/search`
+ * 3. `renderStorefrontCheckoutPageHtml`    -> `/:locale/checkout` (Guest + Member 3-step checkout)
+ * 4. `renderStorefrontOrderLookupPageHtml` -> `/:locale/orders/lookup` (Signed guest lookup + Claim)
+ * 5. `renderStorefrontAccountPageHtml`     -> `/:locale/account` (Orders + Wishlist + GDPR export/anonymize)
+ */
+
+import type { CatalogChannelProjectionRecord, ChannelRecord } from "@super-ecommerce/db";
+import { escapeHtml } from "../pdp-checkout-rma.ts";
+import { formatBigIntMoney, getStorefrontMessages } from "../i18n/messages.ts";
+import { renderStorefrontShell, type StorefrontNavCategory } from "../components/shell.ts";
+
+export interface StorefrontBasePageInput {
+  readonly activeChannel: ChannelRecord;
+  readonly channels: readonly ChannelRecord[];
+  readonly activeLocale: string;
+  readonly supportedLocales: readonly string[];
+  readonly siteOrigin?: string;
+  readonly categories?: readonly StorefrontNavCategory[];
+  readonly freeShippingThresholdMinor?: bigint | null;
+}
+
+function renderProductCards(
+  products: readonly CatalogChannelProjectionRecord[],
+  locale: string,
+  channelSlug: string
+): string {
+  const t = getStorefrontMessages(locale);
+  if (products.length === 0) {
+    return `<div class="sf-card"><p>${escapeHtml(t.noResults)}</p></div>`;
+  }
+  return `<div class="sf-grid">${products
+    .map((p) => {
+      const firstVar = p.variantsSnapshot[0];
+      const pdpHref = `/${encodeURIComponent(locale)}/products/${encodeURIComponent(p.productSlug)}?channel=${encodeURIComponent(channelSlug)}`;
+      return `<article class="sf-card" data-product-slug="${escapeHtml(p.productSlug)}">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+          <h2 style="font-size:1.02rem;font-weight:700;margin:0;"><a href="${pdpHref}" style="color:inherit;text-decoration:none;">${escapeHtml(p.productName)}</a></h2>
+          <span class="mono-meta" style="font-weight:700;">${escapeHtml(formatBigIntMoney(p.minEffectivePrice, p.currencyCode))}</span>
+        </div>
+        <div class="mono-meta" style="font-size:0.76rem;color:var(--text-muted);">
+          SKU: ${escapeHtml(firstVar?.sku ?? p.productSlug.toUpperCase())}
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;padding-top:8px;">
+          <span class="sf-badge ${p.isInStock ? "" : "sf-badge-out"}">${p.isInStock ? `${p.totalAvailableQty} in stock` : escapeHtml(t.outOfStock)}</span>
+          <a class="btn-secondary" href="${pdpHref}" style="padding:6px 12px;font-size:0.8rem;">${escapeHtml(t.viewProduct)}</a>
+        </div>
+      </article>`;
+    })
+    .join("")}</div>`;
+}
+
+export function renderStorefrontCategoryPageHtml(
+  input: StorefrontBasePageInput & {
+    readonly categorySlug: string;
+    readonly categoryName: string;
+    readonly products: readonly CatalogChannelProjectionRecord[];
+    readonly sortBy?: string;
+    readonly inStockOnly?: boolean;
+  }
+): string {
+  const t = getStorefrontMessages(input.activeLocale);
+  const canonicalPath = `/c/${encodeURIComponent(input.categorySlug)}`;
+  const bodyHtml = `
+    <section class="sf-card" style="margin-bottom:20px;">
+      <h1 style="font-size:1.5rem;margin:0;">${escapeHtml(input.categoryName)}</h1>
+      <form method="get" action="/${encodeURIComponent(input.activeLocale)}${canonicalPath}" class="sf-form-grid" style="align-items:end;margin-top:10px;">
+        <input type="hidden" name="channel" value="${escapeHtml(input.activeChannel.slug)}" />
+        <div>
+          <label class="sf-label" for="cat-sort">${escapeHtml(t.sortLabel)}</label>
+          <select id="cat-sort" name="sort" class="sf-select">
+            <option value="RELEVANCE"${input.sortBy === "RELEVANCE" ? " selected" : ""}>${escapeHtml(t.sortRelevance)}</option>
+            <option value="PRICE_ASC"${input.sortBy === "PRICE_ASC" ? " selected" : ""}>${escapeHtml(t.sortPriceAsc)}</option>
+            <option value="PRICE_DESC"${input.sortBy === "PRICE_DESC" ? " selected" : ""}>${escapeHtml(t.sortPriceDesc)}</option>
+            <option value="NEWEST"${input.sortBy === "NEWEST" ? " selected" : ""}>${escapeHtml(t.sortNewest)}</option>
+          </select>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.86rem;padding-bottom:8px;">
+          <input type="checkbox" name="inStock" value="1"${input.inStockOnly ? " checked" : ""} />
+          ${escapeHtml(t.inStockOnly)}
+        </label>
+        <div>
+          <button type="submit" class="btn-primary">${escapeHtml(t.searchSubmit)}</button>
+        </div>
+      </form>
+    </section>
+    ${renderProductCards(input.products, input.activeLocale, input.activeChannel.slug)}
+  `;
+
+  return renderStorefrontShell({
+    title: input.categoryName,
+    description: `${input.categoryName} catalog on ${input.activeChannel.name}`,
+    activeChannel: input.activeChannel,
+    channels: input.channels,
+    activeLocale: input.activeLocale,
+    supportedLocales: input.supportedLocales,
+    siteOrigin: input.siteOrigin,
+    canonicalPath,
+    categories: input.categories,
+    freeShippingThresholdMinor: input.freeShippingThresholdMinor,
+    bodyHtml,
+  });
+}
+
+export function renderStorefrontSearchPageHtml(
+  input: StorefrontBasePageInput & {
+    readonly queryText: string;
+    readonly totalCount: number;
+    readonly products: readonly CatalogChannelProjectionRecord[];
+    readonly sortBy?: string;
+    readonly inStockOnly?: boolean;
+  }
+): string {
+  const t = getStorefrontMessages(input.activeLocale);
+  const bodyHtml = `
+    <section class="sf-card" style="margin-bottom:20px;">
+      <h1 style="font-size:1.45rem;margin:0;">${escapeHtml(t.navSearch)}${input.queryText ? `: "${escapeHtml(input.queryText)}"` : ""} (${input.totalCount})</h1>
+      <form method="get" action="/${encodeURIComponent(input.activeLocale)}/search" class="sf-form-grid" style="align-items:end;margin-top:10px;">
+        <input type="hidden" name="channel" value="${escapeHtml(input.activeChannel.slug)}" />
+        <div>
+          <label class="sf-label" for="sf-q">${escapeHtml(t.navSearch)}</label>
+          <input id="sf-q" name="q" class="sf-input" value="${escapeHtml(input.queryText)}" placeholder="${escapeHtml(t.searchPlaceholder)}" />
+        </div>
+        <div>
+          <label class="sf-label" for="sf-sort">${escapeHtml(t.sortLabel)}</label>
+          <select id="sf-sort" name="sort" class="sf-select">
+            <option value="RELEVANCE"${input.sortBy === "RELEVANCE" ? " selected" : ""}>${escapeHtml(t.sortRelevance)}</option>
+            <option value="PRICE_ASC"${input.sortBy === "PRICE_ASC" ? " selected" : ""}>${escapeHtml(t.sortPriceAsc)}</option>
+            <option value="PRICE_DESC"${input.sortBy === "PRICE_DESC" ? " selected" : ""}>${escapeHtml(t.sortPriceDesc)}</option>
+            <option value="NEWEST"${input.sortBy === "NEWEST" ? " selected" : ""}>${escapeHtml(t.sortNewest)}</option>
+          </select>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.86rem;padding-bottom:8px;">
+          <input type="checkbox" name="inStock" value="1"${input.inStockOnly ? " checked" : ""} />
+          ${escapeHtml(t.inStockOnly)}
+        </label>
+        <div>
+          <button type="submit" class="btn-primary">${escapeHtml(t.searchSubmit)}</button>
+        </div>
+      </form>
+    </section>
+    ${renderProductCards(input.products, input.activeLocale, input.activeChannel.slug)}
+  `;
+
+  return renderStorefrontShell({
+    title: input.queryText ? `${t.navSearch}: ${input.queryText}` : t.navSearch,
+    activeChannel: input.activeChannel,
+    channels: input.channels,
+    activeLocale: input.activeLocale,
+    supportedLocales: input.supportedLocales,
+    siteOrigin: input.siteOrigin,
+    canonicalPath: "/search",
+    categories: input.categories,
+    freeShippingThresholdMinor: input.freeShippingThresholdMinor,
+    bodyHtml,
+  });
+}
+
+export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput): string {
+  const t = getStorefrontMessages(input.activeLocale);
+  const bodyHtml = `
+    <h1 style="font-size:1.55rem;margin:0 0 18px;">${escapeHtml(t.checkoutTitle)}</h1>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:20px;">
+      <section class="sf-card" id="checkout-step-1">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.checkoutStepContact)}</h2>
+        <div class="sf-form-grid">
+          <div>
+            <label class="sf-label" for="co-email">${escapeHtml(t.guestEmailLabel)}</label>
+            <input id="co-email" class="sf-input" type="email" placeholder="shopper@example.com" required />
+          </div>
+          <div>
+            <label class="sf-label" for="co-name">Recipient Name</label>
+            <input id="co-name" class="sf-input" placeholder="Alex Mercer" required />
+          </div>
+          <div>
+            <label class="sf-label" for="co-line1">Address Line 1</label>
+            <input id="co-line1" class="sf-input" placeholder="548 Market St" required />
+          </div>
+          <div>
+            <label class="sf-label" for="co-city">City</label>
+            <input id="co-city" class="sf-input" placeholder="San Francisco" required />
+          </div>
+          <div>
+            <label class="sf-label" for="co-region">State / Region Code</label>
+            <input id="co-region" class="sf-input" placeholder="CA" />
+          </div>
+          <div>
+            <label class="sf-label" for="co-postal">Postal Code</label>
+            <input id="co-postal" class="sf-input" placeholder="94107" required />
+          </div>
+          <div>
+            <label class="sf-label" for="co-country">Country Code (ISO-2)</label>
+            <input id="co-country" class="sf-input" value="${escapeHtml(input.activeChannel.defaultCountry)}" required />
+          </div>
+        </div>
+      </section>
+
+      <section class="sf-card" id="checkout-step-2">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.checkoutStepShipping)}</h2>
+        <button id="co-quote-ship" type="button" class="btn-secondary">${escapeHtml(t.quoteShippingBtn)}</button>
+        <div id="co-shipping-options" class="mono-meta" style="font-size:0.82rem;"></div>
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <input id="co-voucher" class="sf-input" placeholder="WELCOME15" />
+          <button id="co-apply-voucher" type="button" class="btn-secondary">${escapeHtml(t.applyVoucherBtn)}</button>
+        </div>
+        <h2 style="font-size:1.05rem;margin:14px 0 0;">${escapeHtml(t.checkoutStepPayment)}</h2>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button id="co-prepare-btn" type="button" class="btn-primary">${escapeHtml(t.preparePaymentBtn)}</button>
+          <button id="co-complete-btn" type="button" class="btn-secondary" disabled>${escapeHtml(t.completeOrderBtn)}</button>
+        </div>
+        <div id="co-status" class="sf-status" role="status" style="display:none;"></div>
+      </section>
+    </div>
+  `;
+
+  const inlineScript = `
+(function() {
+  var channelSlug = ${JSON.stringify(input.activeChannel.slug)};
+  var currencyCode = ${JSON.stringify(input.activeChannel.currencyCode)};
+  var activeQuote = null;
+  var selectedShippingCode = "";
+  function headers() {
+    var h = { "content-type": "application/json" };
+    var tok = localStorage.getItem("super_customer_token");
+    var guest = localStorage.getItem("super_guest_token:" + channelSlug);
+    if (tok) h["authorization"] = "Bearer " + tok;
+    if (guest) h["x-super-guest-token"] = guest;
+    return h;
+  }
+  function showStatus(msg) {
+    var box = document.getElementById("co-status");
+    box.style.display = "block";
+    box.textContent = msg;
+  }
+  function readAddr() {
+    return {
+      recipientName: document.getElementById("co-name").value.trim(),
+      line1: document.getElementById("co-line1").value.trim(),
+      city: document.getElementById("co-city").value.trim(),
+      regionCode: document.getElementById("co-region").value.trim().toUpperCase(),
+      postalCode: document.getElementById("co-postal").value.trim(),
+      countryCode: document.getElementById("co-country").value.trim().toUpperCase()
+    };
+  }
+  document.getElementById("co-quote-ship").addEventListener("click", async function() {
+    var addr = readAddr();
+    var res = await fetch("/rpc/shipping.quoteRates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        channelSlug: channelSlug,
+        currencyCode: currencyCode,
+        destinationCountry: addr.countryCode,
+        destinationPostalCode: addr.postalCode,
+        totalWeightGrams: 500,
+        subtotalNetAmount: "5000"
+      })
+    });
+    var json = await res.json();
+    var opts = json.data || [];
+    var host = document.getElementById("co-shipping-options");
+    if (!opts.length) {
+      host.textContent = "Using channel default shipping policy.";
+      return;
+    }
+    selectedShippingCode = opts[0].code;
+    host.textContent = opts.map(function(o) {
+      return o.code + " (" + o.carrier + " " + o.serviceName + "): " + o.amountMinor + " " + currencyCode;
+    }).join(" | ");
+  });
+  document.getElementById("co-apply-voucher").addEventListener("click", async function() {
+    var cartId = localStorage.getItem("super_cart_id:" + channelSlug);
+    var code = document.getElementById("co-voucher").value.trim();
+    if (!cartId || !code) return showStatus("Open storefront to add items to your cart first.");
+    var res = await fetch("/rpc/carts.applyVoucher", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ cartId: cartId, voucherCode: code, guestEmail: document.getElementById("co-email").value.trim() })
+    });
+    var json = await res.json();
+    showStatus(json.ok ? "Voucher applied to cart." : (json.error || "Voucher rejected"));
+  });
+  document.getElementById("co-prepare-btn").addEventListener("click", async function() {
+    var cartId = localStorage.getItem("super_cart_id:" + channelSlug);
+    if (!cartId) return showStatus("No active cart found in this browser.");
+    var res = await fetch("/rpc/payments.createIntent", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        cartId: cartId,
+        idempotencyKey: "co_" + Date.now(),
+        guestEmail: document.getElementById("co-email").value.trim(),
+        shippingAddress: readAddr(),
+        shippingMethodCode: selectedShippingCode || undefined
+      })
+    });
+    var json = await res.json();
+    if (!json.ok) return showStatus(json.error || "Failed to prepare payment intent");
+    activeQuote = json.data;
+    document.getElementById("co-complete-btn").disabled = false;
+    showStatus("Payment prepared (" + activeQuote.checkoutId + ") for " + activeQuote.amount + " " + activeQuote.currencyCode);
+  });
+  document.getElementById("co-complete-btn").addEventListener("click", async function() {
+    if (!activeQuote) return;
+    var res = await fetch("/rpc/checkout.complete", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ checkoutId: activeQuote.checkoutId, paymentIntentId: activeQuote.paymentIntentId })
+    });
+    var json = await res.json();
+    if (!json.ok) return showStatus(json.error || "Checkout completion failed");
+    var ord = json.data;
+    showStatus("Order confirmed: " + (ord.orderNumber || ord.orderId) + (ord.guestOrderAccessToken ? " | Guest Access Token: " + ord.guestOrderAccessToken : ""));
+  });
+})();`;
+
+  return renderStorefrontShell({
+    title: t.checkoutTitle,
+    activeChannel: input.activeChannel,
+    channels: input.channels,
+    activeLocale: input.activeLocale,
+    supportedLocales: input.supportedLocales,
+    siteOrigin: input.siteOrigin,
+    canonicalPath: "/checkout",
+    categories: input.categories,
+    freeShippingThresholdMinor: input.freeShippingThresholdMinor,
+    bodyHtml,
+    inlineScript,
+  });
+}
+
+export function renderStorefrontOrderLookupPageHtml(
+  input: StorefrontBasePageInput & {
+    readonly initialOrderRef?: string;
+    readonly initialToken?: string;
+  }
+): string {
+  const t = getStorefrontMessages(input.activeLocale);
+  const bodyHtml = `
+    <h1 style="font-size:1.55rem;margin:0 0 18px;">${escapeHtml(t.lookupTitle)}</h1>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px;">
+      <section class="sf-card">
+        <form id="guest-lookup-form" class="sf-form-grid">
+          <div>
+            <label class="sf-label" for="gl-ref">Order Number or ID</label>
+            <input id="gl-ref" class="sf-input" value="${escapeHtml(input.initialOrderRef ?? "")}" placeholder="SE-US-20261229-ABCDEF" required />
+          </div>
+          <div>
+            <label class="sf-label" for="gl-email">Guest Email</label>
+            <input id="gl-email" class="sf-input" type="email" placeholder="shopper@example.com" required />
+          </div>
+          <div style="grid-column:1 / -1;">
+            <label class="sf-label" for="gl-token">Signed Access Token</label>
+            <input id="gl-token" class="sf-input" value="${escapeHtml(input.initialToken ?? "")}" required />
+          </div>
+          <div>
+            <button type="submit" class="btn-primary">${escapeHtml(t.lookupSubmit)}</button>
+          </div>
+        </form>
+        <pre id="gl-result" class="mono-meta" style="white-space:pre-wrap;font-size:0.8rem;"></pre>
+      </section>
+
+      <section class="sf-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.claimOrderTitle)}</h2>
+        <form id="guest-claim-form" class="sf-form-grid">
+          <div>
+            <label class="sf-label" for="gc-name">Full Name</label>
+            <input id="gc-name" class="sf-input" placeholder="Alex Mercer" />
+          </div>
+          <div>
+            <label class="sf-label" for="gc-pass">Password (8+ chars)</label>
+            <input id="gc-pass" class="sf-input" type="password" minlength="8" required />
+          </div>
+          <div style="grid-column:1 / -1;">
+            <button type="submit" class="btn-primary">${escapeHtml(t.claimOrderBtn)}</button>
+          </div>
+        </form>
+        <div id="gc-status" class="sf-status" role="status" style="display:none;"></div>
+      </section>
+    </div>
+  `;
+
+  const inlineScript = `
+(function() {
+  document.getElementById("guest-lookup-form").addEventListener("submit", async function(e) {
+    e.preventDefault();
+    var res = await fetch("/rpc/orders.lookupGuest", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        orderRef: document.getElementById("gl-ref").value.trim(),
+        email: document.getElementById("gl-email").value.trim(),
+        accessToken: document.getElementById("gl-token").value.trim()
+      })
+    });
+    var json = await res.json();
+    document.getElementById("gl-result").textContent = JSON.stringify(json, null, 2);
+  });
+  document.getElementById("guest-claim-form").addEventListener("submit", async function(e) {
+    e.preventDefault();
+    var res = await fetch("/rpc/customers.claimGuestOrder", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        orderRef: document.getElementById("gl-ref").value.trim(),
+        email: document.getElementById("gl-email").value.trim(),
+        accessToken: document.getElementById("gl-token").value.trim(),
+        fullName: document.getElementById("gc-name").value.trim(),
+        password: document.getElementById("gc-pass").value
+      })
+    });
+    var json = await res.json();
+    var status = document.getElementById("gc-status");
+    status.style.display = "block";
+    if (json.ok && json.data && json.data.sessionToken) {
+      localStorage.setItem("super_customer_token", json.data.sessionToken);
+      status.textContent = "Claimed " + json.data.claimedOrderCount + " order(s). Signed in as " + json.data.customer.email;
+    } else {
+      status.textContent = json.error || "Could not claim guest order";
+    }
+  });
+})();`;
+
+  return renderStorefrontShell({
+    title: t.lookupTitle,
+    activeChannel: input.activeChannel,
+    channels: input.channels,
+    activeLocale: input.activeLocale,
+    supportedLocales: input.supportedLocales,
+    siteOrigin: input.siteOrigin,
+    canonicalPath: "/orders/lookup",
+    categories: input.categories,
+    freeShippingThresholdMinor: input.freeShippingThresholdMinor,
+    bodyHtml,
+    inlineScript,
+  });
+}
+
+export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput): string {
+  const t = getStorefrontMessages(input.activeLocale);
+  const bodyHtml = `
+    <h1 style="font-size:1.55rem;margin:0 0 18px;">${escapeHtml(t.accountTitle)}</h1>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px;">
+      <section class="sf-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.wishlistTitle)}</h2>
+        <button id="acc-load-wishlist" type="button" class="btn-secondary">Load Wishlist &amp; Orders</button>
+        <pre id="acc-wishlist-out" class="mono-meta" style="white-space:pre-wrap;font-size:0.8rem;"></pre>
+      </section>
+      <section class="sf-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.gdprTitle)}</h2>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button id="gdpr-export-btn" type="button" class="btn-primary">${escapeHtml(t.gdprExportBtn)}</button>
+          <button id="gdpr-delete-btn" type="button" class="btn-secondary">${escapeHtml(t.gdprDeleteBtn)}</button>
+        </div>
+        <pre id="gdpr-output" class="mono-meta" style="white-space:pre-wrap;font-size:0.78rem;"></pre>
+      </section>
+    </div>
+  `;
+
+  const inlineScript = `
+(function() {
+  function authHeaders() {
+    var tok = localStorage.getItem("super_customer_token");
+    return tok ? { "content-type": "application/json", "authorization": "Bearer " + tok } : { "content-type": "application/json" };
+  }
+  document.getElementById("acc-load-wishlist").addEventListener("click", async function() {
+    var wlRes = await fetch("/rpc/wishlist.list", { method: "POST", headers: authHeaders(), body: "{}" });
+    var ordRes = await fetch("/rpc/customers.listOrders", { method: "POST", headers: authHeaders(), body: "{}" });
+    document.getElementById("acc-wishlist-out").textContent = JSON.stringify({
+      wishlist: await wlRes.json(),
+      orders: await ordRes.json()
+    }, null, 2);
+  });
+  document.getElementById("gdpr-export-btn").addEventListener("click", async function() {
+    var res = await fetch("/rpc/customers.exportGdprData", { method: "POST", headers: authHeaders(), body: "{}" });
+    document.getElementById("gdpr-output").textContent = JSON.stringify(await res.json(), null, 2);
+  });
+  document.getElementById("gdpr-delete-btn").addEventListener("click", async function() {
+    var res = await fetch("/rpc/customers.anonymizeGdprAccount", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ reason: "Customer self-service GDPR request" })
+    });
+    var json = await res.json();
+    if (json.ok) localStorage.removeItem("super_customer_token");
+    document.getElementById("gdpr-output").textContent = JSON.stringify(json, null, 2);
+  });
+})();`;
+
+  return renderStorefrontShell({
+    title: t.accountTitle,
+    activeChannel: input.activeChannel,
+    channels: input.channels,
+    activeLocale: input.activeLocale,
+    supportedLocales: input.supportedLocales,
+    siteOrigin: input.siteOrigin,
+    canonicalPath: "/account",
+    categories: input.categories,
+    freeShippingThresholdMinor: input.freeShippingThresholdMinor,
+    bodyHtml,
+    inlineScript,
+  });
+}

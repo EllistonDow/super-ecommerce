@@ -1,6 +1,8 @@
 {
   "name": "@super-ecommerce/admin",
   "version": "0.1.1",
+  "description": "DEPRECATED legacy SSR admin prototype — superseded by @super-ecommerce/admin-spa (/admin-spa)",
+  "deprecated": true,
   "private": true,
   "type": "module",
   "exports": {

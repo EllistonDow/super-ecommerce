@@ -6,6 +6,7 @@ import { InMemoryWorkflowStateStore, PgWorkflowStateStore } from "@super-ecommer
 import {
   AdminAuthRbacService,
   B2bOrganizationService,
+  B2cGrowthError,
   buildCancelOrderWorkflow,
   buildCompleteCheckoutWorkflow,
   buildEditOrderWorkflow,
@@ -16,6 +17,7 @@ import {
   OutboxRelayWorker,
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
+  PgB2cGrowthAndComplianceService,
   PgCustomerAuthAndCartService,
   PgCustomersService,
   PgDoubleEntryLedgerService,
@@ -3762,6 +3764,269 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
       assert.match(smtpDataReceived, /Content-Type: multipart\/alternative/);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("enforces verified-purchase reviews, hydrated wishlists, GDPR export/anonymization, 2-wave abandoned carts, and B2C BI metrics", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const outbox = new PgTransactionalOutboxService(pg);
+      const authCart = new PgCustomerAuthAndCartService(pg);
+      const ordersRepo = new PgOrdersRepository(pg);
+      const growth = new PgB2cGrowthAndComplianceService({ pool: pg, outbox });
+
+      // Seed channel, product, variant with cost_amount, and catalog projection
+      const chId = "70000000-0000-4000-8000-000000000001";
+      const ptId = "70000000-0000-4000-8000-000000000002";
+      const prodId = "70000000-0000-4000-8000-000000000003";
+      const varId = "70000000-0000-4000-8000-000000000004";
+      await pg.query(
+        `INSERT INTO channels (id, slug, name, currency_code, default_country, tax_inclusion_mode)
+         VALUES ($1, 'us-retail', 'US Retail', 'USD', 'US', 'TAX_EXCLUSIVE')`,
+        [chId]
+      );
+      await pg.query(`INSERT INTO product_types (id, slug, name) VALUES ($1, 'hw', 'Hardware')`, [ptId]);
+      await pg.query(
+        `INSERT INTO products (id, product_type_id, slug, name) VALUES ($1, $2, 'kronos-alpha', 'Kronos Alpha')`,
+        [prodId, ptId]
+      );
+      await pg.query(
+        `INSERT INTO product_variants (id, product_id, sku, name) VALUES ($1, $2, 'KR-ALPHA-1', 'Titanium')`,
+        [varId, prodId]
+      );
+      await pg.query(
+        `INSERT INTO variant_channel_listings (id, variant_id, channel_id, price_amount, cost_amount, is_published)
+         VALUES ('70000000-0000-4000-8000-000000000005', $1, $2, 20000, 8000, true)`,
+        [varId, chId]
+      );
+      await pg.query(
+        `INSERT INTO catalog_channel_projections (
+           channel_slug, product_id, product_slug, product_name, currency_code,
+           min_effective_price, max_effective_price, is_in_stock, total_available_qty,
+           merged_attributes, variants_snapshot
+         ) VALUES (
+           'us-retail', $1::uuid, 'kronos-alpha', 'Kronos Alpha', 'USD',
+           20000, 20000, true, 10, '{}'::jsonb, '[]'::jsonb
+         )`,
+        [prodId]
+      );
+
+      // Register buyer & non-buyer
+      const buyer = await authCart.registerCustomer({
+        email: "verified.buyer@example.test",
+        passwordPlain: "BuyerPass123!",
+        fullName: "Verified Buyer",
+      });
+      const nonBuyer = await authCart.registerCustomer({
+        email: "random.visitor@example.test",
+        passwordPlain: "VisitorPass123!",
+        fullName: "Random Visitor",
+      });
+      await authCart.saveAddress({
+        customerId: buyer.customer.customerId,
+        recipientName: "Verified Buyer",
+        line1: "100 Main St",
+        city: "Austin",
+        postalCode: "78701",
+        countryCode: "US",
+        isDefaultShipping: true,
+      });
+
+      // 1. Non-buyer review rejected with 403
+      await assert.rejects(
+        () =>
+          growth.submitReview({
+            customerId: nonBuyer.customer.customerId,
+            productId: prodId,
+            rating: 1,
+            title: "Spam review",
+            body: "Never bought this",
+          }),
+        (err: unknown) => err instanceof B2cGrowthError && err.status === 403
+      );
+
+      // Persist a paid member order + 1 guest order so verified review & BI metrics can be evaluated
+      await ordersRepo.upsertOrder({
+        orderId: "ord_verified_1",
+        checkoutId: "chk_verified_1",
+        channelSlug: "us-retail",
+        customerId: buyer.customer.customerId,
+        currencyCode: "USD",
+        shippingAddress: {
+          recipientName: "Verified Buyer",
+          line1: "100 Main St",
+          city: "Austin",
+          postalCode: "78701",
+          countryCode: "US",
+        },
+        pricing: {
+          currencyCode: "USD",
+          taxMode: "TAX_EXCLUSIVE",
+          shippingNetAmount: 0n,
+          shippingTaxAmount: 0n,
+          shippingGrossAmount: 0n,
+          shippingDiscountAmount: 0n,
+          totalNetAmount: 20_000n,
+          totalTaxAmount: 0n,
+          totalGrossAmount: 20_000n,
+          lines: [
+            {
+              lineId: "L1",
+              variantId: "KR-ALPHA-1",
+              quantity: 1,
+              isGift: false,
+              effectiveBaseUnitPrice: 20_000n,
+              lineLevelDiscountAmount: 0n,
+              allocatedOrderDiscountAmount: 0n,
+              totalNetAmount: 20_000n,
+              totalTaxAmount: 0n,
+              totalGrossAmount: 20_000n,
+              discounts: [],
+            },
+          ],
+        },
+        shipments: [],
+        paymentStatus: "CAPTURED",
+        fulfillmentStatus: "FULFILLED",
+        createdAt: "2026-12-20T10:00:00.000Z",
+      });
+      await ordersRepo.upsertOrder({
+        orderId: "ord_guest_bi_1",
+        checkoutId: "chk_guest_bi_1",
+        channelSlug: "us-retail",
+        guestEmail: "guest.bi@example.test",
+        currencyCode: "USD",
+        pricing: {
+          currencyCode: "USD",
+          taxMode: "TAX_EXCLUSIVE",
+          shippingNetAmount: 0n,
+          shippingTaxAmount: 0n,
+          shippingGrossAmount: 0n,
+          shippingDiscountAmount: 0n,
+          totalNetAmount: 20_000n,
+          totalTaxAmount: 0n,
+          totalGrossAmount: 20_000n,
+          lines: [
+            {
+              lineId: "L1",
+              variantId: "KR-ALPHA-1",
+              quantity: 1,
+              isGift: false,
+              effectiveBaseUnitPrice: 20_000n,
+              lineLevelDiscountAmount: 0n,
+              allocatedOrderDiscountAmount: 0n,
+              totalNetAmount: 20_000n,
+              totalTaxAmount: 0n,
+              totalGrossAmount: 20_000n,
+              discounts: [],
+            },
+          ],
+        },
+        shipments: [],
+        paymentStatus: "CAPTURED",
+        fulfillmentStatus: "UNFULFILLED",
+        createdAt: "2026-12-20T11:00:00.000Z",
+      });
+
+      // Verified buyer review succeeds with isVerifiedPurchase=true
+      const review = await growth.submitReview({
+        customerId: buyer.customer.customerId,
+        productId: prodId,
+        rating: 5,
+        title: "Superb machining",
+        body: "Zero flex, instant wireless response.",
+      });
+      assert.equal(review.isVerifiedPurchase, true);
+      assert.equal(review.orderId, "ord_verified_1");
+
+      const revListing = await growth.listProductReviews(prodId);
+      assert.equal(revListing.summary.totalCount, 1);
+      assert.equal(revListing.summary.verifiedCount, 1);
+      assert.equal(revListing.summary.averageRating, 5);
+
+      // 2. Hydrated Wishlist add & list
+      const wlAdded = await growth.addToWishlist({
+        customerId: buyer.customer.customerId,
+        productId: prodId,
+        channelSlug: "us-retail",
+      });
+      assert.equal(wlAdded.productSlug, "kronos-alpha");
+      assert.equal(wlAdded.minEffectivePrice, 20_000n);
+
+      // 3. 2-Wave Abandoned Cart Scanner (1h Wave 1 -> 24h Wave 2)
+      const abCart = await authCart.createOrGetActiveCart({
+        channelSlug: "us-retail",
+        customerId: nonBuyer.customer.customerId,
+      });
+      await authCart.upsertCartLine({
+        cartId: abCart.cartId,
+        variantId: varId,
+        sku: "KR-ALPHA-1",
+        title: "Kronos Alpha",
+        quantity: 1,
+        baseUnitPrice: 20_000n,
+      });
+      await pg.query(`UPDATE carts SET updated_at = $1::timestamptz WHERE cart_id = $2`, [
+        "2026-12-28T00:00:00.000Z",
+        abCart.cartId,
+      ]);
+
+      const w1 = await growth.scanAbandonedCarts({
+        nowMs: Date.parse("2026-12-28T02:00:00.000Z"),
+      });
+      assert.equal(w1.wave1EnqueuedCount, 1);
+      assert.equal(w1.wave2EnqueuedCount, 0);
+
+      // Re-scanning at 3h does NOT duplicate Wave 1
+      const w1Dup = await growth.scanAbandonedCarts({
+        nowMs: Date.parse("2026-12-28T03:00:00.000Z"),
+      });
+      assert.equal(w1Dup.wave1EnqueuedCount, 0);
+      assert.equal(w1Dup.wave2EnqueuedCount, 0);
+
+      // Scanning at 25h triggers Wave 2
+      const w2 = await growth.scanAbandonedCarts({
+        nowMs: Date.parse("2026-12-29T01:00:00.000Z"),
+      });
+      assert.equal(w2.wave2EnqueuedCount, 1);
+
+      // 4. B2C Executive BI Metrics (2 orders @ $200, cost $80 -> 60.0% gross margin = 6000 bps)
+      const bi = await growth.getB2cBusinessMetrics({ channelSlug: "us-retail" });
+      assert.equal(bi.orderCount, 2);
+      assert.equal(bi.memberOrderCount, 1);
+      assert.equal(bi.guestOrderCount, 1);
+      assert.equal(bi.gmvGrossMinor, 40_000n);
+      assert.equal(bi.aovMinor, 20_000n);
+      assert.equal(bi.estimatedGrossMarginBps, 6_000);
+
+      // 5. GDPR Export & Right-to-Erasure Anonymization
+      const exported = await growth.exportCustomerData(buyer.customer.customerId);
+      assert.equal(exported.customer.email, "verified.buyer@example.test");
+      assert.equal(exported.addresses.length, 1);
+      assert.equal(exported.orders.length, 1);
+      assert.equal(exported.reviews.length, 1);
+      assert.equal(exported.wishlist.length, 1);
+
+      const anon = await growth.anonymizeCustomerAccount({
+        customerId: buyer.customer.customerId,
+        reason: "EU GDPR Art 17 erasure",
+      });
+      assert.match(anon.anonymizedEmail, /^deleted\+[0-9a-f]{16}@anonymized\.local$/);
+      assert.equal(anon.scrubbedOrdersCount, 1);
+      assert.equal(anon.removedAddressesCount, 1);
+      assert.equal(anon.removedWishlistCount, 1);
+
+      // Session is immediately revoked, PII scrubbed from order, yet financial total preserved!
+      assert.equal(
+        await authCart.isCustomerSessionActive(buyer.customer.customerId, 1),
+        false
+      );
+      const preservedOrder = await ordersRepo.getOrder("ord_verified_1");
+      assert.equal(preservedOrder?.order.pricing.totalGrossAmount, 20_000n);
+      assert.equal(preservedOrder?.order.shippingAddress, undefined);
+    } finally {
+      await pg.close();
     }
   });
 });

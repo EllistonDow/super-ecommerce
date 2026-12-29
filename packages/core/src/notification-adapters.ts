@@ -241,6 +241,37 @@ export function renderTransactionalEmailTemplate(params: {
       break;
     }
 
+    case "cart.abandoned.v1": {
+      const cartId = strVar(v, "cartId");
+      const wave = strVar(v, "wave", "1");
+      const itemCount = strVar(v, "itemCount", "1");
+      if (locale === "zh-CN") {
+        subject = subject || `您的购物车还有 ${itemCount} 件心仪商品`;
+        headline = wave === "2" ? "最后提醒：您的精选商品仍为您保留" : "忘记完成结账了吗？";
+        bodyLines = [`您的购物车（${cartId}）中还有 ${itemCount} 件商品等待结算。`];
+        ctaLabel = "返回继续结账";
+      } else if (locale === "de-DE") {
+        subject = subject || `Ihr Warenkorb wartet auf Sie (${itemCount} Artikel)`;
+        headline = "Möchten Sie Ihre Bestellung abschließen?";
+        bodyLines = [`In Ihrem Warenkorb (${cartId}) warten noch ${itemCount} Artikel.`];
+        ctaLabel = "Zur Kasse zurückkehren";
+      } else if (locale === "ja-JP") {
+        subject = subject || `カートに ${itemCount} 点の商品が残っています`;
+        headline = "お買い物の手続きを完了しませんか？";
+        bodyLines = [`カート (${cartId}) に ${itemCount} 点の商品が保存されています。`];
+        ctaLabel = "チェックアウトへ進む";
+      } else {
+        subject = subject || `You left ${itemCount} item(s) in your cart`;
+        headline =
+          wave === "2"
+            ? "Final reminder: your reserved cart is waiting"
+            : "Still thinking it over?";
+        bodyLines = [`You have ${itemCount} item(s) waiting in cart ${cartId}.`];
+        ctaLabel = "Resume Checkout";
+      }
+      break;
+    }
+
     default: {
       subject = subject || strVar(v, "subject", `Notification · ${params.templateId}`);
       headline = subject;
@@ -631,6 +662,7 @@ const EMAIL_OUTBOX_EVENT_TYPES = new Set([
   "rma.approved",
   "rma.rejected",
   "order.rma.refunded",
+  "cart.abandoned.v1",
 ]);
 
 function mapDeliveryRow(row: Record<string, unknown>): NotificationDeliveryRecord {
@@ -941,6 +973,12 @@ export class PgNotificationDeliveryService {
         ) {
           variables["actionUrl"] =
             `${this.storefrontBaseUrl}/${encodeURIComponent(locale)}/account?resetToken=${encodeURIComponent(String(variables["resetToken"]))}`;
+        } else if (
+          envelope.event.eventType === "cart.abandoned.v1" &&
+          typeof variables["cartId"] === "string"
+        ) {
+          variables["actionUrl"] =
+            `${this.storefrontBaseUrl}/${encodeURIComponent(locale)}/checkout?cartId=${encodeURIComponent(String(variables["cartId"]))}`;
         }
 
         await this.deliverEmail({

@@ -19,6 +19,7 @@ import {
   buildProcessReturnRefundWorkflow,
   OutboxRelayWorker,
   PgB2bOrganizationService,
+  PgB2cGrowthAndComplianceService,
   PgCustomersService,
   PgMsiInventoryService,
   PgNotificationDeliveryService,
@@ -26,6 +27,7 @@ import {
   PgReservationTtlReaperService,
   PgStripePaymentIntentService,
   PgTransactionalOutboxService,
+  type AbandonedCartScanResult,
   type NotificationSenderPort,
   type OutboxDrainSummary,
   type OutboxSubscriber,
@@ -54,6 +56,7 @@ export interface BackgroundCycleSummary {
   readonly outbox: OutboxDrainSummary;
   readonly reservationsReaped: ReapReservationsResult;
   readonly sagasRecoveredCount: number;
+  readonly abandonedCarts: AbandonedCartScanResult;
 }
 
 function parseWebhookUrls(raw: string | undefined): string[] {
@@ -177,6 +180,10 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
     sender: options.notificationSender,
     storefrontBaseUrl: options.storefrontBaseUrl,
   });
+  const growthService = new PgB2cGrowthAndComplianceService({
+    pool: pgPool,
+    outbox: outboxService,
+  });
 
   const webhookUrls =
     options.outboxWebhookUrls ?? parseWebhookUrls(process.env["SUPER_OUTBOX_WEBHOOK_URLS"]);
@@ -228,6 +235,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
 
   async function runSingleCycle(nowMs = Date.now()): Promise<BackgroundCycleSummary> {
     await ensureReady();
+    const abandonedCarts = await growthService.scanAbandonedCarts({ nowMs });
     const outbox = await outboxWorker.drainBatch({ nowMs, batchSize: 50 });
     const reapReport = await reaperService.reapExpired(nowMs, { limit: 100 });
     const sagaReport = await sagaRecovery.recoverOrphanedRuns({ nowMs, limit: 25 });
@@ -236,6 +244,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
       outbox,
       reservationsReaped: reapReport.stockReap,
       sagasRecoveredCount: sagaReport.recoveredCount,
+      abandonedCarts,
     };
   }
 
@@ -272,6 +281,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
     pgPool,
     outboxWorker,
     notificationService,
+    growthService,
     reaperService,
     sagaRecovery,
     runSingleCycle,

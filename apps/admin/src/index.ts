@@ -1,19 +1,12 @@
 /**
  * `@super-ecommerce/admin`
  *
- * Saleor / Vendure-style Multi-Route Merchant Backoffice & Engineering Lab.
- * Architecture: Fixed 248px left sidebar (responsive drawer <960px), 56px top utility bar
- * with instant Cmd+K cross-route command palette, live SSE telemetry bus, and 10 routes:
- * - `/admin` (`overview`)
- * - `/admin/orders` (`orders`)
- * - `/admin/orders/:id` (`order_detail`)
- * - `/admin/catalog` (`catalog`)
- * - `/admin/discounts` (`discounts`)
- * - `/admin/inventory` (`inventory`)
- * - `/admin/b2b` (`b2b`)
- * - `/admin/configurator` (`configurator`)
- * - `/admin/settings` (`settings`)
- * - `/admin/lab` (`lab` - RBAC gated to `chaos:inject_faults`)
+ * @deprecated Legacy server-rendered admin prototype. All production B2C merchant operations
+ * (Orders/OMS, Catalog & Media, Categories & Collections, Sites/Shipping/Tax, Discounts,
+ * Inventory, Double-Entry Ledger, B2C BI Metrics, Customers & RBAC) now live in
+ * `@super-ecommerce/admin-spa` mounted at `/admin-spa`.
+ *
+ * Retained temporarily for backward compatibility with historical SSR snapshots; scheduled for removal.
  */
 
 import { SEEDED_ADMIN_ACCOUNTS, type AdminPrincipal } from "@super-ecommerce/core";

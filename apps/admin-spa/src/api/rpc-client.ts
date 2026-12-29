@@ -512,6 +512,26 @@ export interface NotificationDeliveryDto {
   readonly createdAt: string;
 }
 
+export interface B2cBusinessMetricsDto {
+  readonly channelSlug: string;
+  readonly currencyCode: string;
+  readonly orderCount: number;
+  readonly cancelledOrderCount: number;
+  readonly returnedOrderCount: number;
+  readonly guestOrderCount: number;
+  readonly memberOrderCount: number;
+  readonly gmvGrossMinor: string;
+  readonly netSalesMinor: string;
+  readonly refundedGrossMinor: string;
+  readonly aovMinor: string;
+  readonly totalCartsCount: number;
+  readonly checkedOutCartsCount: number;
+  readonly conversionRateBps: number;
+  readonly returnRateBps: number;
+  readonly estimatedGrossMarginBps: number | null;
+  readonly computedAtIso: string;
+}
+
 export interface OrderFulfillmentDto {
   readonly fulfillmentId: string;
   readonly orderId: string;
@@ -1067,6 +1087,10 @@ export function createAdminRpcClient(options?: {
         subject?: string;
         message?: string;
       }) => callRpc<NotificationDeliveryDto>("notifications.sendTest", params),
+    },
+    analytics: {
+      getB2cMetrics: (params?: { channelSlug?: string; currencyCode?: string }) =>
+        callRpc<B2cBusinessMetricsDto>("analytics.getB2cMetrics", params ?? {}),
     },
   };
 }

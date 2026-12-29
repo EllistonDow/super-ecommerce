@@ -36,6 +36,7 @@ import {
   STOREFRONT_ESCAPE_HTML_SCRIPT,
   STOREFRONT_SHARED_CSS,
 } from "./pdp-checkout-rma.ts";
+import { buildProductJsonLd } from "./components/shell.ts";
 
 export interface ProductionStorefrontRenderInput {
   readonly activeChannel: ChannelRecord;
@@ -46,6 +47,7 @@ export interface ProductionStorefrontRenderInput {
   readonly activeLocale?: string;
   readonly supportedLocales?: readonly string[];
   readonly siteOrigin?: string;
+  readonly reviewSummary?: { readonly totalCount: number; readonly averageRating: number };
 }
 
 function escapeXml(value: string): string {
@@ -775,6 +777,15 @@ export function renderProductionStorefrontHtml(
           })
           .join("\n  ")
       : "";
+  const productJsonLdTag = focusedProduct
+    ? `<script type="application/ld+json">${JSON.stringify(
+        buildProductJsonLd({
+          product: focusedProduct,
+          canonicalUrl: `${siteBase}${canonicalPath}`,
+          reviewSummary: input.reviewSummary,
+        })
+      ).replace(/</g, "\\u003c")}</script>`
+    : "";
 
   return `<!doctype html>
 <html lang="${escapeHtml(htmlLang)}">
@@ -784,6 +795,7 @@ export function renderProductionStorefrontHtml(
   <title>${escapeHtml(pageTitle)}</title>
   <meta name="description" content="${escapeHtml(pageDescription)}" />
   ${hreflangTags}
+  ${productJsonLdTag}
   <style>${PRODUCTION_STOREFRONT_CSS}</style>
   ${stripeScriptTag}
 </head>

@@ -36,6 +36,7 @@ import {
   WorkflowConcurrentExecutionError,
 } from "@super-ecommerce/workflow";
 import {
+  B2cGrowthError,
   buildCancelOrderWorkflow,
   buildCompleteCheckoutWorkflow,
   buildEditOrderWorkflow,
@@ -51,6 +52,7 @@ import {
   parseLocalePrefixFromPathname,
   PgAdminAuthRbacService,
   PgB2bOrganizationService,
+  PgB2cGrowthAndComplianceService,
   PgCatalogAdminService,
   PgCatalogTaxonomyI18nService,
   PgCustomerAuthAndCartService,
@@ -101,6 +103,11 @@ import {
   renderProductionRobotsTxt,
   renderProductionSitemapXml,
   renderProductionStorefrontHtml,
+  renderStorefrontAccountPageHtml,
+  renderStorefrontCategoryPageHtml,
+  renderStorefrontCheckoutPageHtml,
+  renderStorefrontOrderLookupPageHtml,
+  renderStorefrontSearchPageHtml,
 } from "@super-ecommerce/storefront";
 import { AdminSseEventBus, CommerceTelemetryRegistry } from "./telemetry.ts";
 import {
@@ -463,6 +470,10 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   const notificationService = new PgNotificationDeliveryService({
     pool: pgPool,
     sender: options.notificationSender,
+  });
+  const growthService = new PgB2cGrowthAndComplianceService({
+    pool: pgPool,
+    outbox: outboxService,
   });
   const objectStorage: ObjectStoragePort = options.objectStorage ?? createObjectStorageFromEnv();
 
@@ -849,6 +860,51 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       }) => {
         if (!isReady) await ensureReady();
         return notificationService.sendTestEmail(params);
+      },
+    },
+    reviews: {
+      list: async (params: { productId: string; includeUnpublished?: boolean; limit?: number }) => {
+        if (!isReady) await ensureReady();
+        return growthService.listProductReviews(params.productId, {
+          includeUnpublished: params.includeUnpublished,
+          limit: params.limit,
+        });
+      },
+      submit: async (
+        input: Parameters<typeof growthService.submitReview>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return growthService.submitReview(input);
+      },
+      moderate: async (
+        input: Parameters<typeof growthService.moderateReview>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return growthService.moderateReview(input);
+      },
+    },
+    wishlist: {
+      list: async (customerId: string) => {
+        if (!isReady) await ensureReady();
+        return growthService.listWishlist(customerId);
+      },
+      add: async (
+        input: Parameters<typeof growthService.addToWishlist>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return growthService.addToWishlist(input);
+      },
+      remove: async (
+        input: Parameters<typeof growthService.removeFromWishlist>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return growthService.removeFromWishlist(input);
+      },
+    },
+    analytics: {
+      getB2cMetrics: async (params?: { channelSlug?: string; currencyCode?: string }) => {
+        if (!isReady) await ensureReady();
+        return growthService.getB2cBusinessMetrics(params);
       },
     },
     carts: {
@@ -1413,12 +1469,18 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         locale: siteContext.resolvedLocale,
         defaultLocale: activeChannel.defaultLocale,
       });
-      if (productSlug && !catalogProjections.some((p) => p.productSlug === productSlug)) {
+      const focusedProd = productSlug
+        ? catalogProjections.find((p) => p.productSlug === productSlug)
+        : undefined;
+      if (productSlug && !focusedProd) {
         return new Response("Product not found", {
           status: 404,
           headers: { "content-type": "text/plain; charset=utf-8" },
         });
       }
+      const reviewSummary = focusedProd
+        ? (await growthService.listProductReviews(focusedProd.productId)).summary
+        : undefined;
       const html = renderProductionStorefrontHtml({
         activeChannel,
         channels: siteContext.channels,
@@ -1427,9 +1489,118 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         activeLocale: siteContext.resolvedLocale,
         supportedLocales: siteContext.supportedLocales,
         siteOrigin: url.origin,
+        reviewSummary,
         stripePublishableKey:
           options.stripePublishableKey ?? process.env["STRIPE_PUBLISHABLE_KEY"],
       });
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-language": siteContext.resolvedLocale,
+          "cache-control": "no-cache",
+        },
+      });
+    }
+
+    // Modular multi-route SSR Storefront pages: /c/:slug, /search, /checkout, /orders/lookup, /account
+    if (
+      req.method === "GET" &&
+      (localePath.strippedPath.startsWith("/c/") ||
+        localePath.strippedPath === "/search" ||
+        localePath.strippedPath === "/checkout" ||
+        localePath.strippedPath === "/orders/lookup" ||
+        localePath.strippedPath === "/account")
+    ) {
+      if (!isReady) await ensureReady();
+      const siteContext = await taxonomyService.resolveSiteContext({
+        host: req.headers.get("host") ?? url.host,
+        pathname: url.pathname,
+        channelSlug: url.searchParams.get("channel") ?? undefined,
+        locale: url.searchParams.get("locale") ?? undefined,
+        acceptLanguage: req.headers.get("accept-language"),
+      });
+      const activeChannel = siteContext.channel;
+      const navCats = (
+        await taxonomyService.listCategories({ locale: siteContext.resolvedLocale })
+      ).map((c) => ({ slug: c.slug, name: c.name }));
+      const freeProg = await shippingTaxService.calculateFreeShippingProgress(
+        activeChannel.slug,
+        0n
+      );
+      const baseInput = {
+        activeChannel,
+        channels: siteContext.channels,
+        activeLocale: siteContext.resolvedLocale,
+        supportedLocales: siteContext.supportedLocales,
+        siteOrigin: url.origin,
+        categories: navCats,
+        freeShippingThresholdMinor: freeProg.thresholdMinor,
+      };
+
+      let html = "";
+      if (localePath.strippedPath.startsWith("/c/")) {
+        let catSlug = "";
+        try {
+          catSlug = decodeURIComponent(
+            localePath.strippedPath.slice("/c/".length).replace(/\/+$/, "")
+          );
+        } catch {
+          return new Response("Invalid category slug", { status: 400 });
+        }
+        const matchedCat = navCats.find((c) => c.slug === catSlug);
+        const sortBy = (url.searchParams.get("sort") ?? "RELEVANCE") as CatalogSortBy;
+        const inStockOnly = url.searchParams.get("inStock") === "1";
+        const searchRes = await queryCatalogMultilingualPg(pgPool, {
+          channelSlug: activeChannel.slug,
+          locale: siteContext.resolvedLocale,
+          defaultLocale: activeChannel.defaultLocale,
+          categorySlug: catSlug,
+          inStockOnly,
+          sortBy,
+          limit: 48,
+        });
+        html = renderStorefrontCategoryPageHtml({
+          ...baseInput,
+          categorySlug: catSlug,
+          categoryName: matchedCat?.name ?? catSlug,
+          products: searchRes.hits.map((h) => h.projection),
+          sortBy,
+          inStockOnly,
+        });
+      } else if (localePath.strippedPath === "/search") {
+        const qText = url.searchParams.get("q") ?? "";
+        const sortBy = (url.searchParams.get("sort") ?? "RELEVANCE") as CatalogSortBy;
+        const inStockOnly = url.searchParams.get("inStock") === "1";
+        const searchRes = await queryCatalogMultilingualPg(pgPool, {
+          channelSlug: activeChannel.slug,
+          locale: siteContext.resolvedLocale,
+          defaultLocale: activeChannel.defaultLocale,
+          queryText: qText,
+          inStockOnly,
+          sortBy,
+          limit: 48,
+        });
+        html = renderStorefrontSearchPageHtml({
+          ...baseInput,
+          queryText: qText,
+          totalCount: searchRes.totalCount,
+          products: searchRes.hits.map((h) => h.projection),
+          sortBy,
+          inStockOnly,
+        });
+      } else if (localePath.strippedPath === "/checkout") {
+        html = renderStorefrontCheckoutPageHtml(baseInput);
+      } else if (localePath.strippedPath === "/orders/lookup") {
+        html = renderStorefrontOrderLookupPageHtml({
+          ...baseInput,
+          initialOrderRef: url.searchParams.get("order") ?? undefined,
+          initialToken: url.searchParams.get("token") ?? undefined,
+        });
+      } else {
+        html = renderStorefrontAccountPageHtml(baseInput);
+      }
+
       return new Response(html, {
         status: 200,
         headers: {
@@ -3254,6 +3425,145 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             );
           }
         }
+        case "reviews.list": {
+          const productId = typeof body["productId"] === "string" ? body["productId"].trim() : "";
+          if (!productId) {
+            return jsonResponse({ ok: false, error: "productId is required" }, 400);
+          }
+          const listing = await rpcClient.reviews.list({
+            productId,
+            limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: listing });
+        }
+        case "reviews.submit": {
+          try {
+            const review = await rpcClient.reviews.submit({
+              customerId: String(body["customerId"] ?? ""),
+              productId: String(body["productId"] ?? ""),
+              rating: Number(body["rating"]),
+              title: String(body["title"] ?? ""),
+              body: String(body["body"] ?? ""),
+              requireVerifiedPurchase:
+                typeof body["requireVerifiedPurchase"] === "boolean"
+                  ? body["requireVerifiedPurchase"]
+                  : true,
+            });
+            return jsonResponse({ ok: true, data: review });
+          } catch (err) {
+            if (err instanceof B2cGrowthError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "reviews.moderate": {
+          try {
+            const review = await rpcClient.reviews.moderate({
+              reviewId: String(body["reviewId"] ?? ""),
+              status: String(body["status"] ?? "PUBLISHED") as "PENDING" | "PUBLISHED" | "REJECTED",
+            });
+            return jsonResponse({ ok: true, data: review });
+          } catch (err) {
+            if (err instanceof B2cGrowthError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "wishlist.list": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const items = await rpcClient.wishlist.list(customerId);
+          return jsonResponse({ ok: true, data: items });
+        }
+        case "wishlist.add": {
+          try {
+            const item = await rpcClient.wishlist.add({
+              customerId: String(body["customerId"] ?? ""),
+              productId: String(body["productId"] ?? ""),
+              variantId: typeof body["variantId"] === "string" ? body["variantId"] : undefined,
+              channelSlug: String(body["channelSlug"] ?? "us-retail"),
+            });
+            return jsonResponse({ ok: true, data: item });
+          } catch (err) {
+            if (err instanceof B2cGrowthError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "wishlist.remove": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          const productId = typeof body["productId"] === "string" ? body["productId"].trim() : "";
+          if (!customerId || !productId) {
+            return jsonResponse({ ok: false, error: "customerId and productId are required" }, 400);
+          }
+          const result = await rpcClient.wishlist.remove({ customerId, productId });
+          return jsonResponse({ ok: true, data: result });
+        }
+        case "customers.exportGdprData": {
+          try {
+            const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+            if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+            const bundle = await growthService.exportCustomerData(customerId);
+            return jsonResponse({ ok: true, data: bundle });
+          } catch (err) {
+            if (err instanceof B2cGrowthError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "customers.anonymizeGdprAccount": {
+          try {
+            const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+            if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+            const result = await growthService.anonymizeCustomerAccount({
+              customerId,
+              reason: typeof body["reason"] === "string" ? body["reason"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: result });
+          } catch (err) {
+            if (err instanceof B2cGrowthError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "analytics.getB2cMetrics": {
+          const metrics = await rpcClient.analytics.getB2cMetrics({
+            channelSlug: typeof body["channelSlug"] === "string" ? body["channelSlug"] : undefined,
+            currencyCode:
+              typeof body["currencyCode"] === "string" ? body["currencyCode"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: metrics });
+        }
+        case "carts.scanAbandoned": {
+          const scan = await growthService.scanAbandonedCarts({
+            nowMs: typeof body["nowMs"] === "number" ? body["nowMs"] : undefined,
+            wave1DelayMs:
+              typeof body["wave1DelayMs"] === "number" ? body["wave1DelayMs"] : undefined,
+            wave2DelayMs:
+              typeof body["wave2DelayMs"] === "number" ? body["wave2DelayMs"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: scan });
+        }
         case "discounts.toggleVoucher": {
           try {
             const voucher = await rpcClient.discounts.toggleVoucher(String(body["code"] ?? ""));
@@ -3524,6 +3834,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     catalogAdminService,
     shippingTaxService,
     notificationService,
+    growthService,
     objectStorage,
     paymentIntentService,
     orderEditWorkflow,

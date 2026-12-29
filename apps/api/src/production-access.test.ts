@@ -2795,3 +2795,217 @@ it("executes end-to-end Guest Checkout with DB shipping/tax rules, partial fulfi
     await pg.close();
   }
 });
+
+it("serves modular multi-route SSR storefront, enforces verified reviews, wishlists, GDPR export/erasure, and B2C BI metrics", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const adminSecret = "isolated-admin-session-secret-for-tests-only";
+    const customerSecret = "isolated-customer-session-secret-for-tests-only";
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: adminSecret,
+        customerSessionSecret: customerSecret,
+        checkoutPolicy: fixtureCheckoutPolicy,
+      },
+    });
+    await gateway.ready();
+    await seedCheckoutCatalog(pg);
+
+    // Ensure projection exists for PDP JSON-LD & category/search pages
+    const prodIdRow = await pg.query<{ id: string; slug: string }>(`SELECT id, slug FROM products LIMIT 1`);
+    const prodId = prodIdRow.rows[0]!.id;
+    const prodSlug = prodIdRow.rows[0]!.slug;
+    await pg.query(
+      `INSERT INTO catalog_channel_projections (
+         channel_slug, product_id, product_slug, product_name, currency_code,
+         min_effective_price, max_effective_price, is_in_stock, total_available_qty,
+         merged_attributes, variants_snapshot, category_slugs_json, search_text, search_ngrams
+       ) VALUES (
+         'us-retail', $1::uuid, $2, 'Fixture Keyboard', 'USD',
+         1250, 1250, true, 9, '{}'::jsonb, $3::jsonb, '["keyboards"]'::jsonb,
+         'fixture keyboard 机械键盘', '机械 械键 键盘'
+       )`,
+      [
+        prodId,
+        prodSlug,
+        JSON.stringify([
+          {
+            variantId: fixtureVariantId,
+            sku: fixtureSku,
+            name: "Standard",
+            effectivePrice: "1250",
+            availableQuantity: 9,
+            isInStock: true,
+            attributes: {},
+          },
+        ]),
+      ]
+    );
+
+    // 1. Modular multi-route SSR storefront GET routes (publicly accessible in production mode!)
+    for (const path of [
+      `/products/${prodSlug}`,
+      `/zh-CN/c/keyboards`,
+      `/zh-CN/search?q=${encodeURIComponent("键盘")}`,
+      `/zh-CN/checkout`,
+      `/zh-CN/orders/lookup`,
+      `/zh-CN/account`,
+    ]) {
+      const res = await gateway.fetch(new Request(`http://shop.test${path}`));
+      assert.equal(res.status, 200, `Expected 200 OK for ${path}`);
+      const html = await res.text();
+      if (path.startsWith("/products/")) {
+        assert.match(html, /application\/ld\+json/);
+        assert.match(html, /"@type":"Product"/);
+      }
+      if (path.includes("/search")) {
+        assert.match(html, /Fixture Keyboard/);
+      }
+    }
+
+    // 2. Register member & test wishlist + verified review guard + GDPR export/anonymize
+    const reg = await gateway.fetch(
+      post("/rpc/customers.register", {
+        fullName: "Sprint 5 Buyer",
+        email: "sprint5.buyer@example.test",
+        password: "StrongPassword5!",
+      })
+    );
+    assert.equal(reg.status, 200);
+    const { customer, sessionToken } = ((await reg.json()) as {
+      data: { customer: { customerId: string }; sessionToken: string };
+    }).data;
+    const custHeaders = { authorization: `Bearer ${sessionToken}` };
+
+    // Wishlist add -> list -> remove
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/wishlist.add",
+            { productId: prodId, channelSlug: "us-retail" },
+            custHeaders
+          )
+        )
+      ).status,
+      200
+    );
+    const wlListRes = await gateway.fetch(post("/rpc/wishlist.list", {}, custHeaders));
+    assert.equal(wlListRes.status, 200);
+    assert.equal(((await wlListRes.json()) as { data: unknown[] }).data.length, 1);
+
+    // Unpurchased review blocked (403)
+    const blockedRev = await gateway.fetch(
+      post(
+        "/rpc/reviews.submit",
+        { productId: prodId, rating: 5, title: "Too early", body: "Not purchased yet" },
+        custHeaders
+      )
+    );
+    assert.equal(blockedRev.status, 403);
+
+    // Seed verified order for this customer -> review succeeds (200) & publicly readable via reviews.list
+    await gateway.ordersRepo.upsertOrder({
+      orderId: "ord_s5_verified",
+      checkoutId: "chk_s5_verified",
+      channelSlug: "us-retail",
+      customerId: customer.customerId,
+      currencyCode: "USD",
+      pricing: {
+        currencyCode: "USD",
+        taxMode: "TAX_EXCLUSIVE",
+        shippingNetAmount: 0n,
+        shippingTaxAmount: 0n,
+        shippingGrossAmount: 0n,
+        shippingDiscountAmount: 0n,
+        totalNetAmount: 1_250n,
+        totalTaxAmount: 0n,
+        totalGrossAmount: 1_250n,
+        lines: [
+          {
+            lineId: "line_1",
+            variantId: fixtureSku,
+            quantity: 1,
+            isGift: false,
+            effectiveBaseUnitPrice: 1_250n,
+            lineLevelDiscountAmount: 0n,
+            allocatedOrderDiscountAmount: 0n,
+            totalNetAmount: 1_250n,
+            totalTaxAmount: 0n,
+            totalGrossAmount: 1_250n,
+            discounts: [],
+          },
+        ],
+      },
+      shipments: [],
+      paymentStatus: "CAPTURED",
+      fulfillmentStatus: "FULFILLED",
+      createdAt: new Date().toISOString(),
+    });
+
+    const okRev = await gateway.fetch(
+      post(
+        "/rpc/reviews.submit",
+        { productId: prodId, rating: 5, title: "Verified Great", body: "Love the build quality" },
+        custHeaders
+      )
+    );
+    assert.equal(okRev.status, 200);
+
+    const pubRevRes = await gateway.fetch(post("/rpc/reviews.list", { productId: prodId }));
+    assert.equal(pubRevRes.status, 200);
+    const pubRevData = ((await pubRevRes.json()) as {
+      data: { summary: { totalCount: number; verifiedCount: number; averageRating: number } };
+    }).data;
+    assert.equal(pubRevData.summary.totalCount, 1);
+    assert.equal(pubRevData.summary.verifiedCount, 1);
+    assert.equal(pubRevData.summary.averageRating, 5);
+
+    // 3. Admin RBAC B2C BI metrics endpoint
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "BI_VIEWER",
+      displayName: "BI Viewer",
+      permissions: ["cockpit:read"],
+    });
+    await adminAuth.createAdminUser({
+      email: "bi@example.test",
+      displayName: "BI",
+      passwordPlain: "StrongBiPass5!",
+      roleSlug: "BI_VIEWER",
+    });
+    const adminLogin = await gateway.fetch(
+      post("/api/admin/login", { email: "bi@example.test", password: "StrongBiPass5!" })
+    );
+    const adminToken = ((await adminLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const biRes = await gateway.fetch(
+      post("/rpc/analytics.getB2cMetrics", { channelSlug: "us-retail" }, { authorization: `Bearer ${adminToken}` })
+    );
+    assert.equal(biRes.status, 200);
+    const biData = ((await biRes.json()) as { data: { orderCount: number; gmvGrossMinor: string } }).data;
+    assert.equal(biData.orderCount, 1);
+    assert.equal(biData.gmvGrossMinor, "1250");
+
+    // 4. GDPR Export -> GDPR Anonymize revokes customer session immediately
+    const exportRes = await gateway.fetch(post("/rpc/customers.exportGdprData", {}, custHeaders));
+    assert.equal(exportRes.status, 200);
+    const exportData = ((await exportRes.json()) as {
+      data: { orders: unknown[]; reviews: unknown[]; wishlist: unknown[] };
+    }).data;
+    assert.equal(exportData.orders.length, 1);
+    assert.equal(exportData.reviews.length, 1);
+    assert.equal(exportData.wishlist.length, 1);
+
+    const anonRes = await gateway.fetch(
+      post("/rpc/customers.anonymizeGdprAccount", { reason: "Done testing" }, custHeaders)
+    );
+    assert.equal(anonRes.status, 200);
+
+    // Old customer Bearer token is immediately invalid (401)
+    const afterAnonMe = await gateway.fetch(post("/rpc/customers.me", {}, custHeaders));
+    assert.equal(afterAnonMe.status, 401);
+  } finally {
+    await pg.close();
+  }
+});

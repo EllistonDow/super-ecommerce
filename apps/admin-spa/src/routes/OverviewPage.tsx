@@ -86,6 +86,11 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     queryFn: () => rpc.channels.list(true),
   });
 
+  const biMetricsQuery = useQuery({
+    queryKey: ["analytics", "b2cMetrics", currencyCode],
+    queryFn: () => rpc.analytics.getB2cMetrics({ currencyCode }),
+  });
+
   const upsertChannelMutation = useMutation({
     mutationFn: () =>
       rpc.channels.upsert({
@@ -115,6 +120,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   }
 
   const tb = trialBalanceQuery.data;
+  const bi = biMetricsQuery.data;
   const skuRows = skuAnalyticsQuery.data ?? [];
   const channels = channelsQuery.data ?? [];
 
@@ -162,6 +168,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
               void trialBalanceQuery.refetch();
               void skuAnalyticsQuery.refetch();
               void channelsQuery.refetch();
+              void biMetricsQuery.refetch();
             }}
           >
             Refresh Telemetry
@@ -201,6 +208,29 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           <div className="kpi-label">Active Revenue SKUs</div>
           <div className="kpi-value">{skuRows.length}</div>
           <div className="kpi-meta">Normalized order_lines SQL view</div>
+        </div>
+        <div className="card">
+          <div className="kpi-label">B2C GMV &amp; AOV</div>
+          <div className="kpi-value">
+            {bi ? formatMinorUnits(bi.gmvGrossMinor, bi.currencyCode) : "USD 0.00"}
+          </div>
+          <div className="kpi-meta">
+            AOV: {bi ? formatMinorUnits(bi.aovMinor, bi.currencyCode) : "USD 0.00"} ·{" "}
+            {bi?.orderCount ?? 0} orders ({bi?.guestOrderCount ?? 0} guest /{" "}
+            {bi?.memberOrderCount ?? 0} member)
+          </div>
+        </div>
+        <div className="card">
+          <div className="kpi-label">Conversion &amp; Return Rate</div>
+          <div className="kpi-value">
+            {bi ? `${(bi.conversionRateBps / 100).toFixed(1)}%` : "0.0%"} CVR
+          </div>
+          <div className="kpi-meta">
+            Return Rate: {bi ? `${(bi.returnRateBps / 100).toFixed(1)}%` : "0.0%"}
+            {bi?.estimatedGrossMarginBps !== null && bi?.estimatedGrossMarginBps !== undefined
+              ? ` · Gross Margin: ${(bi.estimatedGrossMarginBps / 100).toFixed(1)}%`
+              : ""}
+          </div>
         </div>
       </section>
 

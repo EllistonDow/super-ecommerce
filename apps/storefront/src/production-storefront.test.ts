@@ -8,6 +8,13 @@ import {
   renderProductionSitemapXml,
   renderProductionStorefrontHtml,
 } from "./production-storefront.ts";
+import {
+  renderStorefrontAccountPageHtml,
+  renderStorefrontCategoryPageHtml,
+  renderStorefrontCheckoutPageHtml,
+  renderStorefrontOrderLookupPageHtml,
+  renderStorefrontSearchPageHtml,
+} from "./pages/multi-route-pages.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -279,5 +286,72 @@ describe("production-storefront", () => {
     assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert.match(html, /\$999999999999\.99/);
     assert.match(html, /entry && entry\.order \? entry\.order : entry/);
+  });
+
+  it("renders Schema.org Product JSON-LD on PDP and modular multi-route storefront pages with valid JS and zero em/en-dashes", () => {
+    const pdpHtml = renderProductionStorefrontHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      projections: SAMPLE_PROJECTIONS,
+      initialProductSlug: "kronos-field-75",
+      activeLocale: "zh-CN",
+      supportedLocales: ["en-US", "zh-CN", "de-DE", "ja-JP"],
+      siteOrigin: "https://shop.brand.test",
+      reviewSummary: { totalCount: 14, averageRating: 4.85 },
+    });
+    assert.match(pdpHtml, /<script type="application\/ld\+json">/);
+    assert.match(pdpHtml, /"@type":"Product"/);
+    assert.match(pdpHtml, /"priceCurrency":"USD"/);
+    assert.match(pdpHtml, /"ratingValue":4\.85/);
+    assert.match(pdpHtml, /hreflang="ja-JP"/);
+
+    const baseOpts = {
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      activeLocale: "zh-CN",
+      supportedLocales: ["en-US", "zh-CN", "de-DE", "ja-JP"],
+      siteOrigin: "https://shop.brand.test",
+      categories: [{ slug: "keyboards", name: "机械键盘" }],
+      freeShippingThresholdMinor: 10_000n,
+    };
+
+    const catHtml = renderStorefrontCategoryPageHtml({
+      ...baseOpts,
+      categorySlug: "keyboards",
+      categoryName: "机械键盘",
+      products: SAMPLE_PROJECTIONS,
+      sortBy: "PRICE_ASC",
+    });
+    const searchHtml = renderStorefrontSearchPageHtml({
+      ...baseOpts,
+      queryText: "Kronos",
+      totalCount: 2,
+      products: SAMPLE_PROJECTIONS,
+    });
+    const checkoutHtml = renderStorefrontCheckoutPageHtml(baseOpts);
+    const lookupHtml = renderStorefrontOrderLookupPageHtml({
+      ...baseOpts,
+      initialOrderRef: "SE-US-20261229-ABC123",
+    });
+    const accountHtml = renderStorefrontAccountPageHtml(baseOpts);
+
+    for (const html of [catHtml, searchHtml, checkoutHtml, lookupHtml, accountHtml]) {
+      assert.match(html, /^<!doctype html>/i);
+      assert.match(html, /<html lang="zh-CN">/);
+      assert.match(html, /hreflang="de-DE"/);
+      assert.equal(html.includes("—"), false);
+      assert.equal(html.includes("–"), false);
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      if (scriptMatch?.[1]) {
+        assert.doesNotThrow(() => new Function(scriptMatch[1]!));
+      }
+    }
+    assert.match(checkoutHtml, /\/rpc\/shipping\.quoteRates/);
+    assert.match(checkoutHtml, /\/rpc\/payments\.createIntent/);
+    assert.match(lookupHtml, /\/rpc\/orders\.lookupGuest/);
+    assert.match(lookupHtml, /\/rpc\/customers\.claimGuestOrder/);
+    assert.match(accountHtml, /\/rpc\/wishlist\.list/);
+    assert.match(accountHtml, /\/rpc\/customers\.exportGdprData/);
+    assert.match(accountHtml, /\/rpc\/customers\.anonymizeGdprAccount/);
   });
 });

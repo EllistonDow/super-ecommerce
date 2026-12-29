@@ -89,14 +89,18 @@ const PUBLIC_RPC = new Set([
   "shipping.quoteRates",
   "shipping.freeShippingProgress",
   "tax.quote",
+  "reviews.list",
 ]);
 const CUSTOMER_RPC = new Set([
   "customers.register", "customers.login", "customers.me",
   "customers.requestPasswordReset", "customers.confirmPasswordReset",
   "customers.claimGuestOrder",
+  "customers.exportGdprData", "customers.anonymizeGdprAccount",
   "customers.requestRma", "customers.listRmaRequests",
   "customers.saveAddress", "customers.listAddresses", "customers.listOrders", "customers.getOrder",
   "orders.lookupGuest",
+  "reviews.submit",
+  "wishlist.list", "wishlist.add", "wishlist.remove",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
@@ -168,6 +172,9 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["media.reorderAssets", "configurator:deploy_dag"],
   ["notifications.listDeliveries", "cockpit:read"],
   ["notifications.sendTest", "configurator:deploy_dag"],
+  ["reviews.moderate", "configurator:deploy_dag"],
+  ["analytics.getB2cMetrics", "cockpit:read"],
+  ["carts.scanAbandoned", "msi:route_and_sync"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";
@@ -654,7 +661,12 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         pathname === "/sitemap.xml" ||
         pathname.startsWith("/products/") ||
         localeRoute.strippedPath === "/" ||
-        localeRoute.strippedPath.startsWith("/products/"))
+        localeRoute.strippedPath.startsWith("/products/") ||
+        localeRoute.strippedPath.startsWith("/c/") ||
+        localeRoute.strippedPath === "/search" ||
+        localeRoute.strippedPath === "/checkout" ||
+        localeRoute.strippedPath === "/orders/lookup" ||
+        localeRoute.strippedPath === "/account")
     ) {
       return noStore(await core.fetch(request));
     }
