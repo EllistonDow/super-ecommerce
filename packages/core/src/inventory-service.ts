@@ -4,6 +4,7 @@
  * persistence (`stock_quants` table).
  */
 
+import { randomUUID } from "node:crypto";
 import {
   type AllocationStrategy,
   type PgPoolLike,
@@ -77,6 +78,38 @@ export interface StockReservationRecord {
   readonly ttlSeconds: number;
   readonly expiresAt: string;
   readonly createdAt: string;
+}
+
+export type InventoryMovementType =
+  | "ALLOCATE"
+  | "RELEASE"
+  | "DISPATCH"
+  | "RESTOCK_RESELLABLE"
+  | "QUARANTINE_DAMAGED"
+  | "REVERT_RESTOCK"
+  | "RESERVE"
+  | "RELEASE_RESERVATION"
+  | "CONVERT_RESERVATION"
+  | "MANUAL_ADJUST";
+
+export interface InventoryMovementRecord {
+  readonly movementId: string;
+  readonly warehouseId: string;
+  readonly variantId: string;
+  readonly movementType: InventoryMovementType;
+  readonly onHandDelta: number;
+  readonly reservedDelta: number;
+  readonly allocatedDelta: number;
+  readonly referenceId?: string;
+  readonly actor: string;
+  readonly createdAt: string;
+}
+
+export interface QuarantineStockRecord {
+  readonly warehouseId: string;
+  readonly variantId: string;
+  readonly quantityQuarantined: number;
+  readonly updatedAt: string;
 }
 
 export interface ReapedReservationEntry {
@@ -786,6 +819,243 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
     return res.rows.map((r) => this.hydrateSlot(r));
   }
 
+  private async recordMovement(
+    q: PgTxClient,
+    params: {
+      warehouseId: string;
+      variantId: string;
+      movementType: InventoryMovementType;
+      onHandDelta?: number;
+      reservedDelta?: number;
+      allocatedDelta?: number;
+      referenceId?: string;
+      actor?: string;
+      nowIso: string;
+    }
+  ): Promise<void> {
+    const movementId = `mov_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    await q.query(
+      `INSERT INTO msi_inventory_movements (
+         movement_id, warehouse_id, variant_id, movement_type,
+         on_hand_delta, reserved_delta, allocated_delta,
+         reference_id, actor, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)`,
+      [
+        movementId,
+        params.warehouseId,
+        params.variantId,
+        params.movementType,
+        Math.trunc(params.onHandDelta ?? 0),
+        Math.trunc(params.reservedDelta ?? 0),
+        Math.trunc(params.allocatedDelta ?? 0),
+        params.referenceId ?? null,
+        params.actor ?? "system",
+        params.nowIso,
+      ]
+    );
+  }
+
+  /**
+   * Synchronizes `catalog_availability_hot` and `catalog_channel_projections` inside the same
+   * ACID transaction whenever MSI slot stock changes so storefront availability never lags.
+   */
+  private async syncCatalogAvailabilityForVariants(
+    q: PgTxClient,
+    variantIds: readonly string[],
+    nowIso: string
+  ): Promise<void> {
+    const uniqueSkus = [...new Set(variantIds.filter(Boolean))];
+    if (uniqueSkus.length === 0) return;
+
+    const availBySku = new Map<string, number>();
+    for (const sku of uniqueSkus) {
+      const slotRes = await q.query<{
+        linked_to_channel: boolean | string;
+        quantity_on_hand: string | number;
+        quantity_reserved: string | number;
+        quantity_allocated: string | number;
+      }>(
+        `SELECT linked_to_channel, quantity_on_hand, quantity_reserved, quantity_allocated
+         FROM msi_stock_slots
+         WHERE variant_id = $1`,
+        [sku]
+      );
+      let totalAvail = 0;
+      for (const r of slotRes.rows) {
+        const linked =
+          r.linked_to_channel === true ||
+          r.linked_to_channel === "true" ||
+          r.linked_to_channel === "t";
+        if (!linked) continue;
+        totalAvail += Math.max(
+          0,
+          Number(r.quantity_on_hand) - Number(r.quantity_reserved) - Number(r.quantity_allocated)
+        );
+      }
+      availBySku.set(sku, totalAvail);
+    }
+
+    const touchedProductIds = new Set<string>();
+    for (const sku of uniqueSkus) {
+      const pvRes = await q.query<{ product_id: string }>(
+        `SELECT product_id::text AS product_id FROM product_variants WHERE sku = $1`,
+        [sku]
+      );
+      for (const row of pvRes.rows) {
+        if (row.product_id) touchedProductIds.add(row.product_id);
+      }
+    }
+    if (touchedProductIds.size === 0) return;
+
+    for (const productId of touchedProductIds) {
+      const projRes = await q.query<{
+        channel_slug: string;
+        product_id: string;
+        variants_snapshot: unknown;
+      }>(
+        `SELECT channel_slug, product_id::text AS product_id, variants_snapshot
+         FROM catalog_channel_projections
+         WHERE product_id = $1::uuid`,
+        [productId]
+      );
+
+      for (const proj of projRes.rows) {
+        const rawSnapshots =
+          typeof proj.variants_snapshot === "string"
+            ? (JSON.parse(proj.variants_snapshot || "[]") as Record<string, unknown>[])
+            : Array.isArray(proj.variants_snapshot)
+              ? (proj.variants_snapshot as Record<string, unknown>[])
+              : [];
+
+        let totalAvailableQty = 0;
+        const updatedSnapshots = rawSnapshots.map((snap) => {
+          const snapSku = String(snap["sku"] ?? "");
+          const nextAvail = availBySku.has(snapSku)
+            ? availBySku.get(snapSku)!
+            : Number(snap["availableQuantity"] ?? snap["availableQty"] ?? 0);
+          totalAvailableQty += Math.max(0, nextAvail);
+          return {
+            ...snap,
+            availableQuantity: nextAvail,
+            isInStock: nextAvail > 0,
+          };
+        });
+        const isInStock = totalAvailableQty > 0;
+
+        await q.query(
+          `UPDATE catalog_channel_projections
+           SET is_in_stock = $1,
+               total_available_qty = $2,
+               variants_snapshot = $3::jsonb,
+               updated_at = $4::timestamptz
+           WHERE channel_slug = $5 AND product_id = $6::uuid`,
+          [
+            isInStock,
+            totalAvailableQty,
+            JSON.stringify(updatedSnapshots),
+            nowIso,
+            proj.channel_slug,
+            productId,
+          ]
+        );
+
+        await q.query(
+          `INSERT INTO catalog_availability_hot (
+             channel_slug, product_id, is_in_stock, total_available_qty, updated_at
+           ) VALUES ($1, $2, $3, $4, $5::timestamptz)
+           ON CONFLICT (channel_slug, product_id) DO UPDATE SET
+             is_in_stock = excluded.is_in_stock,
+             total_available_qty = excluded.total_available_qty,
+             updated_at = excluded.updated_at`,
+          [proj.channel_slug, productId, isInStock, totalAvailableQty, nowIso]
+        );
+      }
+    }
+  }
+
+  async listInventoryMovements(
+    variantId?: string,
+    limit = 100
+  ): Promise<readonly InventoryMovementRecord[]> {
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const res = variantId
+      ? await this.pool.query<{
+          movement_id: string;
+          warehouse_id: string;
+          variant_id: string;
+          movement_type: InventoryMovementType;
+          on_hand_delta: string | number;
+          reserved_delta: string | number;
+          allocated_delta: string | number;
+          reference_id: string | null;
+          actor: string;
+          created_at: string;
+        }>(
+          `SELECT movement_id, warehouse_id, variant_id, movement_type,
+                  on_hand_delta, reserved_delta, allocated_delta,
+                  reference_id, actor, created_at
+           FROM msi_inventory_movements
+           WHERE variant_id = $1
+           ORDER BY created_at DESC
+           LIMIT $2`,
+          [variantId, safeLimit]
+        )
+      : await this.pool.query<{
+          movement_id: string;
+          warehouse_id: string;
+          variant_id: string;
+          movement_type: InventoryMovementType;
+          on_hand_delta: string | number;
+          reserved_delta: string | number;
+          allocated_delta: string | number;
+          reference_id: string | null;
+          actor: string;
+          created_at: string;
+        }>(
+          `SELECT movement_id, warehouse_id, variant_id, movement_type,
+                  on_hand_delta, reserved_delta, allocated_delta,
+                  reference_id, actor, created_at
+           FROM msi_inventory_movements
+           ORDER BY created_at DESC
+           LIMIT $1`,
+          [safeLimit]
+        );
+    return res.rows.map((r) => ({
+      movementId: r.movement_id,
+      warehouseId: r.warehouse_id,
+      variantId: r.variant_id,
+      movementType: r.movement_type,
+      onHandDelta: Number(r.on_hand_delta),
+      reservedDelta: Number(r.reserved_delta),
+      allocatedDelta: Number(r.allocated_delta),
+      referenceId: r.reference_id ?? undefined,
+      actor: r.actor,
+      createdAt: normalizeIsoTimestamp(r.created_at),
+    }));
+  }
+
+  async listQuarantineStock(limit = 100): Promise<readonly QuarantineStockRecord[]> {
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const res = await this.pool.query<{
+      warehouse_id: string;
+      variant_id: string;
+      quantity_quarantined: string | number;
+      updated_at: string;
+    }>(
+      `SELECT warehouse_id, variant_id, quantity_quarantined, updated_at
+       FROM msi_quarantine_stock
+       ORDER BY updated_at DESC
+       LIMIT $1`,
+      [safeLimit]
+    );
+    return res.rows.map((r) => ({
+      warehouseId: r.warehouse_id,
+      variantId: r.variant_id,
+      quantityQuarantined: Number(r.quantity_quarantined),
+      updatedAt: normalizeIsoTimestamp(r.updated_at),
+    }));
+  }
+
   async upsertExternalSlots(
     externalSlots: readonly WarehouseStockState[],
     options?: { preserveAllocated?: boolean },
@@ -828,7 +1098,19 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
             nowIso,
           ]
         );
+        await this.recordMovement(q, {
+          warehouseId: s.warehouseId,
+          variantId: s.variantId,
+          movementType: "MANUAL_ADJUST",
+          onHandDelta: s.quantityOnHand,
+          nowIso,
+        });
       }
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        sorted.map((s) => s.variantId),
+        nowIso
+      );
       return sorted.length;
     });
   }
@@ -925,7 +1207,21 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
             available: 0,
           });
         }
+        await this.recordMovement(q, {
+          warehouseId: slice.warehouseId,
+          variantId: slice.variantId,
+          movementType: "ALLOCATE",
+          allocatedDelta: slice.quantityAllocated,
+          referenceId: slice.lineId,
+          nowIso,
+        });
       }
+
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        sortedSlices.map((s) => s.variantId),
+        nowIso
+      );
 
       return {
         shipmentCount: rustPlan.shipmentCount,
@@ -953,7 +1249,20 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
            WHERE warehouse_id = $3 AND variant_id = $4`,
           [slice.quantityAllocated, nowIso, slice.warehouseId, slice.variantId]
         );
+        await this.recordMovement(q, {
+          warehouseId: slice.warehouseId,
+          variantId: slice.variantId,
+          movementType: "RELEASE",
+          allocatedDelta: -slice.quantityAllocated,
+          referenceId: slice.lineId,
+          nowIso,
+        });
       }
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        sorted.map((s) => s.variantId),
+        nowIso
+      );
     });
   }
 
@@ -976,9 +1285,33 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
                WHERE warehouse_id = $3 AND variant_id = $4`,
               [slice.quantityReturned, nowIso, slice.warehouseId, slice.variantId]
             );
+            await this.recordMovement(q, {
+              warehouseId: slice.warehouseId,
+              variantId: slice.variantId,
+              movementType: "RESTOCK_RESELLABLE",
+              onHandDelta: slice.quantityReturned,
+              referenceId: slice.lineId,
+              nowIso,
+            });
+          } else {
+            // Fulfilled DAMAGED_QUARANTINE units already left sellable on_hand at dispatch;
+            // track them in msi_quarantine_stock without double-deducting sellable inventory.
+            await q.query(
+              `INSERT INTO msi_quarantine_stock (warehouse_id, variant_id, quantity_quarantined, updated_at)
+               VALUES ($1, $2, $3, $4::timestamptz)
+               ON CONFLICT (warehouse_id, variant_id) DO UPDATE SET
+                 quantity_quarantined = msi_quarantine_stock.quantity_quarantined + excluded.quantity_quarantined,
+                 updated_at = excluded.updated_at`,
+              [slice.warehouseId, slice.variantId, slice.quantityReturned, nowIso]
+            );
+            await this.recordMovement(q, {
+              warehouseId: slice.warehouseId,
+              variantId: slice.variantId,
+              movementType: "QUARANTINE_DAMAGED",
+              referenceId: slice.lineId,
+              nowIso,
+            });
           }
-          // Fulfilled DAMAGED_QUARANTINE units already left sellable on_hand at dispatch;
-          // leave sellable slot counters untouched to prevent double deduction.
           continue;
         }
 
@@ -1004,7 +1337,34 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
             slice.variantId,
           ]
         );
+        if (slice.condition === "DAMAGED_QUARANTINE") {
+          await q.query(
+            `INSERT INTO msi_quarantine_stock (warehouse_id, variant_id, quantity_quarantined, updated_at)
+             VALUES ($1, $2, $3, $4::timestamptz)
+             ON CONFLICT (warehouse_id, variant_id) DO UPDATE SET
+               quantity_quarantined = msi_quarantine_stock.quantity_quarantined + excluded.quantity_quarantined,
+               updated_at = excluded.updated_at`,
+            [slice.warehouseId, slice.variantId, slice.quantityReturned, nowIso]
+          );
+        }
+        await this.recordMovement(q, {
+          warehouseId: slice.warehouseId,
+          variantId: slice.variantId,
+          movementType:
+            slice.condition === "DAMAGED_QUARANTINE"
+              ? "QUARANTINE_DAMAGED"
+              : "RESTOCK_RESELLABLE",
+          onHandDelta: -onHandDelta,
+          allocatedDelta: -slice.quantityReturned,
+          referenceId: slice.lineId,
+          nowIso,
+        });
       }
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        valid.map((s) => s.variantId),
+        nowIso
+      );
     });
     return valid.map((s) => ({ ...s }));
   }
@@ -1031,7 +1391,26 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
                WHERE warehouse_id = $3 AND variant_id = $4`,
               [slice.quantityReturned, nowIso, slice.warehouseId, slice.variantId]
             );
+          } else {
+            await q.query(
+              `UPDATE msi_quarantine_stock
+               SET quantity_quarantined = CASE
+                     WHEN quantity_quarantined - $1 < 0 THEN 0
+                     ELSE quantity_quarantined - $1
+                   END,
+                   updated_at = $2::timestamptz
+               WHERE warehouse_id = $3 AND variant_id = $4`,
+              [slice.quantityReturned, nowIso, slice.warehouseId, slice.variantId]
+            );
           }
+          await this.recordMovement(q, {
+            warehouseId: slice.warehouseId,
+            variantId: slice.variantId,
+            movementType: "REVERT_RESTOCK",
+            onHandDelta: slice.condition === "RESELLABLE" ? -slice.quantityReturned : 0,
+            referenceId: slice.lineId,
+            nowIso,
+          });
           continue;
         }
 
@@ -1051,7 +1430,33 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
             slice.variantId,
           ]
         );
+        if (slice.condition === "DAMAGED_QUARANTINE") {
+          await q.query(
+            `UPDATE msi_quarantine_stock
+             SET quantity_quarantined = CASE
+                   WHEN quantity_quarantined - $1 < 0 THEN 0
+                   ELSE quantity_quarantined - $1
+                 END,
+                 updated_at = $2::timestamptz
+             WHERE warehouse_id = $3 AND variant_id = $4`,
+            [slice.quantityReturned, nowIso, slice.warehouseId, slice.variantId]
+          );
+        }
+        await this.recordMovement(q, {
+          warehouseId: slice.warehouseId,
+          variantId: slice.variantId,
+          movementType: "REVERT_RESTOCK",
+          onHandDelta,
+          allocatedDelta: slice.quantityReturned,
+          referenceId: slice.lineId,
+          nowIso,
+        });
       }
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        valid.map((s) => s.variantId),
+        nowIso
+      );
     });
   }
 
@@ -1084,7 +1489,21 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
             slice.variantId,
           ]
         );
+        await this.recordMovement(q, {
+          warehouseId: slice.warehouseId,
+          variantId: slice.variantId,
+          movementType: "DISPATCH",
+          onHandDelta: -slice.quantityAllocated,
+          allocatedDelta: -slice.quantityAllocated,
+          referenceId: slice.lineId,
+          nowIso,
+        });
       }
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        valid.map((s) => s.variantId),
+        nowIso
+      );
     });
   }
 
@@ -1439,7 +1858,20 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
            WHERE warehouse_id = $3 AND variant_id = $4`,
           [agg.qty, reapedAtIso, agg.warehouseId, agg.variantId]
         );
+        await this.recordMovement(q, {
+          warehouseId: agg.warehouseId,
+          variantId: agg.variantId,
+          movementType: "RELEASE_RESERVATION",
+          reservedDelta: -agg.qty,
+          nowIso: reapedAtIso,
+        });
       }
+
+      await this.syncCatalogAvailabilityForVariants(
+        q,
+        sortedSlots.map((agg) => agg.variantId),
+        reapedAtIso
+      );
 
       return {
         reapedAtIso,

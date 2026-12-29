@@ -6,6 +6,9 @@ import {
   SEEDED_ADMIN_ACCOUNTS,
   type AdminPermission,
   type AdminPrincipal,
+  type OrderAddressSnapshot,
+  type ShippingRatePort,
+  type TaxCalculatorPort,
 } from "@super-ecommerce/core";
 import { jsonResponse, type createSuperCommerceGateway } from "./index.ts";
 import { ProductionCheckoutError, ProductionCheckoutService, productionCheckoutPolicyFromEnv, type ProductionCheckoutPolicy } from "./production-checkout.ts";
@@ -36,6 +39,8 @@ export interface ProductionAccessOptions {
   readonly authRateLimiter?: AuthRateLimiter;
   readonly trustProxy?: boolean;
   readonly allowedCorsOrigins?: readonly string[];
+  readonly taxCalculator?: TaxCalculatorPort;
+  readonly shippingRatePort?: ShippingRatePort;
 }
 
 export function parseCorsOriginsEnv(raw: string | undefined): string[] {
@@ -76,7 +81,7 @@ const CUSTOMER_RPC = new Set([
   "customers.requestPasswordReset", "customers.confirmPasswordReset",
   "customers.requestRma", "customers.listRmaRequests",
   "customers.saveAddress", "customers.listAddresses", "customers.listOrders", "customers.getOrder",
-  "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.applyVoucher", "carts.mergeGuestCart",
+  "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
 const ADMIN_RPC = new Map<string, AdminPermission>([
@@ -334,7 +339,8 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     : new ProductionCheckoutService({
         pool: core.pgPool, payments: core.paymentIntentService, inventory: core.inventoryService,
         orders: core.ordersRepo, ledger: core.subledger, outbox: core.outboxService,
-        discounts: core.discountsService,
+        discounts: core.discountsService, customers: core.customersService,
+        taxCalculator: access.taxCalculator, shippingRatePort: access.shippingRatePort,
       }, access.checkoutPolicy);
 
   async function activeCart(id: unknown) {
@@ -428,12 +434,34 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     }
     try {
       if (procedure === "payments.createIntent") {
-        const { idempotencyKey: retryKey, cartId } = body;
+        const {
+          idempotencyKey: retryKey,
+          cartId,
+          shippingAddress,
+          billingAddress,
+          shippingAddressId,
+          shippingMethodCode,
+          applyStoreCredit,
+          locale,
+        } = body;
         if (typeof retryKey !== "string" || !retryKey.trim() || retryKey.length > 200 || typeof cartId !== "string" || !cartId) {
           return deny(400, "Valid cartId and idempotencyKey required");
         }
         if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
-        return noStore(jsonResponse({ ok: true, data: await checkout.createIntent({ customerId, cartId, retryKey }) }));
+        return noStore(jsonResponse({
+          ok: true,
+          data: await checkout.createIntent({
+            customerId,
+            cartId,
+            retryKey,
+            shippingAddress: shippingAddress as OrderAddressSnapshot | undefined,
+            billingAddress: billingAddress as OrderAddressSnapshot | undefined,
+            shippingAddressId: typeof shippingAddressId === "string" ? shippingAddressId : undefined,
+            shippingMethodCode: typeof shippingMethodCode === "string" ? shippingMethodCode : undefined,
+            applyStoreCredit: applyStoreCredit === true,
+            locale: typeof locale === "string" ? locale : undefined,
+          }),
+        }));
       }
       if (procedure === "checkout.complete") {
         const { checkoutId, paymentIntentId } = body;

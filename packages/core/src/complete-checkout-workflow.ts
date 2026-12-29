@@ -55,12 +55,30 @@ export interface StoreCreditLedger {
   restore(customerId: string, ledgerTxId: string, amount: MinorUnits): Promise<void>;
 }
 
+export interface OrderAddressSnapshot {
+  readonly label?: string;
+  readonly recipientName: string;
+  readonly line1: string;
+  readonly line2?: string;
+  readonly city: string;
+  readonly postalCode: string;
+  readonly countryCode: string;
+  readonly phone?: string;
+}
+
 export interface OrderRecord {
   readonly orderId: string;
+  readonly orderNumber?: string;
   readonly checkoutId: string;
   readonly channelSlug: string;
   readonly customerId?: string;
+  readonly guestEmail?: string;
+  readonly locale?: string;
   readonly currencyCode: string;
+  readonly shippingAddress?: OrderAddressSnapshot;
+  readonly billingAddress?: OrderAddressSnapshot;
+  readonly shippingMethodCode?: string;
+  readonly shippingMethodName?: string;
   readonly pricing: CartCalculationResult;
   readonly shipments: readonly ShipmentSlice[];
   readonly paymentStatus?:

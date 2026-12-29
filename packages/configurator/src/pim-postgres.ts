@@ -208,12 +208,42 @@ async function writeCatalog(
         [storedVariant.id, channel.id, listing.isPublished, listing.priceAmount, listing.compareAtAmount ?? null],
       );
       if (!listing.isPublished) continue;
-      const { rows: [stock] } = await tx.query<{ quantity: string }>(
-        `SELECT LEAST(COALESCE(SUM(GREATEST(q.quantity_on_hand - q.quantity_reserved - q.quantity_allocated, 0)), 0), 2147483647)::text AS quantity
-         FROM stock_quants q JOIN channel_warehouses cw ON cw.warehouse_id = q.warehouse_id
-         WHERE q.variant_id = $1::uuid AND cw.channel_id = $2::uuid`,
-        [storedVariant.id, channel.id],
+      // Unified Inventory Source of Truth: read live available stock from `msi_stock_slots` first
+      // (the same table written by checkout, RMA, and Admin), falling back to legacy `stock_quants`
+      // only when no operational MSI slots exist for this SKU yet.
+      const msiStockRes = await tx.query<{
+        linked_to_channel: boolean | string;
+        quantity_on_hand: string | number;
+        quantity_reserved: string | number;
+        quantity_allocated: string | number;
+      }>(
+        `SELECT linked_to_channel, quantity_on_hand, quantity_reserved, quantity_allocated
+         FROM msi_stock_slots
+         WHERE variant_id = $1`,
+        [variant.sku],
       );
+      let availableQty = 0;
+      if (msiStockRes.rows.length > 0) {
+        for (const r of msiStockRes.rows) {
+          const linked =
+            r.linked_to_channel === true ||
+            r.linked_to_channel === "true" ||
+            r.linked_to_channel === "t";
+          if (!linked) continue;
+          availableQty += Math.max(
+            0,
+            Number(r.quantity_on_hand) - Number(r.quantity_reserved) - Number(r.quantity_allocated),
+          );
+        }
+      } else {
+        const { rows: [stock] } = await tx.query<{ quantity: string }>(
+          `SELECT LEAST(COALESCE(SUM(GREATEST(q.quantity_on_hand - q.quantity_reserved - q.quantity_allocated, 0)), 0), 2147483647)::text AS quantity
+           FROM stock_quants q JOIN channel_warehouses cw ON cw.warehouse_id = q.warehouse_id
+           WHERE q.variant_id = $1::uuid AND cw.channel_id = $2::uuid`,
+          [storedVariant.id, channel.id],
+        );
+        availableQty = Number(stock?.quantity ?? "0");
+      }
       const projection = buildCatalogChannelProjection({
         channel,
         product: {
@@ -225,7 +255,7 @@ async function writeCatalog(
         listingsByVariantId: new Map([[storedVariant.id, {
           ...listing, variantId: storedVariant.id, channelId: channel.id, tierPrices: [],
         }]]),
-        availableQtyByVariantId: new Map([[storedVariant.id, Number(stock?.quantity ?? "0")]]),
+        availableQtyByVariantId: new Map([[storedVariant.id, availableQty]]),
       });
       if (projection) await upsertCatalogProjection(tx, projection, "PIM");
     }

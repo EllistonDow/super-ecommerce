@@ -3,6 +3,7 @@ import {
   calculateCart,
   type CandidateOrderDiscount,
   type CartCalculationResult,
+  type PriceTier,
   type TaxInclusionMode,
 } from "@super-ecommerce/kernel";
 import {
@@ -10,16 +11,29 @@ import {
   type AllocationStrategy, type PgPoolLike, type PgQueryable, type PgTxClient, type StockAvailabilityMode,
 } from "@super-ecommerce/db";
 import {
-  InsufficientStockError, type OrderRecord, type PgDiscountsAndVouchersService,
-  type PgDoubleEntryLedgerService, type PgMsiInventoryService,
-  type PgOrdersRepository, type PgStripePaymentIntentService, type PgTransactionalOutboxService,
+  generateHumanReadableOrderNumber,
+  InsufficientStockError,
+  type OrderAddressSnapshot,
+  type OrderRecord,
+  type PgCustomersService,
+  type PgDiscountsAndVouchersService,
+  type PgDoubleEntryLedgerService,
+  type PgMsiInventoryService,
+  type PgOrdersRepository,
+  type PgStripePaymentIntentService,
+  type PgTransactionalOutboxService,
   type ShipmentSlice,
+  type ShippingRatePort,
+  type TaxCalculatorPort,
 } from "@super-ecommerce/core";
 
 export interface ProductionCheckoutPolicy {
+  /** Single channel slug, or `"*"` to accept any active channel with `checkout_enabled = true`. */
   readonly channelSlug: string;
   readonly taxRateBps: number;
   readonly shippingMinor: bigint;
+  readonly minMarginBps?: number;
+  readonly allowAllActiveChannels?: boolean;
 }
 
 const QUOTE_TTL_MS = 15 * 60_000;
@@ -33,7 +47,15 @@ export function productionCheckoutPolicyFromEnv(env: NodeJS.ProcessEnv): Product
   if (!channelSlug || !tax || !shipping || !/^\d{1,5}$/.test(tax) || !/^\d{1,8}$/.test(shipping)) return;
   const taxRateBps = Number(tax);
   if (taxRateBps > 10_000) return;
-  return { channelSlug, taxRateBps, shippingMinor: BigInt(shipping) };
+  const rawMargin = env["SUPER_CHECKOUT_MIN_MARGIN_BPS"]?.trim();
+  const minMarginBps = rawMargin && /^\d{1,4}$/.test(rawMargin) ? Number(rawMargin) : undefined;
+  return {
+    channelSlug,
+    taxRateBps,
+    shippingMinor: BigInt(shipping),
+    minMarginBps,
+    allowAllActiveChannels: channelSlug === "*",
+  };
 }
 
 export class ProductionCheckoutError extends Error {
@@ -61,6 +83,12 @@ interface CheckoutRow {
   payment_blocked: boolean | string;
   voucher_code?: string | null;
   voucher_consumed?: boolean | string;
+  shipping_address_json?: unknown;
+  billing_address_json?: unknown;
+  shipping_method_code?: string | null;
+  store_credit_applied_minor?: string | number | null;
+  store_credit_ledger_tx_id?: string | null;
+  applied_promotion_ids_json?: unknown;
 }
 
 function isTrueFlag(value: boolean | string | undefined | null) {
@@ -71,17 +99,83 @@ function blockedPayment(quote: CheckoutRow) {
   return isTrueFlag(quote.payment_blocked);
 }
 
-interface CartRow { cart_id: string; channel_slug: string; status: string; voucher_code?: string | null }
+interface CartRow {
+  cart_id: string;
+  channel_slug: string;
+  status: string;
+  voucher_code?: string | null;
+  shipping_address_json?: unknown;
+}
+
 interface ChannelRow {
   id: string;
   currency_code: string;
   tax_inclusion_mode: TaxInclusionMode;
   stock_availability_mode: StockAvailabilityMode;
   allocation_strategy: AllocationStrategy;
+  checkout_enabled?: boolean | string | null;
+  default_tax_rate_bps?: string | number | null;
+  default_shipping_minor?: string | number | null;
+  min_margin_bps?: string | number | null;
 }
 
 function storedJson<T>(value: unknown): T {
   return deserializeWithBigInt<T>(typeof value === "string" ? value : JSON.stringify(value));
+}
+
+function parseOptionalJson<T>(value: unknown): T | undefined {
+  if (value === null || value === undefined) return undefined;
+  return storedJson<T>(value);
+}
+
+function parseTierPrices(raw: unknown): PriceTier[] {
+  if (!raw) return [];
+  const parsed = storedJson<unknown>(raw);
+  if (!Array.isArray(parsed)) return [];
+  const tiers: PriceTier[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const minQty = Number(rec["minQuantity"] ?? rec["min_quantity"] ?? 0);
+    const rawPrice = rec["unitPrice"] ?? rec["unit_price"];
+    if (Number.isInteger(minQty) && minQty >= 1 && rawPrice !== undefined && rawPrice !== null) {
+      tiers.push({ minQuantity: minQty, unitPrice: BigInt(String(rawPrice)) });
+    }
+  }
+  return tiers;
+}
+
+function normalizeAddressSnapshot(raw: unknown): OrderAddressSnapshot | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const recipientName = typeof r["recipientName"] === "string" ? r["recipientName"].trim() : "";
+  const line1 = typeof r["line1"] === "string" ? r["line1"].trim() : "";
+  const city = typeof r["city"] === "string" ? r["city"].trim() : "";
+  const postalCode = typeof r["postalCode"] === "string" ? r["postalCode"].trim() : "";
+  const countryCode = typeof r["countryCode"] === "string" ? r["countryCode"].trim().toUpperCase() : "";
+  if (!recipientName || !line1 || !city || !postalCode || !countryCode) return undefined;
+  return {
+    label: typeof r["label"] === "string" && r["label"].trim() ? r["label"].trim() : "Shipping",
+    recipientName,
+    line1,
+    line2: typeof r["line2"] === "string" && r["line2"].trim() ? r["line2"].trim() : undefined,
+    city,
+    postalCode,
+    countryCode,
+    phone: typeof r["phone"] === "string" && r["phone"].trim() ? r["phone"].trim() : undefined,
+  };
+}
+
+export interface CreateCheckoutIntentInput {
+  readonly cartId: string;
+  readonly customerId: string;
+  readonly retryKey: string;
+  readonly shippingAddress?: OrderAddressSnapshot;
+  readonly billingAddress?: OrderAddressSnapshot;
+  readonly shippingAddressId?: string;
+  readonly shippingMethodCode?: string;
+  readonly applyStoreCredit?: boolean;
+  readonly locale?: string;
 }
 
 export class ProductionCheckoutService {
@@ -93,6 +187,9 @@ export class ProductionCheckoutService {
     ledger: PgDoubleEntryLedgerService;
     outbox: PgTransactionalOutboxService;
     discounts?: PgDiscountsAndVouchersService;
+    customers?: PgCustomersService;
+    taxCalculator?: TaxCalculatorPort;
+    shippingRatePort?: ShippingRatePort;
   };
   private readonly policy?: ProductionCheckoutPolicy;
 
@@ -110,22 +207,100 @@ export class ProductionCheckoutService {
 
   private activeCart(cartId: string, customerId: string, runner: PgQueryable, lock = false) {
     return runner.query<CartRow>(
-      `SELECT cart_id, channel_slug, status, voucher_code FROM carts
+      `SELECT cart_id, channel_slug, status, voucher_code, shipping_address_json FROM carts
        WHERE cart_id = $1 AND customer_id = $2 AND status = 'ACTIVE'${lock ? " FOR UPDATE" : ""}`,
       [cartId, customerId],
     ).then((res) => res.rows[0]);
   }
 
-  private async createQuote(input: { checkoutId: string; cartId: string; customerId: string }, policy: ProductionCheckoutPolicy) {
+  private async resolveShippingAddress(
+    input: CreateCheckoutIntentInput,
+    cart: CartRow,
+    tx: PgTxClient
+  ): Promise<OrderAddressSnapshot | undefined> {
+    if (input.shippingAddress) {
+      return normalizeAddressSnapshot(input.shippingAddress);
+    }
+    if (input.shippingAddressId) {
+      const addrRes = await tx.query<{
+        label: string;
+        recipient_name: string;
+        line1: string;
+        line2: string | null;
+        city: string;
+        postal_code: string;
+        country_code: string;
+        phone: string | null;
+      }>(
+        `SELECT label, recipient_name, line1, line2, city, postal_code, country_code, phone
+         FROM customer_addresses
+         WHERE address_id = $1 AND customer_id = $2`,
+        [input.shippingAddressId, input.customerId]
+      );
+      const a = addrRes.rows[0];
+      if (!a) {
+        throw new ProductionCheckoutError(404, "Selected shipping address not found");
+      }
+      return {
+        label: a.label,
+        recipientName: a.recipient_name,
+        line1: a.line1,
+        line2: a.line2 ?? undefined,
+        city: a.city,
+        postalCode: a.postal_code,
+        countryCode: a.country_code,
+        phone: a.phone ?? undefined,
+      };
+    }
+    const cartAddr = normalizeAddressSnapshot(parseOptionalJson(cart.shipping_address_json));
+    if (cartAddr) return cartAddr;
+
+    const defaultAddrRes = await tx.query<{
+      label: string;
+      recipient_name: string;
+      line1: string;
+      line2: string | null;
+      city: string;
+      postal_code: string;
+      country_code: string;
+      phone: string | null;
+    }>(
+      `SELECT label, recipient_name, line1, line2, city, postal_code, country_code, phone
+       FROM customer_addresses
+       WHERE customer_id = $1 AND is_default_shipping = true
+       LIMIT 1`,
+      [input.customerId]
+    );
+    const def = defaultAddrRes.rows[0];
+    if (!def) return undefined;
+    return {
+      label: def.label,
+      recipientName: def.recipient_name,
+      line1: def.line1,
+      line2: def.line2 ?? undefined,
+      city: def.city,
+      postalCode: def.postal_code,
+      countryCode: def.country_code,
+      phone: def.phone ?? undefined,
+    };
+  }
+
+  private async createQuote(input: CreateCheckoutIntentInput & { checkoutId: string }, policy: ProductionCheckoutPolicy) {
     return this.deps.pool.withTransaction(async (tx) => {
       const cart = await this.activeCart(input.cartId, input.customerId, tx);
       if (!cart) throw new ProductionCheckoutError(404, "Active cart not found");
-      if (cart.channel_slug !== policy.channelSlug) throw new ProductionCheckoutError(422, "Checkout is not available for this channel");
+      const multiChannelMode = policy.allowAllActiveChannels === true || policy.channelSlug === "*";
+      if (!multiChannelMode && cart.channel_slug !== policy.channelSlug) {
+        throw new ProductionCheckoutError(422, "Checkout is not available for this channel");
+      }
       const { rows: [channel] } = await tx.query<ChannelRow>(
-        `SELECT id, currency_code, tax_inclusion_mode, stock_availability_mode, allocation_strategy
-         FROM channels WHERE slug = $1 AND is_active = true`, [policy.channelSlug],
+        `SELECT id, currency_code, tax_inclusion_mode, stock_availability_mode, allocation_strategy,
+                checkout_enabled, default_tax_rate_bps, default_shipping_minor, min_margin_bps
+         FROM channels WHERE slug = $1 AND is_active = true`, [cart.channel_slug],
       );
-      if (!channel) throw new ProductionCheckoutError(422, "Checkout is not available for this channel");
+      if (!channel || (channel.checkout_enabled !== undefined && channel.checkout_enabled !== null && !isTrueFlag(channel.checkout_enabled))) {
+        throw new ProductionCheckoutError(422, "Checkout is not available for this channel");
+      }
       const { rows: lines } = await tx.query<{ variant_id: string; quantity: string | number }>(
         `SELECT variant_id, quantity FROM cart_lines WHERE cart_id = $1 ORDER BY variant_id ASC LIMIT 101`, [cart.cart_id],
       );
@@ -135,45 +310,137 @@ export class ProductionCheckoutService {
       }
       const variantIds = lines.map((line) => line.variant_id);
       const placeholders = variantIds.map((_, i) => `$${i + 2}`).join(", ");
-      const { rows: prices } = await tx.query<{ variant_id: string; sku: string; price_amount: string }>(
-        `SELECT l.variant_id, v.sku, l.price_amount
+      const { rows: prices } = await tx.query<{
+        variant_id: string;
+        sku: string;
+        price_amount: string;
+        cost_amount: string | null;
+        tier_prices: unknown;
+        weight_grams: string | number | null;
+      }>(
+        `SELECT l.variant_id, v.sku, l.price_amount, l.cost_amount, l.tier_prices, v.weight_grams
          FROM variant_channel_listings l JOIN product_variants v ON v.id = l.variant_id
          WHERE l.channel_id = $1 AND l.is_published = true AND l.variant_id IN (${placeholders})`,
         [channel.id, ...variantIds],
       );
       const byVariant = new Map(prices.map((price) => [price.variant_id, price]));
-      const kernelLines = lines.map((line) => {
+
+      const shippingAddress = await this.resolveShippingAddress(input, cart, tx);
+      const billingAddress = normalizeAddressSnapshot(input.billingAddress) ?? shippingAddress;
+      const effectiveMinMarginBps =
+        policy.minMarginBps ?? Number(channel.min_margin_bps ?? 0);
+
+      // Resolve active channel promotions (catalogue line discounts + order promotions)
+      const nowIso = new Date().toISOString();
+      const activePromos = this.deps.discounts
+        ? await this.deps.discounts.listActivePromotionsForChannel(cart.channel_slug, nowIso, tx)
+        : [];
+      const lineLevelPromoBundle = this.deps.discounts
+        ? this.deps.discounts.buildKernelDiscountsFromPromotions(activePromos, 0n)
+        : { candidateLineDiscounts: [], candidateOrderDiscounts: [], eligiblePromotionIds: [] };
+
+      let totalWeightGrams = 0;
+      let rawMerchandiseEstimate = 0n;
+      const baseTaxRateBps =
+        multiChannelMode && channel.default_tax_rate_bps != null
+          ? Number(channel.default_tax_rate_bps)
+          : policy.taxRateBps;
+      let effectiveShippingMinor =
+        multiChannelMode && channel.default_shipping_minor != null
+          ? BigInt(channel.default_shipping_minor)
+          : policy.shippingMinor;
+      let resolvedShippingMethodCode = input.shippingMethodCode?.trim() || "standard";
+
+      for (const line of lines) {
         const price = byVariant.get(line.variant_id);
         if (!price || price.price_amount == null) {
           throw new ProductionCheckoutError(422, "A cart variant is not published in this channel");
         }
-        const baseUnitPrice = BigInt(price.price_amount);
-        if (baseUnitPrice > MAX_STRIPE_AMOUNT) {
+        const unitPrice = BigInt(price.price_amount);
+        if (unitPrice > MAX_STRIPE_AMOUNT) {
           throw new ProductionCheckoutError(422, "Checkout total is outside the supported payment range");
         }
+        totalWeightGrams += Math.max(0, Number(price.weight_grams ?? 0)) * Number(line.quantity);
+        rawMerchandiseEstimate += unitPrice * BigInt(line.quantity);
+      }
+
+      if (this.deps.shippingRatePort && shippingAddress?.countryCode) {
+        const rateOptions = await this.deps.shippingRatePort.quoteRates({
+          channelSlug: cart.channel_slug,
+          currencyCode: channel.currency_code.trim(),
+          destinationCountry: shippingAddress.countryCode,
+          destinationPostalCode: shippingAddress.postalCode,
+          totalWeightGrams,
+          subtotalNetAmount: rawMerchandiseEstimate,
+        });
+        const chosen = input.shippingMethodCode
+          ? rateOptions.find((opt) => opt.code === input.shippingMethodCode)
+          : rateOptions[0];
+        if (chosen) {
+          effectiveShippingMinor = chosen.amountMinor;
+          resolvedShippingMethodCode = chosen.code;
+        }
+      }
+
+      let effectiveTaxRateBps = baseTaxRateBps;
+      if (this.deps.taxCalculator && shippingAddress?.countryCode) {
+        const taxQuote = await this.deps.taxCalculator.quoteTax({
+          channelSlug: cart.channel_slug,
+          currencyCode: channel.currency_code.trim(),
+          destinationCountry: shippingAddress.countryCode,
+          destinationPostalCode: shippingAddress.postalCode,
+          subtotalNetAmount: rawMerchandiseEstimate,
+          shippingNetAmount: effectiveShippingMinor,
+        });
+        effectiveTaxRateBps = taxQuote.taxRateBps;
+      }
+
+      const kernelLines = lines.map((line) => {
+        const price = byVariant.get(line.variant_id)!;
+        const baseUnitPrice = BigInt(price.price_amount);
         return {
           lineId: `line_${line.variant_id}`,
           variantId: price.sku,
           quantity: Number(line.quantity),
           baseUnitPrice,
-          taxRateBps: policy.taxRateBps,
+          tierPrices: parseTierPrices(price.tier_prices),
+          taxRateBps: effectiveTaxRateBps,
+          candidateLineDiscounts: [...lineLevelPromoBundle.candidateLineDiscounts],
+          unitCostAmount:
+            price.cost_amount !== null && price.cost_amount !== undefined
+              ? BigInt(price.cost_amount)
+              : undefined,
+          minMarginBps: effectiveMinMarginBps,
         };
       });
+
       const baseCalcInput = {
-        currencyCode: channel.currency_code,
+        currencyCode: channel.currency_code.trim(),
         taxMode: channel.tax_inclusion_mode,
-        shippingBaseAmount: policy.shippingMinor,
-        shippingTaxRateBps: policy.taxRateBps,
+        shippingBaseAmount: effectiveShippingMinor,
+        shippingTaxRateBps: effectiveTaxRateBps,
         lines: kernelLines,
       };
+      const preDiscount = calculateCart(baseCalcInput);
+      const preDiscountMerchandiseNet =
+        preDiscount.totalNetAmount - preDiscount.shippingNetAmount;
+
+      const orderLevelPromoBundle = this.deps.discounts
+        ? this.deps.discounts.buildKernelDiscountsFromPromotions(
+            activePromos,
+            preDiscountMerchandiseNet
+          )
+        : { candidateLineDiscounts: [], candidateOrderDiscounts: [], eligiblePromotionIds: [] };
+
       let appliedVoucherCode: string | null = null;
-      let candidateOrderDiscounts: CandidateOrderDiscount[] | undefined;
+      const candidateOrderDiscounts: CandidateOrderDiscount[] = [
+        ...orderLevelPromoBundle.candidateOrderDiscounts,
+      ];
       if (cart.voucher_code && this.deps.discounts) {
-        const preDiscount = calculateCart(baseCalcInput);
         const resolved = await this.deps.discounts.resolveActiveVoucherForCart({
           code: cart.voucher_code,
-          channelSlug: policy.channelSlug,
-          subtotalNetAmount: preDiscount.subtotalNetAmount,
+          channelSlug: cart.channel_slug,
+          subtotalNetAmount: preDiscountMerchandiseNet,
         }, tx);
         if (!resolved.valid || !resolved.voucher || !resolved.discountRecord) {
           throw new ProductionCheckoutError(
@@ -182,22 +449,60 @@ export class ProductionCheckoutService {
           );
         }
         appliedVoucherCode = resolved.voucher.code;
-        candidateOrderDiscounts = [resolved.discountRecord];
+        candidateOrderDiscounts.push(resolved.discountRecord);
       }
+
       const pricing = calculateCart(
-        candidateOrderDiscounts ? { ...baseCalcInput, candidateOrderDiscounts } : baseCalcInput,
+        candidateOrderDiscounts.length > 0
+          ? { ...baseCalcInput, candidateOrderDiscounts }
+          : baseCalcInput,
       );
       if (pricing.totalGrossAmount <= 0n || pricing.totalGrossAmount > MAX_STRIPE_AMOUNT) {
         throw new ProductionCheckoutError(422, "Checkout total is outside the supported payment range");
       }
+
+      // Optional Store Credit split (preserves positive net Stripe cash >= 1 minor unit for PI binding)
+      let storeCreditApplied = 0n;
+      if (input.applyStoreCredit && this.deps.customers && pricing.totalGrossAmount > 1n) {
+        const availableCredit = await this.deps.customers.getBalance(input.customerId, tx);
+        if (availableCredit > 0n) {
+          const maxCredit = pricing.totalGrossAmount - 1n;
+          storeCreditApplied = availableCredit > maxCredit ? maxCredit : availableCredit;
+        }
+      }
+
+      const appliedPromotionIds = Array.from(
+        new Set([
+          ...lineLevelPromoBundle.eligiblePromotionIds,
+          ...orderLevelPromoBundle.eligiblePromotionIds,
+        ])
+      );
+
       await tx.query(
-        `INSERT INTO production_checkouts (checkout_id, cart_id, customer_id, channel_slug, pricing_json,
-                                            stock_availability_mode, allocation_strategy, expires_at, voucher_code)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::timestamptz, $9)
+        `INSERT INTO production_checkouts (
+           checkout_id, cart_id, customer_id, channel_slug, pricing_json,
+           stock_availability_mode, allocation_strategy, expires_at, voucher_code,
+           shipping_address_json, billing_address_json, shipping_method_code,
+           store_credit_applied_minor, applied_promotion_ids_json
+         )
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::timestamptz, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb)
          ON CONFLICT (checkout_id) DO NOTHING`,
-        [input.checkoutId, input.cartId, input.customerId, policy.channelSlug, serializeWithBigInt(pricing),
-          channel.stock_availability_mode, channel.allocation_strategy, new Date(Date.now() + QUOTE_TTL_MS).toISOString(),
-          appliedVoucherCode],
+        [
+          input.checkoutId,
+          input.cartId,
+          input.customerId,
+          cart.channel_slug,
+          serializeWithBigInt(pricing),
+          channel.stock_availability_mode,
+          channel.allocation_strategy,
+          new Date(Date.now() + QUOTE_TTL_MS).toISOString(),
+          appliedVoucherCode,
+          shippingAddress ? JSON.stringify(shippingAddress) : null,
+          billingAddress ? JSON.stringify(billingAddress) : null,
+          resolvedShippingMethodCode,
+          storeCreditApplied.toString(),
+          JSON.stringify(appliedPromotionIds),
+        ],
       );
       const quote = await this.readCheckout(input.checkoutId, input.customerId, tx);
       if (!quote) throw new Error("Checkout quote was not persisted");
@@ -205,7 +510,7 @@ export class ProductionCheckoutService {
     });
   }
 
-  async createIntent(input: { cartId: string; customerId: string; retryKey: string }) {
+  async createIntent(input: CreateCheckoutIntentInput) {
     const policy = this.policy;
     const { payments, pool } = this.deps;
     if (!policy || !payments.isLiveStripeConfigured()) throw new ProductionCheckoutError(503, "Production checkout is not configured");
@@ -216,13 +521,15 @@ export class ProductionCheckoutService {
       throw new ProductionCheckoutError(409, "Checkout quote is no longer valid");
     }
     const pricing = storedJson<CartCalculationResult>(quote.pricing_json);
+    const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
+    const netStripeAmount = pricing.totalGrossAmount - storeCreditApplied;
     const intent = await payments.createPaymentIntent({
       idempotencyKey: checkoutId, checkoutId, customerId: input.customerId, channelSlug: quote.channel_slug,
-      amount: pricing.totalGrossAmount, currencyCode: pricing.currencyCode, captureMethod: "manual", confirmImmediately: false,
+      amount: netStripeAmount, currencyCode: pricing.currencyCode, captureMethod: "manual", confirmImmediately: false,
     }).catch(() => { throw new ProductionCheckoutError(502, "Payment provider could not prepare the checkout; retry with the same key"); });
     if (intent.providerMode !== "STRIPE_LIVE_API" || intent.checkoutId !== checkoutId || intent.customerId !== input.customerId ||
       intent.channelSlug !== quote.channel_slug || intent.captureMethod !== "manual" ||
-      intent.amount !== pricing.totalGrossAmount || intent.currencyCode !== pricing.currencyCode) {
+      intent.amount !== netStripeAmount || intent.currencyCode !== pricing.currencyCode) {
       throw new ProductionCheckoutError(409, "Payment intent does not match the checkout quote");
     }
     const bound = await pool.query<{ checkout_id: string }>(
@@ -233,9 +540,21 @@ export class ProductionCheckoutService {
       [intent.paymentIntentId, checkoutId],
     );
     if (!bound.rows.length) throw new ProductionCheckoutError(409, "Checkout quote is no longer available for this payment intent");
-    return { checkoutId, paymentIntentId: intent.paymentIntentId, clientSecret: intent.clientSecret,
-      amount: pricing.totalGrossAmount, currencyCode: pricing.currencyCode, pricing,
-      voucherCode: quote.voucher_code ?? undefined, expiresAt: new Date(quote.expires_at).toISOString() };
+    return {
+      checkoutId,
+      paymentIntentId: intent.paymentIntentId,
+      clientSecret: intent.clientSecret,
+      amount: netStripeAmount,
+      storeCreditApplied,
+      totalGrossAmount: pricing.totalGrossAmount,
+      currencyCode: pricing.currencyCode,
+      pricing,
+      shippingAddress: parseOptionalJson<OrderAddressSnapshot>(quote.shipping_address_json),
+      shippingMethodCode: quote.shipping_method_code ?? undefined,
+      voucherCode: quote.voucher_code ?? undefined,
+      appliedPromotionIds: parseOptionalJson<string[]>(quote.applied_promotion_ids_json) ?? [],
+      expiresAt: new Date(quote.expires_at).toISOString(),
+    };
   }
 
   private async boundCheckout(input: SettlementInput, tx?: PgTxClient) {
@@ -278,6 +597,18 @@ export class ProductionCheckoutService {
         }
         voucherConsumed = true;
       }
+
+      const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
+      let storeCreditLedgerTxId = quote.store_credit_ledger_tx_id ?? null;
+      if (storeCreditApplied > 0n && !storeCreditLedgerTxId && this.deps.customers) {
+        const deducted = await this.deps.customers
+          .deduct(quote.customer_id, storeCreditApplied, quote.checkout_id, tx)
+          .catch(() => {
+            throw new ProductionCheckoutError(409, "Insufficient store credit balance for this checkout");
+          });
+        storeCreditLedgerTxId = deducted.ledgerTxId;
+      }
+
       const { allocations } = await inventory.allocateForCheckout({
         demands: pricing.lines.map(({ lineId, variantId, quantity }) => ({ lineId, variantId, quantity })),
         availabilityMode: quote.stock_availability_mode,
@@ -287,8 +618,12 @@ export class ProductionCheckoutService {
         throw error;
       });
       await tx.query(
-        `UPDATE production_checkouts SET allocations_json = $1::jsonb, voucher_consumed = $2 WHERE checkout_id = $3`,
-        [serializeWithBigInt(allocations), voucherConsumed, quote.checkout_id],
+        `UPDATE production_checkouts
+         SET allocations_json = $1::jsonb,
+             voucher_consumed = $2,
+             store_credit_ledger_tx_id = $3
+         WHERE checkout_id = $4`,
+        [serializeWithBigInt(allocations), voucherConsumed, storeCreditLedgerTxId, quote.checkout_id],
       );
       return quote;
     });
@@ -304,9 +639,21 @@ export class ProductionCheckoutService {
       if (quote.voucher_code && isTrueFlag(quote.voucher_consumed) && this.deps.discounts) {
         await this.deps.discounts.releaseVoucherUsage(quote.voucher_code, tx);
       }
+      const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
+      if (storeCreditApplied > 0n && quote.store_credit_ledger_tx_id && this.deps.customers) {
+        await this.deps.customers.restore(
+          quote.customer_id,
+          quote.store_credit_ledger_tx_id,
+          storeCreditApplied,
+          tx
+        );
+      }
       await tx.query(
         `UPDATE production_checkouts
-         SET allocations_json = NULL, voucher_consumed = false, canceled_at = $1::timestamptz
+         SET allocations_json = NULL,
+             voucher_consumed = false,
+             store_credit_ledger_tx_id = NULL,
+             canceled_at = $1::timestamptz
          WHERE checkout_id = $2`,
         [new Date().toISOString(), quote.checkout_id],
       );
@@ -321,7 +668,8 @@ export class ProductionCheckoutService {
     if (!payments.isLiveStripeConfigured()) throw new ProductionCheckoutError(503, "Production payment provider is not configured");
 
     const pricing = storedJson<CartCalculationResult>(quote.pricing_json);
-    const amount = pricing.totalGrossAmount;
+    const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
+    const amount = pricing.totalGrossAmount - storeCreditApplied;
     const readPayment = async () => {
       const payment = await payments.readCheckoutPayment(input.paymentIntentId).catch(() => {
         throw new ProductionCheckoutError(502, "Payment status could not be verified; retry the same checkout");
@@ -361,12 +709,28 @@ export class ProductionCheckoutService {
       }
       if (!locked.allocations_json) throw new ProductionCheckoutError(409, "Checkout is not prepared");
       const createdAt = new Date().toISOString();
+      const orderNumber = generateHumanReadableOrderNumber(locked.channel_slug, locked.checkout_id, createdAt);
+      const shippingAddress = parseOptionalJson<OrderAddressSnapshot>(locked.shipping_address_json);
+      const billingAddress = parseOptionalJson<OrderAddressSnapshot>(locked.billing_address_json);
       const order: OrderRecord = {
-        orderId: `ord_${locked.checkout_id}`, checkoutId: locked.checkout_id, customerId: locked.customer_id,
-        channelSlug: locked.channel_slug, currencyCode: pricing.currencyCode, pricing,
-        shipments: storedJson<ShipmentSlice[]>(locked.allocations_json), createdAt,
-        paymentStatus: "CAPTURED", fulfillmentStatus: "UNFULFILLED",
-        paymentTransactionId: input.paymentIntentId, paymentCapturedAmount: amount,
+        orderId: `ord_${locked.checkout_id}`,
+        orderNumber,
+        checkoutId: locked.checkout_id,
+        customerId: locked.customer_id,
+        channelSlug: locked.channel_slug,
+        currencyCode: pricing.currencyCode,
+        shippingAddress,
+        billingAddress,
+        shippingMethodCode: locked.shipping_method_code ?? undefined,
+        pricing,
+        shipments: storedJson<ShipmentSlice[]>(locked.allocations_json),
+        createdAt,
+        paymentStatus: "CAPTURED",
+        fulfillmentStatus: "UNFULFILLED",
+        paymentTransactionId: input.paymentIntentId,
+        paymentCapturedAmount: amount,
+        storeCreditRedeemedAmount: storeCreditApplied > 0n ? storeCreditApplied : undefined,
+        storeCreditLedgerTxId: locked.store_credit_ledger_tx_id ?? undefined,
       };
       const consumed = await tx.query(
         `UPDATE payment_intents SET order_id = $1, status = 'succeeded', amount_received = $2,
@@ -381,8 +745,15 @@ export class ProductionCheckoutService {
       await ledger.recordOrderCaptureJournal(order, tx);
       await outbox.enqueue({
         eventType: "order.created", aggregateType: "Order", aggregateId: order.orderId, channelSlug: order.channelSlug,
-        payload: { orderId: order.orderId, checkoutId: order.checkoutId, totalGrossAmount: amount.toString(),
-          shipmentCount: new Set(order.shipments.map(({ warehouseId }) => warehouseId)).size },
+        payload: {
+          orderId: order.orderId,
+          orderNumber: order.orderNumber,
+          checkoutId: order.checkoutId,
+          totalGrossAmount: pricing.totalGrossAmount.toString(),
+          paymentCapturedAmount: amount.toString(),
+          storeCreditRedeemedAmount: storeCreditApplied.toString(),
+          shipmentCount: new Set(order.shipments.map(({ warehouseId }) => warehouseId)).size,
+        },
       }, tx);
       await tx.query(`UPDATE carts SET status = 'CHECKED_OUT', updated_at = $1::timestamptz WHERE cart_id = $2`, [createdAt, locked.cart_id]);
       await tx.query(`UPDATE production_checkouts SET order_id = $1 WHERE checkout_id = $2`, [order.orderId, locked.checkout_id]);

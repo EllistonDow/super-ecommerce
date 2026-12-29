@@ -966,6 +966,9 @@ it("serves production storefront publicly, gates /metrics & SSE behind RBAC, and
     }, superHeaders));
     assert.equal(upsertVoucherRes.status, 200);
 
+    // Seed published catalog ($12.50 x 2 = $25.00 >= $10.00 minOrderAmount) so authoritative pricing meets voucher threshold
+    await seedCheckoutCatalog(pg);
+
     // Customer applies server-side voucherCode (without forged client discount payload)
     const buyer = await buyerCart(gateway, "voucher-buyer@example.test");
     const applyRes = await gateway.fetch(post("/rpc/carts.applyVoucher", {
@@ -973,8 +976,10 @@ it("serves production storefront publicly, gates /metrics & SSE behind RBAC, and
       voucherCode: "SAVE20",
     }, buyer.headers));
     assert.equal(applyRes.status, 200);
-    const appliedCart = ((await applyRes.json()) as { data: { voucherCode: string } }).data;
+    const appliedCart = ((await applyRes.json()) as { data: { voucherCode: string; pricing: { totalNetAmount: string } } }).data;
     assert.equal(appliedCart.voucherCode, "SAVE20");
+    // Authoritative catalog price (2 x 1250 = 2500) minus 20% voucher = 2000 (client-supplied baseUnitPrice "1" ignored!)
+    assert.equal(appliedCart.pricing.totalNetAmount, "2000");
 
     // /metrics returns Prometheus text metrics for authorized admin
     const metricsRes = await gateway.fetch(new Request("http://localhost/metrics", { headers: auditorHeaders }));
@@ -1760,6 +1765,314 @@ it("handles password reset (anti-enumeration, single-use, outbox), self-service 
       productId: "prod-1",
     });
     assert.equal(asset.byteSize, 42_180n);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("wires multi-channel checkout, shipping address, readable orderNumber, active promotions, margin floor guard, ports, and store credit split", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const channelId = "20000000-0000-4000-8000-000000000001";
+    const typeId = "20000000-0000-4000-8000-000000000002";
+    const productId = "20000000-0000-4000-8000-000000000003";
+    const variantId = "20000000-0000-4000-8000-000000000004";
+    const sku = "SKU-EU-MARGIN";
+
+    let capturedStripeAmount = 0;
+    let capturedStripeCurrency = "";
+    const piId = "pi_sprint1_full_checkout";
+    let piCaptured = false;
+
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      stripe: {
+        stripeSecretKey: "sk_test_sprint1_checkout",
+        fetchImpl: async (input, init) => {
+          const path = new URL(String(input)).pathname;
+          if (path === "/v1/payment_intents" && init?.method === "POST") {
+            const form = new URLSearchParams(String(init.body));
+            capturedStripeAmount = Number(form.get("amount"));
+            capturedStripeCurrency = String(form.get("currency"));
+            return Response.json({
+              id: piId,
+              amount: capturedStripeAmount,
+              currency: capturedStripeCurrency,
+              capture_method: "manual",
+              status: "requires_payment_method",
+              amount_received: 0,
+              amount_capturable: 0,
+              client_secret: `${piId}_secret_s1`,
+            });
+          }
+          if (path === `/v1/payment_intents/${piId}` && init?.method === "GET") {
+            return Response.json({
+              id: piId,
+              amount: capturedStripeAmount,
+              currency: capturedStripeCurrency,
+              capture_method: "manual",
+              status: piCaptured ? "succeeded" : "requires_capture",
+              amount_received: piCaptured ? capturedStripeAmount : 0,
+              amount_capturable: piCaptured ? 0 : capturedStripeAmount,
+              latest_charge: piCaptured
+                ? {
+                    payment_intent: piId,
+                    captured: true,
+                    paid: true,
+                    disputed: false,
+                    currency: capturedStripeCurrency,
+                    amount_captured: capturedStripeAmount,
+                    amount_refunded: 0,
+                  }
+                : null,
+            });
+          }
+          if (path === `/v1/payment_intents/${piId}/capture` && init?.method === "POST") {
+            piCaptured = true;
+            return Response.json({
+              id: piId,
+              amount: capturedStripeAmount,
+              currency: capturedStripeCurrency,
+              capture_method: "manual",
+              status: "succeeded",
+              amount_received: capturedStripeAmount,
+              amount_capturable: 0,
+            });
+          }
+          throw new Error(`Unexpected Stripe path: ${path}`);
+        },
+      },
+      access: {
+        customerSessionSecret: "isolated-customer-session-secret-for-tests-only",
+        checkoutPolicy: {
+          channelSlug: "*",
+          allowAllActiveChannels: true,
+          taxRateBps: 0,
+          shippingMinor: 0n,
+          minMarginBps: 2000, // 20% minimum gross margin floor
+        },
+        shippingRatePort: {
+          providerId: "test-eu-carrier",
+          async quoteRates() {
+            return [
+              { code: "eu-express", carrier: "DHL", serviceName: "EU Express", amountMinor: 1000n },
+            ];
+          },
+        },
+        taxCalculator: {
+          providerId: "test-eu-vat",
+          async quoteTax(req) {
+            return {
+              taxRateBps: 0,
+              totalTaxAmount: 0n,
+              providerId: `vat-${req.destinationCountry}`,
+            };
+          },
+        },
+      },
+    });
+    await gateway.ready();
+
+    // Seed EU multi-channel catalog: retail 15,000 EUR cents, cost 8,000 EUR cents (min 20% margin => floor 10,000!)
+    await pg.query(
+      `INSERT INTO channels (id, slug, name, currency_code, default_country, tax_inclusion_mode, checkout_enabled, default_tax_rate_bps, default_shipping_minor, min_margin_bps)
+       VALUES ($1, 'eu-flagship', 'EU Flagship', 'EUR', 'DE', 'TAX_EXCLUSIVE', true, 0, 500, 2000)`,
+      [channelId]
+    );
+    await pg.query(`INSERT INTO product_types (id, slug, name) VALUES ($1, 'audio', 'Audio')`, [typeId]);
+    await pg.query(
+      `INSERT INTO products (id, product_type_id, slug, name) VALUES ($1, $2, 'kronos-dac', 'Kronos DAC')`,
+      [productId, typeId]
+    );
+    await pg.query(
+      `INSERT INTO product_variants (id, product_id, sku, name, weight_grams) VALUES ($1, $2, $3, 'Silver', 500)`,
+      [variantId, productId, sku]
+    );
+    await pg.query(
+      `INSERT INTO variant_channel_listings (id, variant_id, channel_id, is_published, price_amount, cost_amount, tier_prices)
+       VALUES ('20000000-0000-4000-8000-000000000005', $1, $2, true, 15000, 8000, '[]'::jsonb)`,
+      [variantId, channelId]
+    );
+    await gateway.inventoryService.upsertExternalSlots([
+      {
+        warehouseId: "WH-EU-BERLIN",
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        variantId: sku,
+        quantityOnHand: 4,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+    ]);
+
+    // Active 50% ORDER promotion -> raw discount 7,500 MUST be clamped to 5,000 by 20% margin floor (net = 10,000)!
+    await gateway.discountsService.upsertPromotion({
+      id: "promo-eu-50",
+      name: "EU 50% Flash Sale",
+      type: "ORDER",
+      discountType: "PERCENTAGE",
+      discountValue: 5000n,
+      channelSlugs: ["eu-flagship"],
+      minSubtotalAmount: 5000n,
+      isActive: true,
+    });
+
+    // High-threshold voucher must be rejected by fixed minOrderAmount check!
+    await gateway.discountsService.upsertVoucher({
+      code: "VIP500",
+      discountType: "FIXED",
+      discountValue: 1000n,
+      channelSlug: "eu-flagship",
+      minOrderAmount: 50_000n,
+      isActive: true,
+    });
+
+    const regRes = await gateway.fetch(
+      post("/rpc/customers.register", {
+        email: "eu-buyer@example.test",
+        password: "StrongEuPassword1!",
+        fullName: "Hannah Weber",
+        defaultChannelSlug: "eu-flagship",
+        currencyCode: "EUR",
+      })
+    );
+    assert.equal(regRes.status, 200);
+    const { customer, sessionToken } = (
+      (await regRes.json()) as { data: { customer: { customerId: string }; sessionToken: string } }
+    ).data;
+    const auth = { authorization: `Bearer ${sessionToken}` };
+
+    // Top up 2,000 EUR cents of store credit
+    await gateway.customersService.addStoreCredit({
+      customerId: customer.customerId,
+      amount: 2000n,
+      currencyCode: "EUR",
+      reason: "Welcome gift credit",
+    });
+
+    // Create cart with untrusted client price/currency -> server forces EUR + 15,000!
+    const cartRes = await gateway.fetch(
+      post("/rpc/carts.createOrGet", { channelSlug: "eu-flagship", currencyCode: "USD", shippingBaseAmount: "1" }, auth)
+    );
+    assert.equal(cartRes.status, 200);
+    const cartData = ((await cartRes.json()) as { data: { cartId: string; currencyCode: string } }).data;
+    assert.equal(cartData.currencyCode, "EUR");
+
+    const upsertRes = await gateway.fetch(
+      post(
+        "/rpc/carts.upsertLine",
+        { cartId: cartData.cartId, variantId, quantity: 1, baseUnitPrice: "1", sku: "spoofed" },
+        auth
+      )
+    );
+    assert.equal(upsertRes.status, 200);
+    const hydratedCart = (
+      (await upsertRes.json()) as {
+        data: { lines: { baseUnitPrice: string; sku: string }[]; pricing: { totalNetAmount: string } };
+      }
+    ).data;
+    assert.equal(hydratedCart.lines[0]?.baseUnitPrice, "15000");
+    assert.equal(hydratedCart.lines[0]?.sku, sku);
+
+    // Voucher minOrderAmount (50,000) MUST reject cart with 10,000/15,000 net subtotal (no undefined < minOrder bypass!)
+    const badVoucherRes = await gateway.fetch(
+      post("/rpc/carts.applyVoucher", { cartId: cartData.cartId, voucherCode: "VIP500" }, auth)
+    );
+    assert.equal(badVoucherRes.status, 422);
+
+    // Attach shipping address to cart via carts.setShipping
+    const shipRes = await gateway.fetch(
+      post(
+        "/rpc/carts.setShipping",
+        {
+          cartId: cartData.cartId,
+          shippingAddress: {
+            recipientName: "Hannah Weber",
+            line1: "Torstrasse 101",
+            city: "Berlin",
+            postalCode: "10119",
+            countryCode: "DE",
+          },
+        },
+        auth
+      )
+    );
+    assert.equal(shipRes.status, 200);
+
+    // Create PaymentIntent with applyStoreCredit + custom ShippingRatePort ("eu-express" = 1,000)
+    // Merchandise 15,000 - clamped 5,000 promo = 10,000 + 1,000 shipping = 11,000 total gross
+    // Store credit applied = 2,000 -> Net Stripe cash = 9,000 EUR cents!
+    const intentRes = await gateway.fetch(
+      post(
+        "/rpc/payments.createIntent",
+        {
+          cartId: cartData.cartId,
+          idempotencyKey: "eu-checkout-1",
+          shippingMethodCode: "eu-express",
+          applyStoreCredit: true,
+        },
+        auth
+      )
+    );
+    assert.equal(intentRes.status, 200);
+    const quote = (
+      (await intentRes.json()) as {
+        data: {
+          checkoutId: string;
+          paymentIntentId: string;
+          amount: string;
+          storeCreditApplied: string;
+          totalGrossAmount: string;
+          currencyCode: string;
+          appliedPromotionIds: string[];
+          shippingAddress?: { city: string; countryCode: string };
+        };
+      }
+    ).data;
+    assert.equal(quote.currencyCode, "EUR");
+    assert.equal(quote.totalGrossAmount, "11000");
+    assert.equal(quote.storeCreditApplied, "2000");
+    assert.equal(quote.amount, "9000");
+    assert.equal(capturedStripeAmount, 9000);
+    assert.equal(capturedStripeCurrency, "eur");
+    assert.deepEqual(quote.appliedPromotionIds, ["promo-eu-50"]);
+    assert.equal(quote.shippingAddress?.city, "Berlin");
+
+    // Complete checkout -> verify orderNumber, shippingAddress, storeCredit balance, and double-entry ledger balance!
+    const completeRes = await gateway.fetch(
+      post(
+        "/rpc/checkout.complete",
+        { checkoutId: quote.checkoutId, paymentIntentId: quote.paymentIntentId },
+        auth
+      )
+    );
+    assert.equal(completeRes.status, 200);
+    const completedOrder = (
+      (await completeRes.json()) as {
+        data: {
+          orderId: string;
+          orderNumber: string;
+          shippingAddress?: { line1: string; countryCode: string };
+          paymentCapturedAmount: string;
+          storeCreditRedeemedAmount: string;
+        };
+      }
+    ).data;
+    assert.match(completedOrder.orderNumber, /^SE-EU-\d{8}-[A-F0-9]{6}$/);
+    assert.equal(completedOrder.shippingAddress?.line1, "Torstrasse 101");
+    assert.equal(completedOrder.shippingAddress?.countryCode, "DE");
+    assert.equal(completedOrder.paymentCapturedAmount, "9000");
+    assert.equal(completedOrder.storeCreditRedeemedAmount, "2000");
+
+    // Store credit deducted cleanly (2000 -> 0) and EUR double-entry ledger balances!
+    assert.equal(await gateway.customersService.getBalance(customer.customerId), 0n);
+    const tb = await gateway.subledger.getTrialBalance("EUR");
+    assert.equal(tb.isBalanced, true);
+    assert.equal(tb.grandTotalDebits, 11_000n);
+    assert.equal(tb.grandTotalCredits, 11_000n);
+    assert.equal(tb.accounts.find((a) => a.accountCode === "CASH_GATEWAY_CLEARING")?.debitTotal, 9000n);
+    assert.equal(tb.accounts.find((a) => a.accountCode === "STORE_CREDIT_LIABILITY")?.debitTotal, 2000n);
   } finally {
     await pg.close();
   }

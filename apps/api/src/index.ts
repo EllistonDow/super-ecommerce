@@ -586,7 +586,21 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         params: Parameters<typeof customerCartService.upsertCartLine>[0]
       ) => {
         if (!isReady) await ensureReady();
-        return customerCartService.upsertCartLine(params);
+        return customerCartService.upsertAuthoritativeCartLine({
+          cartId: params.cartId,
+          variantId: params.variantId,
+          quantity: params.quantity,
+          fallbackSku: params.sku,
+          fallbackTitle: params.title,
+          fallbackBaseUnitPrice: params.baseUnitPrice,
+          fallbackTaxRateBps: params.taxRateBps,
+        });
+      },
+      setShipping: async (
+        params: Parameters<typeof customerCartService.setCartShippingDetails>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return customerCartService.setCartShippingDetails(params);
       },
       applyVoucher: async (
         params: Parameters<typeof customerCartService.applyCartVoucher>[0]
@@ -2002,6 +2016,73 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           });
           return jsonResponse({ ok: true, data: updatedCart });
         }
+        case "carts.setShipping": {
+          const raw = body as Record<string, unknown>;
+          const cartId = String(raw["cartId"] ?? "").trim();
+          if (!cartId) {
+            return jsonResponse({ ok: false, error: "cartId is required" }, 400);
+          }
+          let shippingAddress = raw["shippingAddress"] as
+            | {
+                label?: string;
+                recipientName?: string;
+                line1?: string;
+                line2?: string;
+                city?: string;
+                postalCode?: string;
+                countryCode?: string;
+                phone?: string;
+              }
+            | undefined;
+          const addressId = typeof raw["addressId"] === "string" ? raw["addressId"].trim() : "";
+          const customerId = typeof raw["customerId"] === "string" ? raw["customerId"].trim() : "";
+          if (!shippingAddress && addressId && customerId) {
+            const addresses = await rpcClient.customers.listAddresses(customerId);
+            const found = addresses.find((a) => a.addressId === addressId);
+            if (!found) {
+              return jsonResponse({ ok: false, error: "Saved shipping address not found" }, 404);
+            }
+            shippingAddress = {
+              label: found.label,
+              recipientName: found.recipientName,
+              line1: found.line1,
+              line2: found.line2,
+              city: found.city,
+              postalCode: found.postalCode,
+              countryCode: found.countryCode,
+              phone: found.phone,
+            };
+          }
+          if (
+            shippingAddress &&
+            (!shippingAddress.recipientName?.trim() ||
+              !shippingAddress.line1?.trim() ||
+              !shippingAddress.city?.trim() ||
+              !shippingAddress.postalCode?.trim() ||
+              !shippingAddress.countryCode?.trim())
+          ) {
+            return jsonResponse(
+              { ok: false, error: "Shipping address requires recipientName, line1, city, postalCode, and countryCode" },
+              400
+            );
+          }
+          const updatedCart = await rpcClient.carts.setShipping({
+            cartId,
+            shippingAddress: shippingAddress
+              ? {
+                  label: shippingAddress.label?.trim() || "Shipping",
+                  recipientName: shippingAddress.recipientName!.trim(),
+                  line1: shippingAddress.line1!.trim(),
+                  line2: shippingAddress.line2?.trim() || undefined,
+                  city: shippingAddress.city!.trim(),
+                  postalCode: shippingAddress.postalCode!.trim(),
+                  countryCode: shippingAddress.countryCode!.trim().toUpperCase(),
+                  phone: shippingAddress.phone?.trim() || undefined,
+                }
+              : undefined,
+          });
+          return jsonResponse({ ok: true, data: updatedCart });
+        }
         case "carts.applyVoucher": {
           const raw = body as Record<string, unknown>;
           const cartId = String(raw["cartId"] ?? "");
@@ -2020,7 +2101,8 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             const resolved = await discountsService.resolveActiveVoucherForCart({
               code: requestedCode,
               channelSlug: cart.channelSlug,
-              subtotalNetAmount: cart.pricing.subtotalNetAmount,
+              subtotalNetAmount:
+                cart.pricing.totalNetAmount - cart.pricing.shippingNetAmount,
             });
             if (!resolved.valid || !resolved.voucher || !resolved.discountRecord) {
               return jsonResponse(
@@ -2570,6 +2652,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     telemetry,
     adminSseBus,
     customerCartService,
+    customersService,
     customerSelfService,
     paymentIntentService,
     orderEditWorkflow,

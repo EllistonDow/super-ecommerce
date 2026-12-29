@@ -14,6 +14,7 @@
 
 import type {
   Bps,
+  CandidateLineDiscount,
   CandidateOrderDiscount,
   DiscountValue,
   MinorUnits,
@@ -479,7 +480,10 @@ export class PgDiscountsAndVouchersService {
       return { valid: false, reason: "CHANNEL_MISMATCH", voucher };
     }
 
-    if (input.subtotalNetAmount < voucher.minOrderAmount) {
+    if (
+      typeof input.subtotalNetAmount !== "bigint" ||
+      input.subtotalNetAmount < voucher.minOrderAmount
+    ) {
       return { valid: false, reason: "MIN_ORDER_NOT_MET", voucher };
     }
 
@@ -559,6 +563,77 @@ export class PgDiscountsAndVouchersService {
       [safeLimit]
     );
     return res.rows.map(mapPromotionRow);
+  }
+
+  /**
+   * Lists currently active promotions eligible for `channelSlug` at `nowIso`.
+   * Empty `channelSlugs` means the promotion applies globally to all channels.
+   */
+  async listActivePromotionsForChannel(
+    channelSlug: string,
+    nowIso = new Date().toISOString(),
+    tx?: PgTxClient
+  ): Promise<PromotionRecord[]> {
+    const all = await this.listPromotions(200, tx);
+    const nowMs = Date.parse(nowIso);
+    const normalizedChannel = channelSlug.trim();
+    return all.filter((promo) => {
+      if (!promo.isActive) return false;
+      if (promo.startsAt && Date.parse(promo.startsAt) > nowMs) return false;
+      if (promo.endsAt && Date.parse(promo.endsAt) < nowMs) return false;
+      if (promo.channelSlugs.length > 0 && !promo.channelSlugs.includes(normalizedChannel)) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Converts persisted active `CATALOGUE` and `ORDER` promotions into kernel-compatible
+   * candidate line/order discount records for Rust `calculateCart()`.
+   */
+  buildKernelDiscountsFromPromotions(
+    promotions: readonly PromotionRecord[],
+    subtotalNetAmount: MinorUnits
+  ): {
+    readonly candidateLineDiscounts: readonly CandidateLineDiscount[];
+    readonly candidateOrderDiscounts: readonly CandidateOrderDiscount[];
+    readonly eligiblePromotionIds: readonly string[];
+  } {
+    const candidateLineDiscounts: CandidateLineDiscount[] = [];
+    const candidateOrderDiscounts: CandidateOrderDiscount[] = [];
+    const eligiblePromotionIds: string[] = [];
+
+    for (const promo of promotions) {
+      const value: DiscountValue =
+        promo.discountType === "PERCENTAGE"
+          ? { type: "PERCENTAGE", bps: Number(promo.discountValue) as Bps }
+          : { type: "FIXED", amount: promo.discountValue };
+
+      if (promo.type === "CATALOGUE") {
+        candidateLineDiscounts.push({
+          discountId: `promo:${promo.id}`,
+          name: promo.name,
+          kind: "CATALOGUE_PROMOTION",
+          value,
+        });
+        eligiblePromotionIds.push(promo.id);
+      } else if (promo.type === "ORDER" && subtotalNetAmount >= promo.minSubtotalAmount) {
+        candidateOrderDiscounts.push({
+          discountId: `promo:${promo.id}`,
+          name: promo.name,
+          kind: "ORDER_PROMOTION",
+          value,
+        });
+        eligiblePromotionIds.push(promo.id);
+      }
+    }
+
+    return {
+      candidateLineDiscounts,
+      candidateOrderDiscounts,
+      eligiblePromotionIds,
+    };
   }
 
   async upsertPromotion(

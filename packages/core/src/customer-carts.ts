@@ -40,6 +40,29 @@ import {
   verifyAdminPasswordConstantTime,
 } from "./admin-auth-rbac.ts";
 import { PgCustomersService, type CustomerRecord } from "./customers-ledger.ts";
+import { PgDiscountsAndVouchersService } from "./discounts-vouchers.ts";
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseTierPricesJson(raw: unknown): PriceTier[] {
+  if (!raw) return [];
+  const parsed =
+    typeof raw === "string"
+      ? deserializeWithBigInt<unknown>(raw)
+      : deserializeWithBigInt<unknown>(JSON.stringify(raw));
+  if (!Array.isArray(parsed)) return [];
+  const tiers: PriceTier[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const minQty = Number(rec["minQuantity"] ?? rec["min_quantity"] ?? 0);
+    const rawPrice = rec["unitPrice"] ?? rec["unit_price"];
+    if (Number.isInteger(minQty) && minQty >= 1 && rawPrice !== undefined && rawPrice !== null) {
+      tiers.push({ minQuantity: minQty, unitPrice: BigInt(String(rawPrice)) });
+    }
+  }
+  return tiers;
+}
 
 export const CUSTOMER_SESSION_COOKIE_NAME = "super_customer_session";
 
@@ -128,6 +151,7 @@ function getDummyCustomerScrypt(): string {
 export class PgCustomerAuthAndCartService {
   private readonly pool: PgPoolLike;
   private readonly customersService: PgCustomersService;
+  private readonly discountsService: PgDiscountsAndVouchersService;
   private readonly signingSecret: string;
   private readonly sessionTtlSeconds: number;
 
@@ -137,6 +161,7 @@ export class PgCustomerAuthAndCartService {
   ) {
     this.pool = pool;
     this.customersService = new PgCustomersService(pool);
+    this.discountsService = new PgDiscountsAndVouchersService(pool);
     this.signingSecret =
       options?.signingSecret ??
       process.env["SUPER_CUSTOMER_SESSION_SECRET"] ??
@@ -506,8 +531,32 @@ export class PgCustomerAuthAndCartService {
       const cartId =
         params.cartId ?? `cart_${randomUUID().replace(/-/g, "").slice(0, 18)}`;
       const nowIso = new Date().toISOString();
-      const currency = (params.currencyCode ?? "USD").toUpperCase();
-      const taxMode = params.taxMode ?? "TAX_EXCLUSIVE";
+
+      // Prefer authoritative channel currency & tax policy when channel exists in PostgreSQL.
+      const channelRes = await q.query<{
+        currency_code: string;
+        tax_inclusion_mode: TaxInclusionMode;
+        default_tax_rate_bps?: string | number | null;
+        default_shipping_minor?: string | number | null;
+      }>(
+        `SELECT currency_code, tax_inclusion_mode, default_tax_rate_bps, default_shipping_minor
+         FROM channels
+         WHERE slug = $1 AND is_active = true`,
+        [params.channelSlug]
+      );
+      const authChannel = channelRes.rows[0];
+      const currency = authChannel
+        ? authChannel.currency_code.trim().toUpperCase()
+        : (params.currencyCode ?? "USD").toUpperCase();
+      const taxMode = authChannel
+        ? authChannel.tax_inclusion_mode
+        : (params.taxMode ?? "TAX_EXCLUSIVE");
+      const shippingBase = authChannel
+        ? BigInt(authChannel.default_shipping_minor ?? 0)
+        : (params.shippingBaseAmount ?? 0n);
+      const shippingTaxBps = authChannel
+        ? Number(authChannel.default_tax_rate_bps ?? 0)
+        : Math.floor(params.shippingTaxRateBps ?? 0);
 
       await q.query(
         `INSERT INTO carts (
@@ -523,13 +572,163 @@ export class PgCustomerAuthAndCartService {
           taxMode,
           params.customerId ?? null,
           params.guestToken ?? null,
-          (params.shippingBaseAmount ?? 0n).toString(),
-          Math.floor(params.shippingTaxRateBps ?? 0),
+          shippingBase.toString(),
+          shippingTaxBps,
           nowIso,
         ]
       );
 
       return (await this.getHydratedCart(cartId, q))!;
+    });
+  }
+
+  /**
+   * Authoritatively resolves published catalog pricing, tier pricing, cost floor, and active
+   * catalogue promotions from PostgreSQL before upserting a cart line. Prevents clients from
+   * spoofing unit prices or SKU titles whenever the channel has published catalog listings.
+   */
+  async upsertAuthoritativeCartLine(
+    params: {
+      cartId: string;
+      variantId: string;
+      quantity: number;
+      fallbackSku?: string;
+      fallbackTitle?: string;
+      fallbackBaseUnitPrice?: MinorUnits;
+      fallbackTaxRateBps?: Bps;
+      overrideTaxRateBps?: Bps;
+      strictCatalogOnly?: boolean;
+    },
+    tx?: PgTxClient
+  ): Promise<HydratedCartRecord> {
+    const qty = Math.floor(params.quantity);
+    return await this.runInTx(tx, async (q) => {
+      if (qty <= 0) {
+        return await this.upsertCartLine(
+          {
+            cartId: params.cartId,
+            variantId: params.variantId,
+            sku: params.fallbackSku ?? params.variantId,
+            title: params.fallbackTitle ?? params.variantId,
+            quantity: 0,
+            baseUnitPrice: 0n,
+          },
+          q
+        );
+      }
+
+      const cartRes = await q.query<{ channel_slug: string }>(
+        `SELECT channel_slug FROM carts WHERE cart_id = $1`,
+        [params.cartId]
+      );
+      const cartRow = cartRes.rows[0];
+      if (!cartRow) {
+        throw new Error(`Cart '${params.cartId}' not found`);
+      }
+
+      const channelRes = await q.query<{
+        id: string;
+        default_tax_rate_bps?: string | number | null;
+        min_margin_bps?: string | number | null;
+      }>(
+        `SELECT id, default_tax_rate_bps, min_margin_bps
+         FROM channels
+         WHERE slug = $1 AND is_active = true`,
+        [cartRow.channel_slug]
+      );
+      const channel = channelRes.rows[0];
+
+      if (channel) {
+        const lookupByUuid = UUID_REGEX.test(params.variantId);
+        const variantRes = await q.query<{
+          id: string;
+          product_id: string;
+          sku: string;
+          name: string;
+        }>(
+          lookupByUuid
+            ? `SELECT id, product_id, sku, name FROM product_variants WHERE id = $1`
+            : `SELECT id, product_id, sku, name FROM product_variants WHERE sku = $1`,
+          [params.variantId]
+        );
+        const variant = variantRes.rows[0];
+        if (variant) {
+          const listingRes = await q.query<{
+            price_amount: string;
+            cost_amount: string | null;
+            tier_prices: unknown;
+            is_published: boolean | string;
+          }>(
+            `SELECT price_amount, cost_amount, tier_prices, is_published
+             FROM variant_channel_listings
+             WHERE channel_id = $1 AND variant_id = $2`,
+            [channel.id, variant.id]
+          );
+          const listing = listingRes.rows[0];
+          const isPublished =
+            listing &&
+            (listing.is_published === true ||
+              listing.is_published === "true" ||
+              listing.is_published === "t");
+          if (listing && isPublished) {
+            const prodRes = await q.query<{ name: string }>(
+              `SELECT name FROM products WHERE id = $1`,
+              [variant.product_id]
+            );
+            const productName = prodRes.rows[0]?.name;
+            const title = productName
+              ? `${productName} — ${variant.name}`
+              : variant.name;
+            const activePromos = await this.discountsService.listActivePromotionsForChannel(
+              cartRow.channel_slug,
+              new Date().toISOString(),
+              q
+            );
+            const { candidateLineDiscounts } =
+              this.discountsService.buildKernelDiscountsFromPromotions(activePromos, 0n);
+
+            return await this.upsertCartLine(
+              {
+                cartId: params.cartId,
+                variantId: variant.id,
+                sku: variant.sku,
+                title,
+                quantity: qty,
+                baseUnitPrice: BigInt(listing.price_amount),
+                taxRateBps:
+                  params.overrideTaxRateBps ??
+                  Number(channel.default_tax_rate_bps ?? params.fallbackTaxRateBps ?? 0),
+                tierPrices: parseTierPricesJson(listing.tier_prices),
+                candidateLineDiscounts,
+                unitCostAmount:
+                  listing.cost_amount !== null && listing.cost_amount !== undefined
+                    ? BigInt(listing.cost_amount)
+                    : undefined,
+                minMarginBps: Number(channel.min_margin_bps ?? 0),
+              },
+              q
+            );
+          }
+        }
+        if (params.strictCatalogOnly) {
+          throw new Error(
+            `Variant '${params.variantId}' is not published in channel '${cartRow.channel_slug}'`
+          );
+        }
+      }
+
+      return await this.upsertCartLine(
+        {
+          cartId: params.cartId,
+          variantId: params.variantId,
+          sku: params.fallbackSku ?? params.variantId,
+          title: params.fallbackTitle ?? params.variantId,
+          quantity: qty,
+          baseUnitPrice: params.fallbackBaseUnitPrice ?? 0n,
+          taxRateBps: params.overrideTaxRateBps ?? params.fallbackTaxRateBps ?? 0,
+        },
+        q
+      );
     });
   }
 
@@ -901,7 +1100,7 @@ export class PgCustomerAuthAndCartService {
     const shippingBaseAmount = BigInt(c.shipping_base_amount);
     const shippingTaxRateBps = Number(c.shipping_tax_rate_bps);
 
-    const calcInput: CartCalculationInput = {
+    const baseCalcInput: CartCalculationInput = {
       currencyCode: c.currency_code,
       taxMode: c.tax_mode,
       shippingBaseAmount,
@@ -917,10 +1116,33 @@ export class PgCustomerAuthAndCartService {
         unitCostAmount: l.unitCostAmount,
         minMarginBps: l.minMarginBps,
       })),
-      candidateOrderDiscounts: voucherDiscount ? [voucherDiscount] : [],
+      candidateOrderDiscounts: [],
     };
 
-    const pricing = calculateCart(calcInput);
+    const candidateOrderDiscounts: CandidateOrderDiscount[] = [];
+    if (voucherDiscount) {
+      candidateOrderDiscounts.push(voucherDiscount);
+    }
+    if (lines.length > 0) {
+      const preOrderPricing = calculateCart(baseCalcInput);
+      const activePromos = await this.discountsService.listActivePromotionsForChannel(
+        c.channel_slug,
+        new Date().toISOString(),
+        q as PgTxClient
+      );
+      const preOrderSubtotalNet =
+        preOrderPricing.totalNetAmount - preOrderPricing.shippingNetAmount;
+      const promoDiscounts = this.discountsService.buildKernelDiscountsFromPromotions(
+        activePromos,
+        preOrderSubtotalNet
+      );
+      candidateOrderDiscounts.push(...promoDiscounts.candidateOrderDiscounts);
+    }
+
+    const pricing = calculateCart({
+      ...baseCalcInput,
+      candidateOrderDiscounts,
+    });
 
     return {
       cartId: c.cart_id,

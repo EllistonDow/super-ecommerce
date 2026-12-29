@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   deserializeWithBigInt,
   serializeWithBigInt,
@@ -7,6 +8,32 @@ import {
 } from "@super-ecommerce/db";
 import type { OrderRecord } from "./complete-checkout-workflow.ts";
 import type { OrderReturnRecord } from "./rma-refund-workflow.ts";
+
+/**
+ * Generates a deterministic, customer-friendly human-readable order number
+ * (e.g. `SE-US-20261229-A3F9B2`) derived from channel, date, and checkout ID.
+ */
+export function generateHumanReadableOrderNumber(
+  channelSlug: string,
+  checkoutId: string,
+  createdAtIso: string
+): string {
+  const channelCode =
+    channelSlug
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .slice(0, 2)
+      .toUpperCase() || "GL";
+  const dt = new Date(createdAtIso);
+  const ymd = Number.isNaN(dt.getTime())
+    ? "20260101"
+    : `${dt.getUTCFullYear()}${String(dt.getUTCMonth() + 1).padStart(2, "0")}${String(dt.getUTCDate()).padStart(2, "0")}`;
+  const suffix = createHash("sha256")
+    .update(`${channelSlug}:${checkoutId}`)
+    .digest("hex")
+    .slice(0, 6)
+    .toUpperCase();
+  return `SE-${channelCode}-${ymd}-${suffix}`;
+}
 
 export type OrderFulfillmentStatus =
   | "UNFULFILLED"
@@ -97,15 +124,22 @@ export interface ListOrdersKeysetResult {
 
 interface PgOrderRow {
   id: string;
+  order_number?: string | null;
   checkout_id: string;
   channel_slug: string;
   customer_id: string | null;
+  guest_email?: string | null;
+  locale?: string | null;
   currency_code: string;
   total_gross_amount: string;
   payment_transaction_id: string | null;
   payment_status: string;
   allocations_json: string | null;
   payload_json: string | null;
+  shipping_address_json?: unknown;
+  billing_address_json?: unknown;
+  shipping_method_code?: string | null;
+  shipping_method_name?: string | null;
   fulfillment_status: string | null;
   cancelled_at: string | null;
   cancel_reason: string | null;
@@ -139,10 +173,15 @@ function hydrateOrderRow(
     order = {
       ...parsed,
       orderId: parsed.orderId ?? row.id,
+      orderNumber: parsed.orderNumber ?? row.order_number ?? undefined,
       checkoutId: parsed.checkoutId ?? row.checkout_id,
       channelSlug: parsed.channelSlug ?? row.channel_slug,
       customerId: parsed.customerId ?? row.customer_id ?? undefined,
+      guestEmail: parsed.guestEmail ?? row.guest_email ?? undefined,
+      locale: parsed.locale ?? row.locale ?? undefined,
       currencyCode: parsed.currencyCode ?? row.currency_code,
+      shippingMethodCode: parsed.shippingMethodCode ?? row.shipping_method_code ?? undefined,
+      shippingMethodName: parsed.shippingMethodName ?? row.shipping_method_name ?? undefined,
       paymentStatus:
         (row.payment_status as OrderRecord["paymentStatus"]) ??
         parsed.paymentStatus,
@@ -271,53 +310,102 @@ export class PgOrdersRepository {
     },
     tx?: PgTxClient
   ): Promise<void> {
+    const orderNumber =
+      order.orderNumber ??
+      generateHumanReadableOrderNumber(order.channelSlug, order.checkoutId, order.createdAt);
+    const enrichedOrder: OrderRecord = { ...order, orderNumber };
     const fulfillmentStatus =
-      options?.fulfillmentStatus ?? order.fulfillmentStatus ?? "UNFULFILLED";
+      options?.fulfillmentStatus ?? enrichedOrder.fulfillmentStatus ?? "UNFULFILLED";
     const conflictClause = options?.insertOnly
       ? ""
       : options?.ignoreConflict
       ? "ON CONFLICT (id) DO NOTHING"
       : `ON CONFLICT (id) DO UPDATE SET
+           order_number = COALESCE(orders.order_number, excluded.order_number),
            payment_status = excluded.payment_status,
            payment_transaction_id = excluded.payment_transaction_id,
            payload_json = excluded.payload_json,
+           shipping_address_json = COALESCE(excluded.shipping_address_json, orders.shipping_address_json),
+           billing_address_json = COALESCE(excluded.billing_address_json, orders.billing_address_json),
+           shipping_method_code = COALESCE(excluded.shipping_method_code, orders.shipping_method_code),
+           shipping_method_name = COALESCE(excluded.shipping_method_name, orders.shipping_method_name),
+           subtotal_net_amount = excluded.subtotal_net_amount,
+           discount_total_amount = excluded.discount_total_amount,
+           tax_total_amount = excluded.tax_total_amount,
+           shipping_gross_amount = excluded.shipping_gross_amount,
+           store_credit_redeemed_amount = excluded.store_credit_redeemed_amount,
            fulfillment_status = excluded.fulfillment_status,
            cancelled_at = excluded.cancelled_at,
            cancel_reason = excluded.cancel_reason,
            updated_at = excluded.updated_at`;
 
+    const subtotalNetAmount =
+      BigInt(enrichedOrder.pricing.totalNetAmount ?? 0n) -
+      BigInt(enrichedOrder.pricing.shippingNetAmount ?? 0n);
+    const totalDiscountAmount =
+      BigInt(enrichedOrder.pricing.shippingDiscountAmount ?? 0n) +
+      (enrichedOrder.pricing.lines ?? []).reduce(
+        (sum, line) =>
+          sum +
+          BigInt(line.lineLevelDiscountAmount ?? 0n) +
+          BigInt(line.allocatedOrderDiscountAmount ?? 0n),
+        0n
+      );
+
     await this.runner(tx).query(
       `INSERT INTO orders (
-         id, checkout_id, channel_slug, customer_id,
+         id, order_number, checkout_id, channel_slug, customer_id,
+         guest_email, locale,
          currency_code, total_gross_amount, payment_transaction_id,
          payment_status, allocations_json, payload_json,
+         shipping_address_json, billing_address_json,
+         shipping_method_code, shipping_method_name,
+         subtotal_net_amount, discount_total_amount, tax_total_amount,
+         shipping_gross_amount, store_credit_redeemed_amount,
          fulfillment_status, cancelled_at, cancel_reason, created_at, updated_at
        ) VALUES (
-         $1, $2, $3, $4,
-         $5, $6, $7,
-         $8, $9::jsonb, $10::jsonb,
-         $11, $12::timestamptz, $13, $14::timestamptz, $14::timestamptz
+         $1, $2, $3, $4, $5,
+         $6, $7,
+         $8, $9, $10,
+         $11, $12::jsonb, $13::jsonb,
+         $14::jsonb, $15::jsonb,
+         $16, $17,
+         $18, $19, $20,
+         $21, $22,
+         $23, $24::timestamptz, $25, $26::timestamptz, $26::timestamptz
        )
        ${conflictClause}`,
       [
-        order.orderId,
-        order.checkoutId,
-        order.channelSlug,
-        order.customerId ?? null,
-        order.currencyCode,
-        order.pricing.totalGrossAmount.toString(),
-        order.paymentTransactionId ?? null,
-        order.paymentStatus ?? "CAPTURED",
-        serializeWithBigInt(order.shipments),
-        serializeWithBigInt(order),
+        enrichedOrder.orderId,
+        orderNumber,
+        enrichedOrder.checkoutId,
+        enrichedOrder.channelSlug,
+        enrichedOrder.customerId ?? null,
+        enrichedOrder.guestEmail ?? null,
+        enrichedOrder.locale ?? null,
+        enrichedOrder.currencyCode,
+        enrichedOrder.pricing.totalGrossAmount.toString(),
+        enrichedOrder.paymentTransactionId ?? null,
+        enrichedOrder.paymentStatus ?? "CAPTURED",
+        serializeWithBigInt(enrichedOrder.shipments),
+        serializeWithBigInt(enrichedOrder),
+        enrichedOrder.shippingAddress ? JSON.stringify(enrichedOrder.shippingAddress) : null,
+        enrichedOrder.billingAddress ? JSON.stringify(enrichedOrder.billingAddress) : null,
+        enrichedOrder.shippingMethodCode ?? null,
+        enrichedOrder.shippingMethodName ?? null,
+        subtotalNetAmount.toString(),
+        totalDiscountAmount.toString(),
+        enrichedOrder.pricing.totalTaxAmount.toString(),
+        enrichedOrder.pricing.shippingGrossAmount.toString(),
+        (enrichedOrder.storeCreditRedeemedAmount ?? 0n).toString(),
         fulfillmentStatus,
         options?.cancelledAt ?? null,
         options?.cancelReason ?? null,
-        order.createdAt,
+        enrichedOrder.createdAt,
       ]
     );
 
-    await persistNormalizedOrderLines(order, this.runner(tx));
+    await persistNormalizedOrderLines(enrichedOrder, this.runner(tx));
   }
 
   async getSkuRevenueAnalytics(options?: {

@@ -3071,6 +3071,131 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
         { idempotencyKey: "idem-rma-on-cancelled", store: wfStore }
       );
       assert.notEqual(rmaOnCancelled.status, "COMPLETED");
+
+      // 7. Verify quarantine stock tracking & immutable movement ledger were persisted
+      const quarantined = await inv.listQuarantineStock();
+      const qEntry = quarantined.find(
+        (q) => q.warehouseId === "WH-FULFILL" && q.variantId === "SKU-FUL-RMA"
+      );
+      assert.equal(qEntry?.quantityQuarantined, 1);
+
+      const movements = await inv.listInventoryMovements("SKU-FUL-RMA");
+      const movementTypes = new Set(movements.map((m) => m.movementType));
+      assert.equal(movementTypes.has("ALLOCATE"), true);
+      assert.equal(movementTypes.has("DISPATCH"), true);
+      assert.equal(movementTypes.has("RESTOCK_RESELLABLE"), true);
+      assert.equal(movementTypes.has("QUARANTINE_DAMAGED"), true);
+      assert.equal(movementTypes.has("REVERT_RESTOCK"), true);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("synchronizes catalog_channel_projections and catalog_availability_hot in real time on every MSI stock mutation", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const inv = new PgMsiInventoryService(pg);
+      const typeId = "10000000-0000-4000-8000-000000000001";
+      const productId = "10000000-0000-4000-8000-000000000002";
+      const variantId = "10000000-0000-4000-8000-000000000003";
+      const sku = "SKU-LIVE-SYNC";
+
+      await pg.query(
+        `INSERT INTO product_types (id, slug, name) VALUES ($1, 'hw', 'Hardware')`,
+        [typeId]
+      );
+      await pg.query(
+        `INSERT INTO products (id, product_type_id, slug, name) VALUES ($1, $2, 'live-sync-kb', 'Live Sync KB')`,
+        [productId, typeId]
+      );
+      await pg.query(
+        `INSERT INTO product_variants (id, product_id, sku, name) VALUES ($1, $2, $3, 'Obsidian')`,
+        [variantId, productId, sku]
+      );
+      await pg.query(
+        `INSERT INTO catalog_channel_projections (
+           channel_slug, product_id, product_slug, product_name, currency_code,
+           min_effective_price, max_effective_price, is_in_stock, total_available_qty,
+           merged_attributes, variants_snapshot
+         ) VALUES (
+           'us-retail', $1::uuid, 'live-sync-kb', 'Live Sync KB', 'USD',
+           15000, 15000, true, 3, '{}'::jsonb, $2::jsonb
+         )`,
+        [
+          productId,
+          JSON.stringify([
+            {
+              variantId,
+              sku,
+              name: "Obsidian",
+              effectivePrice: "15000",
+              availableQuantity: 3,
+              isInStock: true,
+              attributes: {},
+            },
+          ]),
+        ]
+      );
+
+      // Seed 3 units -> projection & hot table stay 3 / in-stock
+      await inv.upsertExternalSlots([
+        {
+          warehouseId: "WH-SYNC",
+          priorityRank: 1,
+          linkedToChannel: true,
+          supportsShippingZone: true,
+          variantId: sku,
+          quantityOnHand: 3,
+          quantityReserved: 0,
+          quantityAllocated: 0,
+        },
+      ]);
+
+      // Allocate all 3 units -> storefront projection & hot table IMMEDIATELY flip to 0 / out of stock!
+      const alloc = await inv.allocateForCheckout({
+        demands: [{ lineId: "L-1", variantId: sku, quantity: 3 }],
+        availabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+        strategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+      });
+      assert.equal(alloc.allocations.length, 1);
+
+      const projOut = await pg.query<{ is_in_stock: string | boolean; total_available_qty: string | number }>(
+        `SELECT is_in_stock, total_available_qty FROM catalog_channel_projections WHERE channel_slug = 'us-retail' AND product_id = $1::uuid`,
+        [productId]
+      );
+      assert.equal(Number(projOut.rows[0]?.total_available_qty), 0);
+      assert.equal(
+        projOut.rows[0]?.is_in_stock === false || projOut.rows[0]?.is_in_stock === "false" || projOut.rows[0]?.is_in_stock === "f",
+        true
+      );
+      const hotOut = await pg.query<{ is_in_stock: string | boolean; total_available_qty: string | number }>(
+        `SELECT is_in_stock, total_available_qty FROM catalog_availability_hot WHERE channel_slug = 'us-retail' AND product_id = $1`,
+        [productId]
+      );
+      assert.equal(Number(hotOut.rows[0]?.total_available_qty), 0);
+
+      // Dispatch and then return 2 resellable units -> projection & hot table IMMEDIATELY recover to 2 / in-stock!
+      await inv.deductAllocatedStock(alloc.allocations);
+      await inv.restockReturnedItems([
+        {
+          warehouseId: "WH-SYNC",
+          lineId: "L-1",
+          variantId: sku,
+          quantityReturned: 2,
+          condition: "RESELLABLE",
+          wasFulfilled: true,
+        },
+      ]);
+      const projBack = await pg.query<{ is_in_stock: string | boolean; total_available_qty: string | number }>(
+        `SELECT is_in_stock, total_available_qty FROM catalog_channel_projections WHERE channel_slug = 'us-retail' AND product_id = $1::uuid`,
+        [productId]
+      );
+      assert.equal(Number(projBack.rows[0]?.total_available_qty), 2);
+      assert.equal(
+        projBack.rows[0]?.is_in_stock === true || projBack.rows[0]?.is_in_stock === "true" || projBack.rows[0]?.is_in_stock === "t",
+        true
+      );
     } finally {
       await pg.close();
     }
