@@ -17,6 +17,7 @@ const ALL_ADMIN_PERMISSIONS = [
 export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const queryClient = useQueryClient();
   const customersCaptionId = useId();
+  const subsCaptionId = useId();
   const rolesCaptionId = useId();
   const auditCaptionId = useId();
 
@@ -53,6 +54,25 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const auditQuery = useQuery({
     queryKey: ["rbac", "listAuditLogs"],
     queryFn: () => rpc.rbac.listAuditLogs(25),
+  });
+
+  const subsQuery = useQuery({
+    queryKey: ["subscriptions", "listAll"],
+    queryFn: () => rpc.subscriptions.listAll(50),
+  });
+
+  const runRenewalsMutation = useMutation({
+    mutationFn: () => rpc.subscriptions.runRenewalsNow(25),
+    onSuccess: (res) => {
+      setStatusBanner(
+        `Renewal sweep complete: ${res.renewedCount} renewed, ${res.dunningRetryCount} dunning retries, ${res.cancelledAfterDunningCount} cancelled`
+      );
+      void queryClient.invalidateQueries({ queryKey: ["subscriptions"] });
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+    },
+    onError: (err) => {
+      setStatusBanner(`Renewal sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
   });
 
   const creditMutation = useMutation({
@@ -118,6 +138,7 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   }
 
   const customers = customersQuery.data ?? [];
+  const subscriptions = subsQuery.data ?? [];
   const roles = rolesQuery.data ?? [];
   const users = usersQuery.data ?? [];
   const auditLogs = auditQuery.data ?? [];
@@ -239,6 +260,91 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                       Adjust Store Credit
                     </button>
                   </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div
+        style={{ marginTop: "1.5rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={subsCaptionId}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: "0.5rem",
+          }}
+        >
+          <strong id={subsCaptionId}>Recurring Subscriptions &amp; Dunning Queue</strong>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={runRenewalsMutation.isPending}
+            onClick={() => runRenewalsMutation.mutate()}
+          >
+            Run Due Renewals Now
+          </button>
+        </div>
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th scope="col">Subscription</th>
+              <th scope="col">Customer &amp; SKU</th>
+              <th scope="col">Cycle Amount</th>
+              <th scope="col">Status &amp; Dunning</th>
+              <th scope="col">Next Billing</th>
+            </tr>
+          </thead>
+          <tbody>
+            {subscriptions.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_SUBSCRIPTIONS
+                </th>
+                <td colSpan={4}>No recurring B2C subscriptions created yet.</td>
+              </tr>
+            ) : (
+              subscriptions.map((sub) => (
+                <tr key={sub.subscriptionId}>
+                  <th scope="row" className="mono">
+                    {sub.subscriptionId}
+                  </th>
+                  <td>
+                    <div>{sub.productTitle}</div>
+                    <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75 }}>
+                      {sub.customerId} · {sub.sku} x{sub.quantity} (Every {sub.intervalCount}{" "}
+                      {sub.intervalUnit})
+                    </div>
+                  </td>
+                  <td className="mono">
+                    {formatMinorUnits(sub.cycleGrossMinor, sub.currencyCode)}
+                  </td>
+                  <td>
+                    <span
+                      className={`badge ${
+                        sub.status === "ACTIVE"
+                          ? "badge-ok"
+                          : sub.status === "PAST_DUE"
+                            ? "badge-danger"
+                            : "badge-warn"
+                      }`}
+                    >
+                      {sub.status}
+                    </span>
+                    {sub.failedRenewalAttempts > 0 ? (
+                      <span className="mono" style={{ marginLeft: "0.4rem", fontSize: "0.75rem" }}>
+                        dunning {sub.failedRenewalAttempts}/{sub.maxDunningAttempts}
+                      </span>
+                    ) : null}
+                  </td>
+                  <td className="mono">{sub.nextBillingAt.slice(0, 16)}</td>
                 </tr>
               ))
             )}

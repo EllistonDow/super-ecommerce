@@ -259,6 +259,8 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
     assert.equal(toggledGc.isActive, false);
     const trackingList = await rpc.fulfillments.listTrackingEvents({ orderId });
     assert.ok(Array.isArray(trackingList));
+    const subList = await rpc.subscriptions.listAll(10);
+    assert.ok(Array.isArray(subList));
 
     const metricsText = await rpc.getMetricsText();
     assert.match(metricsText, /super_commerce_http_requests_total/);
@@ -278,11 +280,17 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
     assert.equal(deepLinkRes.status, 200);
     assert.match(await deepLinkRes.text(), /<div id="root"><\/div>/);
 
-    // Hashed asset serves with immutable Cache-Control
+    // Hashed assets are route-split into chunks (< 500 kB each) and served with immutable Cache-Control
     const assetsFiles = readdirSync(resolve(distDir, "assets"));
-    const jsAsset = assetsFiles.find((f) => f.endsWith(".js"));
+    const jsAssets = assetsFiles.filter((f) => f.endsWith(".js"));
+    const jsAsset = jsAssets[0];
     const cssAsset = assetsFiles.find((f) => f.endsWith(".css"));
     assert.ok(jsAsset && cssAsset);
+    assert.ok(jsAssets.length >= 4, `Expected route code-split JS chunks, got ${jsAssets.length}`);
+    for (const file of jsAssets) {
+      const sizeBytes = readFileSync(resolve(distDir, "assets", file)).byteLength;
+      assert.ok(sizeBytes < 500_000, `Chunk ${file} (${sizeBytes} B) exceeded 500 kB budget`);
+    }
 
     const jsRes = await gw.fetch(new Request(`http://localhost/admin-spa/assets/${jsAsset}`));
     assert.equal(jsRes.status, 200);
@@ -476,6 +484,25 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       ]);
       queryClient.setQueryData(["rbac", "listUsers"], []);
       queryClient.setQueryData(["rbac", "listAuditLogs"], []);
+      queryClient.setQueryData(["subscriptions", "listAll"], [
+        {
+          subscriptionId: "sub_spa_1",
+          customerId: "cust_1",
+          channelSlug: "us-retail",
+          currencyCode: "USD",
+          sku: "KR-SW-PACK",
+          productTitle: "Kronos Monthly Switches",
+          quantity: 1,
+          cycleGrossMinor: "3600",
+          discountBps: 1000,
+          intervalUnit: "MONTH",
+          intervalCount: 1,
+          status: "ACTIVE",
+          nextBillingAt: "2027-01-15T00:00:00.000Z",
+          failedRenewalAttempts: 0,
+          maxDunningAttempts: 3,
+        },
+      ]);
 
       const customersHtml = renderToStaticMarkup(
         createElement(
@@ -488,6 +515,9 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(customersHtml, /Alice Buyer/);
       assert.match(customersHtml, /USD 45\.00/);
       assert.match(customersHtml, /SUPER_ADMIN/);
+      assert.match(customersHtml, /Recurring Subscriptions &amp; Dunning Queue/);
+      assert.match(customersHtml, /Kronos Monthly Switches/);
+      assert.match(customersHtml, /Run Due Renewals Now/);
 
       queryClient.setQueryData(["discounts", "listVouchers"], [
         {

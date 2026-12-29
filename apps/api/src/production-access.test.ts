@@ -9,6 +9,7 @@ import {
 } from "@super-ecommerce/core";
 import { SAMPLE_AKENEO_PIM_EXPORT } from "@super-ecommerce/configurator";
 import { createProductionNodeListener, startProductionApiServer } from "./prod-server.ts";
+import { evaluateProductionEnvReadiness, formatEnvDoctorReport } from "./env-doctor.ts";
 import { INTERNAL_SOCKET_IP_HEADER, PgAuthRateLimiter } from "./production-access.ts";
 import { createBackgroundMaintenanceDaemon } from "./worker.ts";
 
@@ -3442,6 +3443,164 @@ it("serves Sprint 7 Gift Cards, member/guest parcel tracking timelines, and Stor
     assert.match(accountHtml, /id="parcel-tracking-card"/);
     assert.match(accountHtml, /\/rpc\/loyalty\.redeemToStoreCredit/);
     assert.match(accountHtml, /\/rpc\/customers\.listOrderTracking/);
+    assert.match(accountHtml, /id="subscriptions-card"/);
+    assert.match(accountHtml, /\/rpc\/subscriptions\.listMine/);
+  } finally {
+    await pg.close();
+  }
+});
+
+it("serves Sprint 8 production B2C subscriptions lifecycle (customer ownership + admin renewal sweep) and validates env-doctor pre-flight checks", async () => {
+  const pg = new OfflinePgPool();
+  const adminSecret = "isolated-admin-session-secret-for-sprint8-tests";
+  const customerSecret = "isolated-customer-session-secret-for-sprint8-tests";
+  try {
+    await runMigrations(pg);
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: adminSecret,
+        customerSessionSecret: customerSecret,
+      },
+    });
+    await gateway.ready();
+
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "OPS_S8",
+      displayName: "Ops S8",
+      permissions: ["cockpit:read", "saga:execute_checkout"],
+    });
+    await adminAuth.createAdminUser({
+      email: "ops-s8@example.test",
+      displayName: "Ops S8",
+      passwordPlain: "StrongOpsPass8!",
+      roleSlug: "OPS_S8",
+    });
+    const adminLogin = await gateway.fetch(
+      post("/api/admin/login", { email: "ops-s8@example.test", password: "StrongOpsPass8!" })
+    );
+    const adminHeaders = {
+      authorization: `Bearer ${((await adminLogin.json()) as { data: { sessionToken: string } }).data.sessionToken}`,
+    };
+
+    const regA = await gateway.fetch(
+      post("/rpc/customers.register", {
+        fullName: "Sub Member A",
+        email: "sub-a-s8@example.test",
+        password: "StrongPassword8A!",
+      })
+    );
+    const tokA = ((await regA.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const regB = await gateway.fetch(
+      post("/rpc/customers.register", {
+        fullName: "Sub Member B",
+        email: "sub-b-s8@example.test",
+        password: "StrongPassword8B!",
+      })
+    );
+    const tokB = ((await regB.json()) as { data: { sessionToken: string } }).data.sessionToken;
+
+    // 1. Member A creates subscription -> Member B cannot pause/view cycles -> Member A can skip/pause/resume
+    const createRes = await gateway.fetch(
+      post(
+        "/rpc/subscriptions.create",
+        {
+          channelSlug: "us-retail",
+          currencyCode: "USD",
+          variantId: "var_s8_1",
+          sku: "KR-SW-S8",
+          productTitle: "Kronos Tactile Pack",
+          quantity: 1,
+          unitPriceMinor: "5000",
+          discountBps: 1000,
+          intervalUnit: "MONTH",
+          intervalCount: 1,
+          firstBillingAt: "2026-12-01T00:00:00.000Z",
+        },
+        { authorization: `Bearer ${tokA}` }
+      )
+    );
+    assert.equal(createRes.status, 200);
+    const sub = ((await createRes.json()) as {
+      data: { subscriptionId: string; cycleGrossMinor: string };
+    }).data;
+    assert.equal(sub.cycleGrossMinor, "4500");
+
+    // Cross-customer pause & cycle inspection blocked (404)
+    const crossPause = await gateway.fetch(
+      post("/rpc/subscriptions.pause", { subscriptionId: sub.subscriptionId }, { authorization: `Bearer ${tokB}` })
+    );
+    assert.equal(crossPause.status, 404);
+    const crossCycles = await gateway.fetch(
+      post("/rpc/subscriptions.listCycles", { subscriptionId: sub.subscriptionId }, { authorization: `Bearer ${tokB}` })
+    );
+    assert.equal(crossCycles.status, 404);
+
+    // Member A lists & skips next cycle
+    const listMine = await gateway.fetch(
+      post("/rpc/subscriptions.listMine", {}, { authorization: `Bearer ${tokA}` })
+    );
+    assert.equal(listMine.status, 200);
+    assert.equal(((await listMine.json()) as { data: unknown[] }).data.length, 1);
+
+    const skipRes = await gateway.fetch(
+      post("/rpc/subscriptions.skipNext", { subscriptionId: sub.subscriptionId }, { authorization: `Bearer ${tokA}` })
+    );
+    assert.equal(skipRes.status, 200);
+
+    // Admin lists all & triggers renewal sweep (future time bills the subscription)
+    const adminList = await gateway.fetch(post("/rpc/subscriptions.listAll", {}, adminHeaders));
+    assert.equal(adminList.status, 200);
+    assert.equal(((await adminList.json()) as { data: unknown[] }).data.length, 1);
+
+    const sweepRes = await gateway.fetch(
+      post(
+        "/rpc/subscriptions.runRenewalsNow",
+        { nowMs: Date.parse("2027-02-01T00:00:00.000Z") },
+        adminHeaders
+      )
+    );
+    assert.equal(sweepRes.status, 200);
+    const sweepData = ((await sweepRes.json()) as { data: { renewedCount: number } }).data;
+    assert.equal(sweepData.renewedCount, 1);
+
+    // 2. Production env-doctor pre-flight checks
+    const badReport = evaluateProductionEnvReadiness({
+      NODE_ENV: "production",
+      SUPER_ADMIN_SESSION_SECRET: "same-32-byte-secret-value-for-testing-1234",
+      SUPER_CUSTOMER_SESSION_SECRET: "same-32-byte-secret-value-for-testing-1234",
+    });
+    assert.equal(badReport.readyForProduction, false);
+    assert.ok(badReport.criticalFailures >= 3);
+    assert.match(formatEnvDoctorReport(badReport), /NOT READY/);
+
+    const goodReport = evaluateProductionEnvReadiness({
+      NODE_ENV: "production",
+      SUPER_PG_USE_WIRE: "1",
+      SUPER_PG_HOST: "pg.internal",
+      SUPER_PG_PORT: "5432",
+      SUPER_PG_PASSWORD: "ultra-strong-prod-db-password",
+      SUPER_PG_SSL: "require",
+      SUPER_ADMIN_SESSION_SECRET: "admin-secret-at-least-thirty-two-bytes-long-ok",
+      SUPER_CUSTOMER_SESSION_SECRET: "customer-secret-distinct-at-least-32-bytes-ok",
+      STRIPE_SECRET_KEY: "sk_live_mock_key_value_for_doctor_test",
+      STRIPE_WEBHOOK_SECRET: "whsec_live_mock_webhook_secret_ok",
+      SUPER_CHECKOUT_CHANNEL: "*",
+      SUPER_CHECKOUT_TAX_RATE_BPS: "800",
+      SUPER_CHECKOUT_SHIPPING_MINOR: "995",
+      CARRIER_WEBHOOK_SECRET: "carrier-webhook-secret-at-least-32-bytes-ok",
+      RESEND_API_KEY: "re_live_mock_key",
+      S3_BUCKET: "super-commerce-media",
+      S3_ACCESS_KEY_ID: "AKIAEXAMPLE",
+      S3_SECRET_ACCESS_KEY: "secret-key-example",
+      SUPER_CORS_ORIGINS: "https://shop.kronos.example",
+      SUPER_OUTBOX_SIGNING_SECRET: "outbox-hmac-secret-at-least-32-bytes-long-ok",
+    });
+    assert.equal(goodReport.readyForProduction, true);
+    assert.equal(goodReport.criticalFailures, 0);
+    assert.equal(goodReport.warnings, 0);
+    assert.match(formatEnvDoctorReport(goodReport), /READY/);
   } finally {
     await pg.close();
   }

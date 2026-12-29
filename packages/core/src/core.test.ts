@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { OfflinePgPool, runMigrations } from "@super-ecommerce/db";
 import { InMemoryWorkflowStateStore, PgWorkflowStateStore } from "@super-ecommerce/workflow";
 import {
+  advanceSubscriptionDate,
   AdminAuthRbacService,
   B2bOrganizationService,
   B2cGrowthError,
@@ -14,6 +15,7 @@ import {
   buildProcessReturnRefundWorkflow,
   buildSigV4PresignedPutUrl,
   computeOrderLoyaltyBasePoints,
+  computeSubscriptionCycleGrossMinor,
   MsiInventoryService,
   OutboxRelayWorker,
   PgAdminAuthRbacService,
@@ -34,6 +36,7 @@ import {
   PgSlottedInventoryService,
   PgStripePaymentIntentService,
   PgStripeWebhookService,
+  PgSubscriptionService,
   PgTransactionalOutboxService,
   ResendHttpNotificationAdapter,
   S3SigV4ObjectStorageAdapter,
@@ -4391,6 +4394,179 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
       });
       assert.equal(cb2.clawedBackPoints, 120n);
       assert.equal(cb2.account.pointsBalance, 0n);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("manages B2C recurring subscriptions (Subscribe & Save BigInt pricing, skip/pause/resume, auto-renewal order+ledger+loyalty, and dunning retry cancellation)", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      // Exact BigInt Subscribe & Save pricing + month-end clamping
+      assert.equal(computeSubscriptionCycleGrossMinor(2_500n, 2, 1_000), 4_500n); // $50 - 10% = $45
+      assert.equal(
+        advanceSubscriptionDate("2026-01-31T12:00:00.000Z", "MONTH", 1),
+        "2026-02-28T12:00:00.000Z"
+      );
+      assert.equal(
+        advanceSubscriptionDate("2026-01-01T00:00:00.000Z", "WEEK", 2),
+        "2026-01-15T00:00:00.000Z"
+      );
+
+      const outbox = new PgTransactionalOutboxService(pg);
+      const customers = new PgCustomersService(pg);
+      const ordersRepo = new PgOrdersRepository(pg);
+      const ledger = new PgDoubleEntryLedgerService(pg);
+      const loyalty = new PgLoyaltyProgramService({ pool: pg, customersService: customers, outbox });
+
+      let shouldDeclinePayment = false;
+      const paymentGateway: PaymentGatewayStrategy = {
+        async capture(params) {
+          if (shouldDeclinePayment) {
+            throw new Error("card_declined: insufficient_funds");
+          }
+          return {
+            transactionId: `pi_rec_${params.checkoutId}`,
+            provider: "stripe",
+            capturedAmount: params.amount,
+          };
+        },
+        async voidOrRefund() {},
+      };
+
+      const subs = new PgSubscriptionService({
+        pool: pg,
+        paymentGateway,
+        ordersRepo,
+        ledger,
+        loyaltyService: loyalty,
+        outbox,
+      });
+
+      const cust = await customers.createCustomer({
+        email: "subscriber@example.test",
+        fullName: "Recurring Member",
+        defaultChannelSlug: "us-retail",
+        currencyCode: "USD",
+      });
+
+      // 1. Create subscription -> pause -> resume -> skip next cycle
+      const sub1 = await subs.createSubscription({
+        customerId: cust.customerId,
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        variantId: "var_switches_pack",
+        sku: "KR-SW-PACK90",
+        productTitle: "Kronos Linear Switches 90-Pack",
+        quantity: 2,
+        unitPriceMinor: 3_000n,
+        discountBps: 1_500, // 15% Subscribe & Save -> 6000 - 900 = 5100
+        intervalUnit: "MONTH",
+        intervalCount: 1,
+        firstBillingAt: "2026-12-01T00:00:00.000Z",
+        maxDunningAttempts: 2,
+        locale: "zh-CN",
+      });
+      assert.equal(sub1.cycleGrossMinor, 5_100n);
+      assert.equal(sub1.status, "ACTIVE");
+
+      const paused = await subs.updateStatus({
+        subscriptionId: sub1.subscriptionId,
+        customerId: cust.customerId,
+        action: "PAUSE",
+      });
+      assert.equal(paused.status, "PAUSED");
+
+      // Paused subscription is NOT billed even when due
+      const pausedSweep = await subs.processDueRenewals({
+        nowMs: Date.parse("2026-12-02T00:00:00.000Z"),
+      });
+      assert.equal(pausedSweep.renewedCount, 0);
+
+      // Resume & verify due renewal succeeds -> creates order, balanced ledger, awards loyalty points!
+      await pg.query(
+        `UPDATE customer_subscriptions SET status = 'ACTIVE', next_billing_at = '2026-12-01T00:00:00.000Z'::timestamptz WHERE subscription_id = $1`,
+        [sub1.subscriptionId]
+      );
+      const sweep1 = await subs.processDueRenewals({
+        nowMs: Date.parse("2026-12-01T01:00:00.000Z"),
+      });
+      assert.equal(sweep1.renewedCount, 1);
+      assert.equal(sweep1.orderIds.length, 1);
+
+      const createdOrder = await ordersRepo.getOrder(sweep1.orderIds[0]!);
+      assert.equal(createdOrder?.order.pricing.totalGrossAmount, 5_100n);
+      const tb = await ledger.getTrialBalance("USD");
+      assert.equal(tb.isBalanced, true);
+      assert.equal(tb.grandTotalDebits, 5_100n);
+      const loyAcct = await loyalty.getAccount(cust.customerId);
+      assert.equal(loyAcct.pointsBalance, 51n);
+
+      // Skip next billing cycle advances schedule cleanly
+      const beforeSkip = (await subs.listCustomerSubscriptions(cust.customerId))[0]!;
+      const skipped = await subs.skipNextCycle({
+        subscriptionId: sub1.subscriptionId,
+        customerId: cust.customerId,
+      });
+      assert.equal(skipped.skippedCycle.status, "SKIPPED");
+      assert.notEqual(skipped.subscription.nextBillingAt, beforeSkip.nextBillingAt);
+
+      // 2. Dunning flow: 1st decline -> PAST_DUE (+24h retry), 2nd decline (max=2) -> CANCELLED
+      shouldDeclinePayment = true;
+      const dunningSub = await subs.createSubscription({
+        customerId: cust.customerId,
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        variantId: "var_lubricant",
+        sku: "KR-LUBE-205",
+        productTitle: "Krytox 205g0 Switch Lube",
+        quantity: 1,
+        unitPriceMinor: 1_500n,
+        discountBps: 1_000,
+        intervalUnit: "WEEK",
+        intervalCount: 4,
+        firstBillingAt: "2026-12-10T00:00:00.000Z",
+        maxDunningAttempts: 2,
+      });
+
+      const fail1 = await subs.processDueRenewals({
+        nowMs: Date.parse("2026-12-10T01:00:00.000Z"),
+      });
+      assert.equal(fail1.dunningRetryCount, 1);
+      assert.equal(fail1.cancelledAfterDunningCount, 0);
+      const afterFail1 = (await subs.listCustomerSubscriptions(cust.customerId)).find(
+        (s) => s.subscriptionId === dunningSub.subscriptionId
+      )!;
+      assert.equal(afterFail1.status, "PAST_DUE");
+      assert.equal(afterFail1.failedRenewalAttempts, 1);
+
+      // 25h later -> retry #2 fails -> automatically transitions to CANCELLED
+      const fail2 = await subs.processDueRenewals({
+        nowMs: Date.parse("2026-12-11T02:00:00.000Z"),
+      });
+      assert.equal(fail2.cancelledAfterDunningCount, 1);
+      const afterFail2 = (await subs.listCustomerSubscriptions(cust.customerId)).find(
+        (s) => s.subscriptionId === dunningSub.subscriptionId
+      )!;
+      assert.equal(afterFail2.status, "CANCELLED");
+
+      // Cannot resume a CANCELLED subscription
+      await assert.rejects(() =>
+        subs.updateStatus({
+          subscriptionId: dunningSub.subscriptionId,
+          customerId: cust.customerId,
+          action: "RESUME",
+        })
+      );
+
+      const cycles = await subs.listBillingCycles({ subscriptionId: dunningSub.subscriptionId });
+      assert.equal(cycles.length, 2);
+      assert.equal(cycles.every((c) => c.status === "FAILED_DUNNING"), true);
+
+      const eventTypes = (await outbox.listPending()).map((e) => e.eventType);
+      assert.ok(eventTypes.includes("subscription.renewed.v1"));
+      assert.ok(eventTypes.includes("subscription.dunning_failed.v1"));
     } finally {
       await pg.close();
     }

@@ -15,6 +15,7 @@
     "start:api": "node --experimental-strip-types apps/api/src/prod-server.ts",
     "start:worker": "node --experimental-strip-types apps/api/src/worker.ts",
     "admin:provision": "node --experimental-strip-types apps/api/src/provision-admin.ts",
+    "doctor": "node --experimental-strip-types apps/api/src/env-doctor.ts",
     "mcp": "node --experimental-strip-types packages/mcp-server/src/cli.ts",
     "bench": "node --experimental-strip-types packages/kernel/src/benchmark.ts",
     "configurator": "node --experimental-strip-types packages/configurator/src/cli.ts",

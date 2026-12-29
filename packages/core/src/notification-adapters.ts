@@ -344,6 +344,54 @@ export function renderTransactionalEmailTemplate(params: {
       break;
     }
 
+    case "subscription.renewed.v1": {
+      const title = strVar(v, "productTitle", "Subscription Item");
+      const orderNum = strVar(v, "orderNumber", strVar(v, "orderId", ""));
+      const nextAt = strVar(v, "nextBillingAt", "");
+      if (locale === "zh-CN") {
+        subject = subject || `订阅续期成功 · 订单 ${orderNum}`;
+        headline = "您的自动补货订阅已成功续期";
+        bodyLines = [`订阅商品: ${title}`, `生成订单号: ${orderNum}`, `下次扣款日期: ${nextAt}`];
+      } else if (locale === "de-DE") {
+        subject = subject || `Abo verlaengert · Bestellung ${orderNum}`;
+        headline = "Ihre regelmaessige Lieferung wurde bestaetigt";
+        bodyLines = [`Produkt: ${title}`, `Bestellnummer: ${orderNum}`, `Naechste Abrechnung: ${nextAt}`];
+      } else if (locale === "ja-JP") {
+        subject = subject || `定期便を更新しました・注文 ${orderNum}`;
+        headline = "定期便の更新決済が完了しました";
+        bodyLines = [`対象商品: ${title}`, `注文番号: ${orderNum}`, `次回お届け予定: ${nextAt}`];
+      } else {
+        subject = subject || `Subscription Renewed · Order ${orderNum}`;
+        headline = "Your auto-replenishment order is confirmed";
+        bodyLines = [`Product: ${title}`, `Order Number: ${orderNum}`, `Next Billing Date: ${nextAt}`];
+      }
+      break;
+    }
+
+    case "subscription.dunning_failed.v1": {
+      const title = strVar(v, "productTitle", "Subscription Item");
+      const attempt = strVar(v, "attemptNumber", "1");
+      const finalCancel = v["finalCancellation"] === true || String(v["finalCancellation"]) === "true";
+      if (locale === "zh-CN") {
+        subject = subject || (finalCancel ? `订阅已因扣款失败自动取消 (${title})` : `订阅续期扣款失败提醒 (第 ${attempt} 次)`);
+        headline = finalCancel ? "您的订阅已取消" : "请更新您的支付方式以保留订阅";
+        bodyLines = [`订阅商品: ${title}`, `失败次数: 第 ${attempt} 次`];
+      } else if (locale === "de-DE") {
+        subject = subject || (finalCancel ? `Abo wegen Zahlungsfehler beendet (${title})` : `Zahlung fuer Abo fehlgeschlagen (Versuch ${attempt})`);
+        headline = finalCancel ? "Ihr Abo wurde beendet" : "Bitte aktualisieren Sie Ihre Zahlungsmethode";
+        bodyLines = [`Produkt: ${title}`, `Versuch: ${attempt}`];
+      } else if (locale === "ja-JP") {
+        subject = subject || (finalCancel ? `決済エラーにより定期便を解約しました (${title})` : `定期便の決済に失敗しました (${attempt} 回目)`);
+        headline = finalCancel ? "定期便が自動解約されました" : "お支払い方法を更新してください";
+        bodyLines = [`対象商品: ${title}`, `試行回数: ${attempt}`];
+      } else {
+        subject = subject || (finalCancel ? `Subscription cancelled after payment failures (${title})` : `Action needed: subscription payment failed (attempt ${attempt})`);
+        headline = finalCancel ? "Your subscription has been cancelled" : "Please update your payment method";
+        bodyLines = [`Product: ${title}`, `Attempt: ${attempt}`];
+      }
+      break;
+    }
+
     default: {
       subject = subject || strVar(v, "subject", `Notification · ${params.templateId}`);
       headline = subject;
@@ -737,6 +785,8 @@ const EMAIL_OUTBOX_EVENT_TYPES = new Set([
   "order.rma.refunded",
   "cart.abandoned.v1",
   "gift_card.issued.v1",
+  "subscription.renewed.v1",
+  "subscription.dunning_failed.v1",
 ]);
 
 function mapDeliveryRow(row: Record<string, unknown>): NotificationDeliveryRecord {

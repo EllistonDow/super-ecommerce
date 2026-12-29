@@ -21,11 +21,14 @@ import {
   PgB2bOrganizationService,
   PgB2cGrowthAndComplianceService,
   PgCustomersService,
+  PgDoubleEntryLedgerService,
+  PgLoyaltyProgramService,
   PgMsiInventoryService,
   PgNotificationDeliveryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
   PgStripePaymentIntentService,
+  PgSubscriptionService,
   PgTransactionalOutboxService,
   type AbandonedCartScanResult,
   type NotificationSenderPort,
@@ -33,6 +36,7 @@ import {
   type OutboxSubscriber,
   type PaymentGatewayStrategy,
   type ReapReservationsResult,
+  type SubscriptionRenewalSweepResult,
 } from "@super-ecommerce/core";
 
 export interface BackgroundDaemonOptions {
@@ -57,6 +61,7 @@ export interface BackgroundCycleSummary {
   readonly reservationsReaped: ReapReservationsResult;
   readonly sagasRecoveredCount: number;
   readonly abandonedCarts: AbandonedCartScanResult;
+  readonly subscriptionsRenewed: SubscriptionRenewalSweepResult;
 }
 
 function parseWebhookUrls(raw: string | undefined): string[] {
@@ -184,6 +189,20 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
     pool: pgPool,
     outbox: outboxService,
   });
+  const subledger = new PgDoubleEntryLedgerService(pgPool);
+  const loyaltyService = new PgLoyaltyProgramService({
+    pool: pgPool,
+    customersService,
+    outbox: outboxService,
+  });
+  const subscriptionService = new PgSubscriptionService({
+    pool: pgPool,
+    paymentGateway: defaultPaymentGateway,
+    ordersRepo: ordersRepository,
+    ledger: subledger,
+    loyaltyService,
+    outbox: outboxService,
+  });
 
   const webhookUrls =
     options.outboxWebhookUrls ?? parseWebhookUrls(process.env["SUPER_OUTBOX_WEBHOOK_URLS"]);
@@ -235,6 +254,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
 
   async function runSingleCycle(nowMs = Date.now()): Promise<BackgroundCycleSummary> {
     await ensureReady();
+    const subscriptionsRenewed = await subscriptionService.processDueRenewals({ nowMs, limit: 25 });
     const abandonedCarts = await growthService.scanAbandonedCarts({ nowMs });
     const outbox = await outboxWorker.drainBatch({ nowMs, batchSize: 50 });
     const reapReport = await reaperService.reapExpired(nowMs, { limit: 100 });
@@ -245,6 +265,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
       reservationsReaped: reapReport.stockReap,
       sagasRecoveredCount: sagaReport.recoveredCount,
       abandonedCarts,
+      subscriptionsRenewed,
     };
   }
 
@@ -282,6 +303,7 @@ export function createBackgroundMaintenanceDaemon(options: BackgroundDaemonOptio
     outboxWorker,
     notificationService,
     growthService,
+    subscriptionService,
     reaperService,
     sagaRecovery,
     runSingleCycle,

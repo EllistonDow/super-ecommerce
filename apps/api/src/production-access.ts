@@ -113,6 +113,9 @@ const CUSTOMER_RPC = new Set([
   "reviews.submit",
   "wishlist.list", "wishlist.add", "wishlist.remove",
   "loyalty.getAccount", "loyalty.listLedger", "loyalty.redeemToStoreCredit",
+  "subscriptions.create", "subscriptions.listMine", "subscriptions.pause",
+  "subscriptions.resume", "subscriptions.skipNext", "subscriptions.cancel",
+  "subscriptions.listCycles",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
@@ -194,6 +197,8 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["giftCards.issue", "msi:route_and_sync"],
   ["giftCards.toggle", "msi:route_and_sync"],
   ["giftCards.listLedger", "cockpit:read"],
+  ["subscriptions.listAll", "cockpit:read"],
+  ["subscriptions.runRenewalsNow", "saga:execute_checkout"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";

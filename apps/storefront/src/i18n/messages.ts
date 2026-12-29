@@ -40,6 +40,7 @@ export interface StorefrontMessages {
   readonly accountTitle: string;
   readonly wishlistTitle: string;
   readonly loyaltyTitle: string;
+  readonly subscriptionsTitle: string;
   readonly redeemPointsBtn: string;
   readonly trackingTimelineTitle: string;
   readonly giftCardLabel: string;
@@ -87,6 +88,7 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     accountTitle: "Member Account, VIP Loyalty & Privacy",
     wishlistTitle: "Saved Wishlist",
     loyaltyTitle: "VIP Loyalty Tier & Points Redemption",
+    subscriptionsTitle: "Auto-Replenishment Subscriptions",
     redeemPointsBtn: "Redeem Points to Store Credit",
     trackingTimelineTitle: "Live Parcel Tracking Timeline",
     giftCardLabel: "Gift Card Code",
@@ -132,6 +134,7 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     accountTitle: "会员中心、VIP 积分与隐私数据",
     wishlistTitle: "我的心愿单",
     loyaltyTitle: "VIP 会员等级与积分兑换储值",
+    subscriptionsTitle: "周期自动补货订阅",
     redeemPointsBtn: "积分兑换储值余额",
     trackingTimelineTitle: "实时物流包裹轨迹",
     giftCardLabel: "礼品卡码",
@@ -177,6 +180,7 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     accountTitle: "Kundenkonto, VIP-Punkte & Datenschutz",
     wishlistTitle: "Gespeicherte Wunschliste",
     loyaltyTitle: "VIP-Treuepunkte & Guthaben-Einloesung",
+    subscriptionsTitle: "Regelmaessige Abonnements",
     redeemPointsBtn: "Punkte in Guthaben einloesen",
     trackingTimelineTitle: "Live-Sendungsverfolgung",
     giftCardLabel: "Geschenkkartencode",
@@ -222,6 +226,7 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     accountTitle: "会員アカウント・VIP ポイント・プライバシー",
     wishlistTitle: "お気に入りリスト",
     loyaltyTitle: "VIP ロイヤルティ・ポイント交換",
+    subscriptionsTitle: "定期購入・自動お届けプラン",
     redeemPointsBtn: "ストアクレジットへ交換",
     trackingTimelineTitle: "リアルタイム配送タイムライン",
     giftCardLabel: "ギフトカードコード",

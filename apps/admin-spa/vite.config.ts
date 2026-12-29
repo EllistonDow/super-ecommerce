@@ -8,6 +8,19 @@ export default defineConfig({
     target: "esnext",
     outDir: "dist",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/")) {
+            return "vendor-react";
+          }
+          if (id.includes("node_modules/@tanstack/")) {
+            return "vendor-tanstack";
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5174,

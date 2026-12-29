@@ -76,10 +76,12 @@ import {
   PgShippingAndTaxService,
   PgStripePaymentIntentService,
   PgStripeWebhookService,
+  PgSubscriptionService,
   PgTransactionalOutboxService,
   ROLE_PERMISSION_MATRIX,
   ShippingTaxValidationError,
   StripeWebhookVerificationError,
+  SubscriptionError,
   type AddStoreCreditInput,
   type AdminPermission,
   type CancelOrderInput,
@@ -397,6 +399,14 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   });
   const giftCardService = new PgGiftCardService({
     pool: pgPool,
+    outbox: outboxService,
+  });
+  const subscriptionService = new PgSubscriptionService({
+    pool: pgPool,
+    paymentGateway: defaultPaymentGateway,
+    ordersRepo,
+    ledger: subledger,
+    loyaltyService,
     outbox: outboxService,
   });
 
@@ -1469,6 +1479,44 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       listLedger: async (giftCardId: string, limit = 50) => {
         if (!isReady) await ensureReady();
         return giftCardService.listLedger(giftCardId, limit);
+      },
+    },
+    subscriptions: {
+      create: async (input: Parameters<typeof subscriptionService.createSubscription>[0]) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.createSubscription(input);
+      },
+      listMine: async (customerId: string) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.listCustomerSubscriptions(customerId);
+      },
+      listAll: async (limit = 50) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.listAllSubscriptions(limit);
+      },
+      listCycles: async (params: {
+        subscriptionId: string;
+        customerId?: string;
+        limit?: number;
+      }) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.listBillingCycles(params);
+      },
+      updateStatus: async (params: {
+        subscriptionId: string;
+        customerId?: string;
+        action: "PAUSE" | "RESUME" | "CANCEL";
+      }) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.updateStatus(params);
+      },
+      skipNext: async (params: { subscriptionId: string; customerId?: string }) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.skipNextCycle(params);
+      },
+      runRenewalsNow: async (options?: { nowMs?: number; limit?: number }) => {
+        if (!isReady) await ensureReady();
+        return subscriptionService.processDueRenewals(options);
       },
     },
   };
@@ -3923,6 +3971,129 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           );
           return jsonResponse({ ok: true, data: entries });
         }
+        case "subscriptions.create": {
+          try {
+            const sub = await rpcClient.subscriptions.create({
+              customerId: String(body["customerId"] ?? ""),
+              channelSlug: String(body["channelSlug"] ?? "us-retail"),
+              currencyCode:
+                typeof body["currencyCode"] === "string" ? body["currencyCode"] : undefined,
+              variantId: String(body["variantId"] ?? body["sku"] ?? ""),
+              sku: String(body["sku"] ?? body["variantId"] ?? ""),
+              productTitle: String(body["productTitle"] ?? body["sku"] ?? "Subscription Item"),
+              quantity: typeof body["quantity"] === "number" ? body["quantity"] : 1,
+              unitPriceMinor: toBigIntMinor(body["unitPriceMinor"] ?? "0"),
+              discountBps: typeof body["discountBps"] === "number" ? body["discountBps"] : 1_000,
+              intervalUnit: body["intervalUnit"] === "WEEK" ? "WEEK" : "MONTH",
+              intervalCount: typeof body["intervalCount"] === "number" ? body["intervalCount"] : 1,
+              paymentMethodToken:
+                typeof body["paymentMethodToken"] === "string"
+                  ? body["paymentMethodToken"]
+                  : undefined,
+              firstBillingAt:
+                typeof body["firstBillingAt"] === "string" ? body["firstBillingAt"] : undefined,
+              locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: sub });
+          } catch (err) {
+            if (err instanceof SubscriptionError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "subscriptions.listMine": {
+          const customerId = String(body["customerId"] ?? "").trim();
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const list = await rpcClient.subscriptions.listMine(customerId);
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "subscriptions.listAll": {
+          const list = await rpcClient.subscriptions.listAll(
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "subscriptions.listCycles": {
+          try {
+            const list = await rpcClient.subscriptions.listCycles({
+              subscriptionId: String(body["subscriptionId"] ?? ""),
+              customerId:
+                typeof body["customerId"] === "string" && body["customerId"].trim()
+                  ? body["customerId"]
+                  : undefined,
+              limit: typeof body["limit"] === "number" ? body["limit"] : 30,
+            });
+            return jsonResponse({ ok: true, data: list });
+          } catch (err) {
+            if (err instanceof SubscriptionError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "subscriptions.pause":
+        case "subscriptions.resume":
+        case "subscriptions.cancel": {
+          try {
+            const action =
+              procedure === "subscriptions.pause"
+                ? "PAUSE"
+                : procedure === "subscriptions.resume"
+                  ? "RESUME"
+                  : "CANCEL";
+            const updated = await rpcClient.subscriptions.updateStatus({
+              subscriptionId: String(body["subscriptionId"] ?? ""),
+              customerId:
+                typeof body["customerId"] === "string" && body["customerId"].trim()
+                  ? body["customerId"]
+                  : undefined,
+              action,
+            });
+            return jsonResponse({ ok: true, data: updated });
+          } catch (err) {
+            if (err instanceof SubscriptionError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "subscriptions.skipNext": {
+          try {
+            const res = await rpcClient.subscriptions.skipNext({
+              subscriptionId: String(body["subscriptionId"] ?? ""),
+              customerId:
+                typeof body["customerId"] === "string" && body["customerId"].trim()
+                  ? body["customerId"]
+                  : undefined,
+            });
+            return jsonResponse({ ok: true, data: res });
+          } catch (err) {
+            if (err instanceof SubscriptionError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "subscriptions.runRenewalsNow": {
+          const summary = await rpcClient.subscriptions.runRenewalsNow({
+            nowMs: typeof body["nowMs"] === "number" ? body["nowMs"] : undefined,
+            limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: summary });
+        }
         case "discounts.toggleVoucher": {
           try {
             const voucher = await rpcClient.discounts.toggleVoucher(String(body["code"] ?? ""));
@@ -4198,6 +4369,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     carrierTrackingService,
     loyaltyService,
     giftCardService,
+    subscriptionService,
     objectStorage,
     paymentIntentService,
     orderEditWorkflow,

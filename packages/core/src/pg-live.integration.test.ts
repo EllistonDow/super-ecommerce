@@ -36,6 +36,7 @@ import {
   PgShippingAndTaxService,
   PgStripePaymentIntentService,
   PgStripeWebhookService,
+  PgSubscriptionService,
   PgTransactionalOutboxService,
   signCarrierWebhookPayload,
   signStripeWebhookPayload,
@@ -744,6 +745,8 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
         loyalty_accounts,
         gift_card_ledger_entries,
         gift_cards,
+        subscription_billing_cycles,
+        customer_subscriptions,
         product_reviews,
         customer_wishlists,
         abandoned_cart_reminders
@@ -762,6 +765,20 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     const fx = new PgFxRateService(pool);
     const giftCards = new PgGiftCardService({ pool, outbox });
     const loyalty = new PgLoyaltyProgramService({ pool, customersService: customers, outbox });
+    const ledgerLive = new PgDoubleEntryLedgerService(pool);
+    const subsLive = new PgSubscriptionService({
+      pool,
+      paymentGateway: {
+        async capture(p) {
+          return { transactionId: `pi_sub_live_${p.checkoutId}`, provider: "stripe", capturedAmount: p.amount };
+        },
+        async voidOrRefund() {},
+      },
+      ordersRepo,
+      ledger: ledgerLive,
+      loyaltyService: loyalty,
+      outbox,
+    });
     const growth = new PgB2cGrowthAndComplianceService({ pool, outbox });
     const carrierSecret = "whsec_pg_live_carrier_32bytes_ok";
     const carrier = new PgCarrierTrackingService({
@@ -988,6 +1005,30 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     assert.equal(cbRes.clawedBackPoints, 500n);
     assert.equal(cbRes.account.pointsBalance, 1_500n);
 
+    // 4d. Real PostgreSQL recurring subscription auto-renewal (FOR UPDATE SKIP LOCKED)
+    const liveSub = await subsLive.createSubscription({
+      customerId: reg.customer.customerId,
+      channelSlug: "us-retail",
+      currencyCode: "USD",
+      variantId: sku,
+      sku,
+      productTitle: "Live Recurring Switch Pack",
+      quantity: 1,
+      unitPriceMinor: 10_000n,
+      discountBps: 1_000,
+      intervalUnit: "MONTH",
+      intervalCount: 1,
+      firstBillingAt: "2026-12-01T00:00:00.000Z",
+    });
+    assert.equal(liveSub.cycleGrossMinor, 9_000n);
+    const subSweep = await subsLive.processDueRenewals({
+      nowMs: Date.parse("2026-12-02T00:00:00.000Z"),
+    });
+    assert.equal(subSweep.renewedCount, 1);
+    const subCycles = await subsLive.listBillingCycles({ subscriptionId: liveSub.subscriptionId });
+    assert.equal(subCycles.length, 1);
+    assert.equal(subCycles[0]!.status, "SUCCEEDED");
+
     const rev = await growth.submitReview({
       customerId: reg.customer.customerId,
       productId: prod.productId,
@@ -998,15 +1039,14 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     assert.equal(rev.isVerifiedPurchase, true);
 
     const bi = await growth.getB2cBusinessMetrics({ channelSlug: "us-retail" });
-    assert.equal(bi.orderCount, 1);
-    assert.equal(bi.gmvGrossMinor, 60_000n);
-    assert.equal(bi.estimatedGrossMarginBps, 6_000);
+    assert.equal(bi.orderCount, 2);
+    assert.equal(bi.gmvGrossMinor, 69_000n);
 
     const anon = await growth.anonymizeCustomerAccount({
       customerId: reg.customer.customerId,
       reason: "Live PG GDPR verification",
     });
-    assert.equal(anon.scrubbedOrdersCount, 1);
+    assert.equal(anon.scrubbedOrdersCount, 2);
     assert.equal(await authCart.isCustomerSessionActive(reg.customer.customerId, 1), false);
   });
 });

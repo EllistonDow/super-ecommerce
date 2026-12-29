@@ -26,5 +26,6 @@ export * from "./s3-sigv4-storage.ts";
 export * from "./b2c-growth-compliance.ts";
 export * from "./fx-carrier-loyalty.ts";
 export * from "./gift-cards.ts";
+export * from "./subscriptions.ts";
 export * from "./ports.ts";
 

@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import {
   createBrowserHistory,
   createMemoryHistory,
@@ -11,18 +12,43 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient } from "./api/rpc-client.ts";
 import { ValidationAriaSync } from "./components/ValidationSync.tsx";
-import { OverviewPage } from "./routes/OverviewPage.tsx";
-import { OrdersOmsPage } from "./routes/OrdersOmsPage.tsx";
-import { CartsPaymentsPage } from "./routes/CartsPaymentsPage.tsx";
-import { InventoryOutboxPage } from "./routes/InventoryOutboxPage.tsx";
-import { McpCopilotPage } from "./routes/McpCopilotPage.tsx";
-import { PimIntegrationPage } from "./routes/PimIntegrationPage.tsx";
-import { B2bPage } from "./routes/B2bPage.tsx";
-import { CustomersRbacPage } from "./routes/CustomersRbacPage.tsx";
-import { DiscountsPage } from "./routes/DiscountsPage.tsx";
-import { CatalogMediaPage } from "./routes/CatalogMediaPage.tsx";
-import { TaxonomyPage } from "./routes/TaxonomyPage.tsx";
-import { SitesShippingTaxPage } from "./routes/SitesShippingTaxPage.tsx";
+
+const OverviewPage = lazy(() =>
+  import("./routes/OverviewPage.tsx").then((m) => ({ default: m.OverviewPage }))
+);
+const OrdersOmsPage = lazy(() =>
+  import("./routes/OrdersOmsPage.tsx").then((m) => ({ default: m.OrdersOmsPage }))
+);
+const CartsPaymentsPage = lazy(() =>
+  import("./routes/CartsPaymentsPage.tsx").then((m) => ({ default: m.CartsPaymentsPage }))
+);
+const InventoryOutboxPage = lazy(() =>
+  import("./routes/InventoryOutboxPage.tsx").then((m) => ({ default: m.InventoryOutboxPage }))
+);
+const McpCopilotPage = lazy(() =>
+  import("./routes/McpCopilotPage.tsx").then((m) => ({ default: m.McpCopilotPage }))
+);
+const PimIntegrationPage = lazy(() =>
+  import("./routes/PimIntegrationPage.tsx").then((m) => ({ default: m.PimIntegrationPage }))
+);
+const B2bPage = lazy(() =>
+  import("./routes/B2bPage.tsx").then((m) => ({ default: m.B2bPage }))
+);
+const CustomersRbacPage = lazy(() =>
+  import("./routes/CustomersRbacPage.tsx").then((m) => ({ default: m.CustomersRbacPage }))
+);
+const DiscountsPage = lazy(() =>
+  import("./routes/DiscountsPage.tsx").then((m) => ({ default: m.DiscountsPage }))
+);
+const CatalogMediaPage = lazy(() =>
+  import("./routes/CatalogMediaPage.tsx").then((m) => ({ default: m.CatalogMediaPage }))
+);
+const TaxonomyPage = lazy(() =>
+  import("./routes/TaxonomyPage.tsx").then((m) => ({ default: m.TaxonomyPage }))
+);
+const SitesShippingTaxPage = lazy(() =>
+  import("./routes/SitesShippingTaxPage.tsx").then((m) => ({ default: m.SitesShippingTaxPage }))
+);
 
 export interface AdminRouterContext {
   readonly rpc: AdminRpcClient;
@@ -159,7 +185,9 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
           </form>
         </aside>
         <main className="admin-main">
-          <Outlet />
+          <Suspense fallback={<div className="card">Loading studio module...</div>}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     );

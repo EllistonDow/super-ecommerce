@@ -560,6 +560,12 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
         <div id="acc-track-timeline" style="display:flex;flex-direction:column;gap:8px;"></div>
       </section>
 
+      <section class="sf-card" id="subscriptions-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.subscriptionsTitle)}</h2>
+        <button id="acc-load-subs" type="button" class="btn-secondary">Load My Subscriptions</button>
+        <div id="acc-subs-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </section>
+
       <section class="sf-card">
         <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.wishlistTitle)}</h2>
         <button id="acc-load-wishlist" type="button" class="btn-secondary">Load Wishlist &amp; Orders</button>
@@ -650,6 +656,56 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
       host.appendChild(row);
     });
   });
+  async function loadSubscriptions() {
+    var res = await fetch("/rpc/subscriptions.listMine", { method: "POST", headers: authHeaders(), body: "{}" });
+    var json = await res.json();
+    var host = document.getElementById("acc-subs-list");
+    host.textContent = "";
+    if (!json.ok || !Array.isArray(json.data)) {
+      host.textContent = json.error || "Sign in to manage auto-replenishment subscriptions.";
+      return;
+    }
+    if (!json.data.length) {
+      host.textContent = "No active subscriptions yet.";
+      return;
+    }
+    json.data.forEach(function(sub) {
+      var card = document.createElement("div");
+      card.className = "sf-status";
+      var line = document.createElement("div");
+      line.className = "mono-meta";
+      line.textContent = "[" + sub.status + "] " + sub.productTitle + " x" + sub.quantity + " | Every " + sub.intervalCount + " " + sub.intervalUnit + " | Next: " + sub.nextBillingAt;
+      card.appendChild(line);
+      var bar = document.createElement("div");
+      bar.style.display = "flex";
+      bar.style.gap = "6px";
+      bar.style.marginTop = "6px";
+      var actions = [
+        { label: "Skip Next", rpc: "/rpc/subscriptions.skipNext" },
+        { label: sub.status === "PAUSED" ? "Resume" : "Pause", rpc: sub.status === "PAUSED" ? "/rpc/subscriptions.resume" : "/rpc/subscriptions.pause" },
+        { label: "Cancel", rpc: "/rpc/subscriptions.cancel" }
+      ];
+      actions.forEach(function(act) {
+        if (sub.status === "CANCELLED") return;
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-secondary";
+        btn.textContent = act.label;
+        btn.addEventListener("click", async function() {
+          await fetch(act.rpc, {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ subscriptionId: sub.subscriptionId })
+          });
+          await loadSubscriptions();
+        });
+        bar.appendChild(btn);
+      });
+      card.appendChild(bar);
+      host.appendChild(card);
+    });
+  }
+  document.getElementById("acc-load-subs").addEventListener("click", loadSubscriptions);
   document.getElementById("acc-load-wishlist").addEventListener("click", async function() {
     var wlRes = await fetch("/rpc/wishlist.list", { method: "POST", headers: authHeaders(), body: "{}" });
     var ordRes = await fetch("/rpc/customers.listOrders", { method: "POST", headers: authHeaders(), body: "{}" });

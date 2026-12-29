@@ -598,6 +598,24 @@ export interface CarrierTrackingEventDto {
   readonly receivedAt: string;
 }
 
+export interface SubscriptionDto {
+  readonly subscriptionId: string;
+  readonly customerId: string;
+  readonly channelSlug: string;
+  readonly currencyCode: string;
+  readonly sku: string;
+  readonly productTitle: string;
+  readonly quantity: number;
+  readonly cycleGrossMinor: string;
+  readonly discountBps: number;
+  readonly intervalUnit: "WEEK" | "MONTH";
+  readonly intervalCount: number;
+  readonly status: "ACTIVE" | "PAUSED" | "PAST_DUE" | "CANCELLED";
+  readonly nextBillingAt: string;
+  readonly failedRenewalAttempts: number;
+  readonly maxDunningAttempts: number;
+}
+
 export function createAdminRpcClient(options?: {
   readonly baseUrl?: string;
   readonly fetchImpl?: FetchLike;
@@ -1159,6 +1177,18 @@ export function createAdminRpcClient(options?: {
         trackingNumber?: string;
         limit?: number;
       }) => callRpc<readonly CarrierTrackingEventDto[]>("fulfillments.listTrackingEvents", params),
+    },
+    subscriptions: {
+      listAll: (limit = 50) =>
+        callRpc<readonly SubscriptionDto[]>("subscriptions.listAll", { limit }),
+      runRenewalsNow: (limit = 25) =>
+        callRpc<{
+          scannedCount: number;
+          renewedCount: number;
+          dunningRetryCount: number;
+          cancelledAfterDunningCount: number;
+          orderIds: readonly string[];
+        }>("subscriptions.runRenewalsNow", { limit }),
     },
   };
 }

@@ -227,6 +227,26 @@ describe("@super-ecommerce/api background maintenance daemon (worker.ts)", () =>
       const abEmail = emailSender.sent.find((m) => m.templateId === "cart.abandoned.v1");
       assert.equal(abEmail?.recipient, "member.notify@example.test");
       assert.match(String(abEmail?.variables["actionUrl"]), /checkout\?cartId=cart_abandoned_worker_1/);
+
+      // Recurring subscription due in worker cycle automatically renews and emails member!
+      await daemon.subscriptionService.createSubscription({
+        customerId: cust.customerId,
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        variantId: "var_sub_worker",
+        sku: "SKU-SUB-W1",
+        productTitle: "Kronos Monthly Refill",
+        quantity: 1,
+        unitPriceMinor: 4_000n,
+        discountBps: 1_000,
+        intervalUnit: "MONTH",
+        intervalCount: 1,
+        firstBillingAt: "2026-12-28T03:00:00.000Z",
+        locale: "en-US",
+      });
+      const subCycle = await daemon.runSingleCycle(Date.parse("2026-12-28T04:00:00.000Z"));
+      assert.equal(subCycle.subscriptionsRenewed.renewedCount, 1);
+      assert.ok(emailSender.sent.some((m) => m.templateId === "subscription.renewed.v1"));
     } finally {
       await daemon.stop(true);
     }

@@ -34,10 +34,39 @@ class PayloadTooLargeError extends Error {
   }
 }
 
+async function drainBounded(req: IncomingMessage, maxDrainBytes: number): Promise<void> {
+  if (req.complete || req.destroyed) return;
+  let drained = 0;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      req.off("data", onData);
+      req.off("end", done);
+      req.off("error", done);
+      req.off("close", done);
+      resolve();
+    };
+    const onData = (chunk: Buffer) => {
+      drained += chunk.length;
+      if (drained > maxDrainBytes) {
+        done();
+      }
+    };
+    req.on("data", onData);
+    req.once("end", done);
+    req.once("error", done);
+    req.once("close", done);
+    req.resume();
+  });
+}
+
 async function readNodeRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const declared = Number(req.headers["content-length"] ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
-    req.resume();
+    if (declared <= maxBytes * 4) {
+      await drainBounded(req, maxBytes * 4);
+    } else {
+      req.resume();
+    }
     throw new PayloadTooLargeError();
   }
   const chunks: Buffer[] = [];
@@ -46,7 +75,7 @@ async function readNodeRequestBody(req: IncomingMessage, maxBytes: number): Prom
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      req.resume();
+      await drainBounded(req, maxBytes * 2);
       throw new PayloadTooLargeError();
     }
     chunks.push(buf);
@@ -83,7 +112,9 @@ export function createProductionNodeListener(
       const hasBody = method !== "GET" && method !== "HEAD";
       const pathname = (req.url ?? "/").split("?")[0] ?? "/";
       const maxBodyBytes =
-        pathname === "/api/pim/webhook" || pathname === "/webhooks/stripe"
+        pathname === "/api/pim/webhook" ||
+        pathname === "/webhooks/stripe" ||
+        pathname === "/webhooks/carrier"
           ? WEBHOOK_MAX_BODY_BYTES
           : DEFAULT_MAX_BODY_BYTES;
       const bodyBuf = hasBody ? await readNodeRequestBody(req, maxBodyBytes) : undefined;

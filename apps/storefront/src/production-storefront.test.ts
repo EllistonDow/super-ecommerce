@@ -356,6 +356,8 @@ describe("production-storefront", () => {
     assert.match(checkoutHtml, /\/rpc\/payments\.createIntent/);
     assert.match(accountHtml, /\/rpc\/loyalty\.redeemToStoreCredit/);
     assert.match(accountHtml, /\/rpc\/customers\.listOrderTracking/);
+    assert.match(accountHtml, /\/rpc\/subscriptions\.listMine/);
+    assert.match(accountHtml, /id="subscriptions-card"/);
     assert.match(lookupHtml, /\/rpc\/orders\.lookupGuest/);
     assert.match(lookupHtml, /\/rpc\/customers\.claimGuestOrder/);
     assert.match(accountHtml, /\/rpc\/wishlist\.list/);
