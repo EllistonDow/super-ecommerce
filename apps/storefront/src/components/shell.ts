@@ -20,6 +20,8 @@ export interface StorefrontShellOptions {
   readonly channels: readonly ChannelRecord[];
   readonly activeLocale: string;
   readonly supportedLocales: readonly string[];
+  readonly displayCurrency?: string;
+  readonly availableDisplayCurrencies?: readonly string[];
   readonly siteOrigin?: string;
   readonly canonicalPath: string;
   readonly categories?: readonly StorefrontNavCategory[];
@@ -222,7 +224,12 @@ const MODULAR_SHELL_CSS = `
 export function renderStorefrontShell(opts: StorefrontShellOptions): string {
   const t = getStorefrontMessages(opts.activeLocale);
   const localePrefix = `/${encodeURIComponent(opts.activeLocale)}`;
-  const channelQuery = `?channel=${encodeURIComponent(opts.activeChannel.slug)}`;
+  const activeCurrency = (opts.displayCurrency || opts.activeChannel.currencyCode).toUpperCase();
+  const currencySuffix =
+    activeCurrency !== opts.activeChannel.currencyCode.toUpperCase()
+      ? `&currency=${encodeURIComponent(activeCurrency)}`
+      : "";
+  const channelQuery = `?channel=${encodeURIComponent(opts.activeChannel.slug)}${currencySuffix}`;
   const origin = (opts.siteOrigin ?? "").replace(/\/+$/, "");
 
   const hreflangLinks = opts.supportedLocales
@@ -236,6 +243,19 @@ export function renderStorefrontShell(opts: StorefrontShellOptions): string {
     .map((loc) => {
       const active = loc.toLowerCase() === opts.activeLocale.toLowerCase();
       return `<a class="sf-pill ${active ? "active" : ""}" href="/${encodeURIComponent(loc)}${opts.canonicalPath}${channelQuery}">${escapeHtml(loc)}</a>`;
+    })
+    .join("");
+
+  const currencyChoices =
+    opts.availableDisplayCurrencies && opts.availableDisplayCurrencies.length > 1
+      ? opts.availableDisplayCurrencies
+      : [];
+  const currencySwitchLinks = currencyChoices
+    .map((cur) => {
+      const code = cur.toUpperCase();
+      const active = code === activeCurrency;
+      const href = `${localePrefix}${opts.canonicalPath}?channel=${encodeURIComponent(opts.activeChannel.slug)}&currency=${encodeURIComponent(code)}`;
+      return `<a class="sf-pill ${active ? "active" : ""}" data-currency-switch="${escapeHtml(code)}" href="${href}">${escapeHtml(code)}</a>`;
     })
     .join("");
 
@@ -287,7 +307,8 @@ export function renderStorefrontShell(opts: StorefrontShellOptions): string {
       <nav class="sf-cat-links" aria-label="Product Categories">
         ${categoryLinks}
       </nav>
-      <div class="sf-locale-links" aria-label="Locale Switcher">
+      <div class="sf-locale-links" aria-label="Locale and Currency Switcher">
+        ${currencySwitchLinks ? `<span class="mono-meta" style="font-size:0.72rem;color:var(--text-muted);">${escapeHtml(t.currencyLabel)}:</span>${currencySwitchLinks}` : ""}
         ${localeSwitchLinks}
       </div>
     </div>

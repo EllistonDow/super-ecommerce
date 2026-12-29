@@ -39,6 +39,12 @@ export interface StorefrontMessages {
   readonly claimOrderBtn: string;
   readonly accountTitle: string;
   readonly wishlistTitle: string;
+  readonly loyaltyTitle: string;
+  readonly redeemPointsBtn: string;
+  readonly trackingTimelineTitle: string;
+  readonly giftCardLabel: string;
+  readonly checkGiftCardBtn: string;
+  readonly currencyLabel: string;
   readonly gdprTitle: string;
   readonly gdprExportBtn: string;
   readonly gdprDeleteBtn: string;
@@ -78,8 +84,14 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     lookupSubmit: "Track Order",
     claimOrderTitle: "Convert Guest Order to Member Account",
     claimOrderBtn: "Create Account & Claim Orders",
-    accountTitle: "Member Account, Wishlist & Privacy",
+    accountTitle: "Member Account, VIP Loyalty & Privacy",
     wishlistTitle: "Saved Wishlist",
+    loyaltyTitle: "VIP Loyalty Tier & Points Redemption",
+    redeemPointsBtn: "Redeem Points to Store Credit",
+    trackingTimelineTitle: "Live Parcel Tracking Timeline",
+    giftCardLabel: "Gift Card Code",
+    checkGiftCardBtn: "Check Balance",
+    currencyLabel: "Currency",
     gdprTitle: "Privacy & GDPR Data Controls",
     gdprExportBtn: "Export My Data (JSON)",
     gdprDeleteBtn: "Anonymize My Account",
@@ -117,8 +129,14 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     lookupSubmit: "查询订单",
     claimOrderTitle: "将访客订单绑定至会员账号",
     claimOrderBtn: "创建账号并认领订单",
-    accountTitle: "会员中心、心愿单与隐私数据",
+    accountTitle: "会员中心、VIP 积分与隐私数据",
     wishlistTitle: "我的心愿单",
+    loyaltyTitle: "VIP 会员等级与积分兑换储值",
+    redeemPointsBtn: "积分兑换储值余额",
+    trackingTimelineTitle: "实时物流包裹轨迹",
+    giftCardLabel: "礼品卡码",
+    checkGiftCardBtn: "查询余额",
+    currencyLabel: "显示币种",
     gdprTitle: "GDPR 隐私导出与账号匿名化",
     gdprExportBtn: "导出个人数据 (JSON)",
     gdprDeleteBtn: "匿名化注销账号",
@@ -156,8 +174,14 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     lookupSubmit: "Bestellung pruefen",
     claimOrderTitle: "Gastbestellung in Konto umwandeln",
     claimOrderBtn: "Konto erstellen & Bestellungen uebernehmen",
-    accountTitle: "Kundenkonto, Wunschliste & Datenschutz",
+    accountTitle: "Kundenkonto, VIP-Punkte & Datenschutz",
     wishlistTitle: "Gespeicherte Wunschliste",
+    loyaltyTitle: "VIP-Treuepunkte & Guthaben-Einloesung",
+    redeemPointsBtn: "Punkte in Guthaben einloesen",
+    trackingTimelineTitle: "Live-Sendungsverfolgung",
+    giftCardLabel: "Geschenkkartencode",
+    checkGiftCardBtn: "Guthaben pruefen",
+    currencyLabel: "Waehrung",
     gdprTitle: "DSGVO Datenexport & Loeschung",
     gdprExportBtn: "Meine Daten exportieren (JSON)",
     gdprDeleteBtn: "Konto anonymisieren",
@@ -195,8 +219,14 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     lookupSubmit: "注文を検索",
     claimOrderTitle: "ゲスト注文を会員アカウントへ統合",
     claimOrderBtn: "アカウント作成して注文を連携",
-    accountTitle: "会員アカウント・お気に入り・プライバシー",
+    accountTitle: "会員アカウント・VIP ポイント・プライバシー",
     wishlistTitle: "お気に入りリスト",
+    loyaltyTitle: "VIP ロイヤルティ・ポイント交換",
+    redeemPointsBtn: "ストアクレジットへ交換",
+    trackingTimelineTitle: "リアルタイム配送タイムライン",
+    giftCardLabel: "ギフトカードコード",
+    checkGiftCardBtn: "残高照会",
+    currencyLabel: "表示通貨",
     gdprTitle: "プライバシー・GDPR データ管理",
     gdprExportBtn: "個人データをエクスポート (JSON)",
     gdprDeleteBtn: "アカウントを匿名化削除",

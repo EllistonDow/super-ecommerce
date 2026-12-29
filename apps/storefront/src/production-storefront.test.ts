@@ -310,6 +310,9 @@ describe("production-storefront", () => {
       channels: [US_CHANNEL, EU_CHANNEL],
       activeLocale: "zh-CN",
       supportedLocales: ["en-US", "zh-CN", "de-DE", "ja-JP"],
+      displayCurrency: "EUR",
+      displayFxRateMicros: 920_000n,
+      availableDisplayCurrencies: ["USD", "EUR", "JPY"],
       siteOrigin: "https://shop.brand.test",
       categories: [{ slug: "keyboards", name: "机械键盘" }],
       freeShippingThresholdMinor: 10_000n,
@@ -339,6 +342,7 @@ describe("production-storefront", () => {
       assert.match(html, /^<!doctype html>/i);
       assert.match(html, /<html lang="zh-CN">/);
       assert.match(html, /hreflang="de-DE"/);
+      assert.match(html, /data-currency-switch="EUR"/);
       assert.equal(html.includes("—"), false);
       assert.equal(html.includes("–"), false);
       const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -346,8 +350,12 @@ describe("production-storefront", () => {
         assert.doesNotThrow(() => new Function(scriptMatch[1]!));
       }
     }
+    assert.match(catHtml, /€322\.92/);
     assert.match(checkoutHtml, /\/rpc\/shipping\.quoteRates/);
+    assert.match(checkoutHtml, /\/rpc\/giftCards\.checkBalance/);
     assert.match(checkoutHtml, /\/rpc\/payments\.createIntent/);
+    assert.match(accountHtml, /\/rpc\/loyalty\.redeemToStoreCredit/);
+    assert.match(accountHtml, /\/rpc\/customers\.listOrderTracking/);
     assert.match(lookupHtml, /\/rpc\/orders\.lookupGuest/);
     assert.match(lookupHtml, /\/rpc\/customers\.claimGuestOrder/);
     assert.match(accountHtml, /\/rpc\/wishlist\.list/);

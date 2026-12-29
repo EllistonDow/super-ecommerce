@@ -104,6 +104,8 @@ export interface OrderRecord {
   readonly paymentCapturedAmount?: MinorUnits;
   readonly storeCreditLedgerTxId?: string;
   readonly storeCreditRedeemedAmount?: MinorUnits;
+  readonly giftCardCode?: string;
+  readonly giftCardRedeemedAmount?: MinorUnits;
   readonly createdAt: string;
 }
 

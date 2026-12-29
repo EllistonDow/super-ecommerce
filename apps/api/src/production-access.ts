@@ -99,6 +99,7 @@ const PUBLIC_RPC = new Set([
   "reviews.list",
   "fx.listRates",
   "fx.convert",
+  "giftCards.checkBalance",
 ]);
 const CUSTOMER_RPC = new Set([
   "customers.register", "customers.login", "customers.me",
@@ -107,6 +108,7 @@ const CUSTOMER_RPC = new Set([
   "customers.exportGdprData", "customers.anonymizeGdprAccount",
   "customers.requestRma", "customers.listRmaRequests",
   "customers.saveAddress", "customers.listAddresses", "customers.listOrders", "customers.getOrder",
+  "customers.listOrderTracking",
   "orders.lookupGuest",
   "reviews.submit",
   "wishlist.list", "wishlist.add", "wishlist.remove",
@@ -188,6 +190,10 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["fx.upsertRate", "configurator:deploy_dag"],
   ["loyalty.earnPoints", "configurator:deploy_dag"],
   ["fulfillments.listTrackingEvents", "cockpit:read"],
+  ["giftCards.list", "cockpit:read"],
+  ["giftCards.issue", "msi:route_and_sync"],
+  ["giftCards.toggle", "msi:route_and_sync"],
+  ["giftCards.listLedger", "cockpit:read"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";
@@ -400,6 +406,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         pool: core.pgPool, payments: core.paymentIntentService, inventory: core.inventoryService,
         orders: core.ordersRepo, ledger: core.subledger, outbox: core.outboxService,
         discounts: core.discountsService, customers: core.customersService,
+        giftCards: core.giftCardService, loyalty: core.loyaltyService,
         shippingTaxService: core.shippingTaxService,
         taxCalculator: access.taxCalculator, shippingRatePort: access.shippingRatePort,
       }, access.checkoutPolicy);
@@ -517,6 +524,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
             shippingAddressId,
             shippingMethodCode,
             applyStoreCredit,
+            giftCardCode,
             locale,
           } = body;
           if (typeof retryKey !== "string" || !retryKey.trim() || retryKey.length > 200 || typeof cartId !== "string" || !cartId) {
@@ -543,6 +551,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
               shippingAddressId: typeof shippingAddressId === "string" ? shippingAddressId : undefined,
               shippingMethodCode: typeof shippingMethodCode === "string" ? shippingMethodCode : undefined,
               applyStoreCredit: Boolean(customerId) && applyStoreCredit === true,
+              giftCardCode: typeof giftCardCode === "string" && giftCardCode.trim() ? giftCardCode.trim() : undefined,
               locale: typeof locale === "string" ? locale : undefined,
             }),
           }));

@@ -47,6 +47,7 @@ import {
   createObjectStorageFromEnv,
   CustomerSelfServiceError,
   FxCarrierLoyaltyError,
+  GiftCardError,
   GuestOrderClaimError,
   InvalidOrderCursorError,
   listOrderEditsFromPg,
@@ -66,6 +67,7 @@ import {
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgFxRateService,
+  PgGiftCardService,
   PgLoyaltyProgramService,
   PgMsiInventoryService,
   PgNotificationDeliveryService,
@@ -388,6 +390,16 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   const defaultPaymentGateway: PaymentGatewayStrategy =
     options.paymentGateway ?? paymentIntentService.asPaymentGatewayStrategy();
 
+  const loyaltyService = new PgLoyaltyProgramService({
+    pool: pgPool,
+    customersService,
+    outbox: outboxService,
+  });
+  const giftCardService = new PgGiftCardService({
+    pool: pgPool,
+    outbox: outboxService,
+  });
+
   const checkoutWorkflow = buildCompleteCheckoutWorkflow({
     inventoryService,
     paymentGateway: defaultPaymentGateway,
@@ -402,6 +414,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     outboxService,
     storeCreditLedger: customersService,
     pgPool,
+    loyaltyService,
   });
 
   const orderEditWorkflow = buildEditOrderWorkflow({
@@ -425,6 +438,8 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     storeCreditLedger: customersService,
     ordersRepository: ordersRepo,
     pgPool,
+    loyaltyService,
+    giftCardService,
   });
 
   const b2bService = new PgB2bOrganizationService({
@@ -484,11 +499,6 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   const carrierTrackingService = new PgCarrierTrackingService({
     pool: pgPool,
     endpointSecrets: options.carrierWebhookSecrets ?? ["whsec_carrier_super_ecommerce_2026"],
-    outbox: outboxService,
-  });
-  const loyaltyService = new PgLoyaltyProgramService({
-    pool: pgPool,
-    customersService,
     outbox: outboxService,
   });
   const objectStorage: ObjectStoragePort = options.objectStorage ?? createObjectStorageFromEnv();
@@ -1439,6 +1449,28 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         return discountsService.upsertPromotion(input);
       },
     },
+    giftCards: {
+      list: async (limit = 50) => {
+        if (!isReady) await ensureReady();
+        return giftCardService.listGiftCards(limit);
+      },
+      issue: async (input: Parameters<typeof giftCardService.issueGiftCard>[0]) => {
+        if (!isReady) await ensureReady();
+        return giftCardService.issueGiftCard(input);
+      },
+      toggle: async (giftCardIdOrCode: string) => {
+        if (!isReady) await ensureReady();
+        return giftCardService.toggleGiftCard(giftCardIdOrCode);
+      },
+      checkBalance: async (code: string) => {
+        if (!isReady) await ensureReady();
+        return giftCardService.checkBalance(code);
+      },
+      listLedger: async (giftCardId: string, limit = 50) => {
+        if (!isReady) await ensureReady();
+        return giftCardService.listLedger(giftCardId, limit);
+      },
+    },
   };
 
   const SITEMAP_CACHE_TTL_MS = 60_000;
@@ -1586,11 +1618,28 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         activeChannel.slug,
         0n
       );
+      const channelFxRates = await fxService.listRates(activeChannel.currencyCode);
+      const requestedCurrency = url.searchParams.get("currency")?.trim().toUpperCase();
+      const matchedFx =
+        requestedCurrency && requestedCurrency !== activeChannel.currencyCode.toUpperCase()
+          ? channelFxRates.find((r) => r.quoteCurrency.toUpperCase() === requestedCurrency)
+          : undefined;
+      const availableDisplayCurrencies = [
+        activeChannel.currencyCode.toUpperCase(),
+        ...channelFxRates
+          .map((r) => r.quoteCurrency.toUpperCase())
+          .filter((c) => c !== activeChannel.currencyCode.toUpperCase()),
+      ];
       const baseInput = {
         activeChannel,
         channels: siteContext.channels,
         activeLocale: siteContext.resolvedLocale,
         supportedLocales: siteContext.supportedLocales,
+        displayCurrency: matchedFx
+          ? matchedFx.quoteCurrency.toUpperCase()
+          : activeChannel.currencyCode.toUpperCase(),
+        displayFxRateMicros: matchedFx?.rateMicros,
+        availableDisplayCurrencies,
         siteOrigin: url.origin,
         categories: navCats,
         freeShippingThresholdMinor: freeProg.thresholdMinor,
@@ -2242,7 +2291,11 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           if (!found) {
             return jsonResponse({ ok: false, error: "Guest order not found" }, 404);
           }
-          return jsonResponse({ ok: true, data: found });
+          const trackingEvents = await carrierTrackingService.listTrackingEvents({
+            orderId: found.order.orderId,
+            limit: 100,
+          });
+          return jsonResponse({ ok: true, data: { ...found, trackingEvents } });
         }
         case "customers.claimGuestOrder": {
           try {
@@ -2733,6 +2786,31 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             return jsonResponse({ ok: false, error: `Order '${orderId}' not found` }, 404);
           }
           return jsonResponse({ ok: true, data: found });
+        }
+        case "customers.listOrderTracking": {
+          const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
+          const orderId = typeof body["orderId"] === "string" ? body["orderId"].trim() : "";
+          if (!customerId || !orderId) {
+            return jsonResponse({ ok: false, error: "customerId and orderId are required" }, 400);
+          }
+          const found = await rpcClient.customers.getOrder({ customerId, orderId });
+          if (!found) {
+            return jsonResponse({ ok: false, error: `Order '${orderId}' not found` }, 404);
+          }
+          const [fulfillments, trackingEvents] = await Promise.all([
+            ordersRepo.listFulfillmentsForOrder(orderId),
+            carrierTrackingService.listTrackingEvents({ orderId, limit: 100 }),
+          ]);
+          return jsonResponse({
+            ok: true,
+            data: {
+              orderId: found.order.orderId,
+              orderNumber: found.order.orderNumber ?? null,
+              fulfillmentStatus: found.order.fulfillmentStatus ?? "UNFULFILLED",
+              fulfillments,
+              trackingEvents,
+            },
+          });
         }
         case "customers.requestPasswordReset": {
           try {
@@ -3774,6 +3852,77 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           });
           return jsonResponse({ ok: true, data: events });
         }
+        case "giftCards.checkBalance": {
+          try {
+            const view = await rpcClient.giftCards.checkBalance(String(body["code"] ?? ""));
+            return jsonResponse({ ok: true, data: view });
+          } catch (err) {
+            if (err instanceof GiftCardError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "giftCards.list": {
+          const list = await rpcClient.giftCards.list(
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "giftCards.issue": {
+          try {
+            const card = await rpcClient.giftCards.issue({
+              code: typeof body["code"] === "string" && body["code"].trim() ? body["code"] : undefined,
+              currencyCode: String(body["currencyCode"] ?? "USD"),
+              initialBalanceMinor: toBigIntMinor(body["initialBalanceMinor"] ?? "0"),
+              issuedToEmail:
+                typeof body["issuedToEmail"] === "string" ? body["issuedToEmail"] : undefined,
+              issuedBy: typeof body["issuedBy"] === "string" ? body["issuedBy"] : undefined,
+              note: typeof body["note"] === "string" ? body["note"] : undefined,
+              expiresAt: typeof body["expiresAt"] === "string" ? body["expiresAt"] : undefined,
+              locale: typeof body["locale"] === "string" ? body["locale"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: card });
+          } catch (err) {
+            if (err instanceof GiftCardError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "giftCards.toggle": {
+          try {
+            const card = await rpcClient.giftCards.toggle(
+              String(body["giftCardId"] ?? body["code"] ?? "")
+            );
+            return jsonResponse({ ok: true, data: card });
+          } catch (err) {
+            if (err instanceof GiftCardError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "giftCards.listLedger": {
+          const giftCardId = String(body["giftCardId"] ?? "").trim();
+          if (!giftCardId) {
+            return jsonResponse({ ok: false, error: "giftCardId is required" }, 400);
+          }
+          const entries = await rpcClient.giftCards.listLedger(
+            giftCardId,
+            typeof body["limit"] === "number" ? body["limit"] : 50
+          );
+          return jsonResponse({ ok: true, data: entries });
+        }
         case "discounts.toggleVoucher": {
           try {
             const voucher = await rpcClient.discounts.toggleVoucher(String(body["code"] ?? ""));
@@ -4048,6 +4197,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     fxService,
     carrierTrackingService,
     loyaltyService,
+    giftCardService,
     objectStorage,
     paymentIntentService,
     orderEditWorkflow,

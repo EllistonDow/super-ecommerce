@@ -61,6 +61,12 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     enabled: Boolean(editingOrderId),
   });
 
+  const selectedTrackingEventsQuery = useQuery({
+    queryKey: ["orders", "trackingEvents", editingOrderId],
+    queryFn: () => rpc.fulfillments.listTrackingEvents({ orderId: editingOrderId!, limit: 50 }),
+    enabled: Boolean(editingOrderId),
+  });
+
   const editsQuery = useQuery({
     queryKey: ["orders", "edits"],
     queryFn: () => rpc.orders.listEdits(),
@@ -735,7 +741,23 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                   {(selectedFulfillmentsQuery.data ?? []).map((f) => (
                     <li key={f.fulfillmentId} className="mono">
                       {f.warehouseId} · {f.carrier ?? "Courier"} · {f.trackingNumber ?? f.fulfillmentId}
+                      {f.deliveryStatus ? ` [${f.deliveryStatus}]` : ""}
                       {f.trackingUrl ? ` (${f.trackingUrl})` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            {(selectedTrackingEventsQuery.data ?? []).length > 0 ? (
+              <div style={{ marginTop: "0.75rem", fontSize: "0.85rem" }}>
+                <strong>Carrier Tracking Timeline:</strong>
+                <ul>
+                  {(selectedTrackingEventsQuery.data ?? []).map((ev) => (
+                    <li key={ev.eventId} className="mono">
+                      [{ev.deliveryStatus}] {ev.carrier} {ev.trackingNumber}
+                      {ev.location ? ` · ${ev.location}` : ""}
+                      {ev.description ? ` — ${ev.description}` : ""}
                     </li>
                   ))}
                 </ul>

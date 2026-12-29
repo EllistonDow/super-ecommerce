@@ -223,10 +223,12 @@ export class PgDoubleEntryLedgerService {
     tx?: PgTxClient
   ): Promise<LedgerJournalRecord | null> {
     const storeCreditUsed = order.storeCreditRedeemedAmount ?? 0n;
+    const giftCardUsed = order.giftCardRedeemedAmount ?? 0n;
+    const prepaidLiabilityUsed = storeCreditUsed + giftCardUsed;
     const cashCaptured =
       order.paymentCapturedAmount !== undefined
         ? order.paymentCapturedAmount
-        : order.pricing.totalGrossAmount - storeCreditUsed;
+        : order.pricing.totalGrossAmount - prepaidLiabilityUsed;
 
     const shippingNet = order.pricing.shippingNetAmount;
     const merchandiseNet = order.pricing.totalNetAmount - shippingNet;
@@ -240,11 +242,11 @@ export class PgDoubleEntryLedgerService {
         amount: cashCaptured,
       });
     }
-    if (storeCreditUsed > 0n) {
+    if (prepaidLiabilityUsed > 0n) {
       postings.push({
         accountCode: "STORE_CREDIT_LIABILITY",
         direction: "DEBIT",
-        amount: storeCreditUsed,
+        amount: prepaidLiabilityUsed,
       });
     }
     if (merchandiseNet > 0n) {

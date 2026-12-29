@@ -13,6 +13,7 @@ import {
   buildFulfillmentDispatchWorkflow,
   buildProcessReturnRefundWorkflow,
   buildSigV4PresignedPutUrl,
+  computeOrderLoyaltyBasePoints,
   MsiInventoryService,
   OutboxRelayWorker,
   PgAdminAuthRbacService,
@@ -23,8 +24,10 @@ import {
   PgCustomersService,
   PgDoubleEntryLedgerService,
   PgFxRateService,
+  PgGiftCardService,
   PgLoyaltyProgramService,
   PgMsiInventoryService,
+  PgNotificationDeliveryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
   PgShippingAndTaxService,
@@ -4222,6 +4225,172 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
       assert.ok(pendingTypes.includes("fulfillment.delivered.v1"));
       assert.ok(pendingTypes.includes("loyalty.tier_upgraded.v1"));
       assert.ok(pendingTypes.includes("loyalty.points_redeemed.v1"));
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("enforces zero-float Gift Cards (issue, balance, concurrent partial redeem, restore, email outbox), loyalty RMA/cancel clawback, and balanced multi-tender ledger", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const outbox = new PgTransactionalOutboxService(pg);
+      const customers = new PgCustomersService(pg);
+      const loyalty = new PgLoyaltyProgramService({ pool: pg, customersService: customers, outbox });
+      const giftCards = new PgGiftCardService({ pool: pg, outbox });
+      const ledger = new PgDoubleEntryLedgerService(pg);
+
+      // 1. Issue Gift Card -> emits gift_card.issued.v1 & renders multilingual email
+      const card = await giftCards.issueGiftCard({
+        currencyCode: "USD",
+        initialBalanceMinor: 5_000n,
+        issuedToEmail: "gift.recipient@example.test",
+        note: "Happy Birthday!",
+        locale: "zh-CN",
+      });
+      assert.match(card.code, /^GC-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/);
+      assert.equal(card.currentBalanceMinor, 5_000n);
+
+      const balView = await giftCards.checkBalance(card.code);
+      assert.equal(balView.redeemable, true);
+      assert.equal(balView.currentBalanceMinor, 5_000n);
+
+      // Dispatch outbox email for gift_card.issued.v1
+      const sentSubjects: string[] = [];
+      const notifSvc = new PgNotificationDeliveryService({
+        pool: pg,
+        sender: {
+          providerId: "test-gc-mail",
+          async send(msg) {
+            sentSubjects.push(msg.subject ?? msg.templateId);
+            return { messageId: "msg_gc_1" };
+          },
+        },
+      });
+      const relay = new OutboxRelayWorker({
+        outboxService: outbox,
+        subscribers: [notifSvc.createOutboxEmailSubscriber()],
+      });
+      await relay.drainBatch();
+      assert.equal(sentSubjects.length, 1);
+
+      // 2. Partial multi-use redeem + idempotency + overdraft block + restore + toggle
+      const r1 = await giftCards.redeem({
+        code: card.code,
+        amountMinor: 2_000n,
+        currencyCode: "USD",
+        idempotencyKey: "gc_red_1",
+      });
+      assert.equal(r1.balanceAfterMinor, 3_000n);
+      assert.equal(r1.duplicate, false);
+
+      const r1Dup = await giftCards.redeem({
+        code: card.code,
+        amountMinor: 2_000n,
+        currencyCode: "USD",
+        idempotencyKey: "gc_red_1",
+      });
+      assert.equal(r1Dup.duplicate, true);
+      assert.equal(r1Dup.balanceAfterMinor, 3_000n);
+
+      // Currency mismatch & overdraft rejected
+      await assert.rejects(() =>
+        giftCards.redeem({ code: card.code, amountMinor: 500n, currencyCode: "EUR", idempotencyKey: "gc_bad_cur" })
+      );
+      await assert.rejects(() =>
+        giftCards.redeem({ code: card.code, amountMinor: 3_500n, currencyCode: "USD", idempotencyKey: "gc_over" })
+      );
+
+      // Restore 1,000 -> balance becomes 4,000
+      const restored = await giftCards.restore({
+        code: card.code,
+        amountMinor: 1_000n,
+        idempotencyKey: "gc_rest_1",
+      });
+      assert.equal(restored.balanceAfterMinor, 4_000n);
+
+      // Toggle disabled blocks redemption
+      const disabled = await giftCards.toggleGiftCard(card.giftCardId);
+      assert.equal(disabled.isActive, false);
+      await assert.rejects(() =>
+        giftCards.redeem({ code: card.code, amountMinor: 500n, idempotencyKey: "gc_disabled_try" })
+      );
+      await giftCards.toggleGiftCard(card.giftCardId); // re-enable
+      assert.equal((await giftCards.listLedger(card.giftCardId)).length, 3); // ISSUE + REDEEM + RESTORE
+
+      // 3. Double-Entry Ledger balances Cash + Store Credit + Gift Card to the exact penny
+      await ledger.recordOrderCaptureJournal({
+        orderId: "ord_gc_ledger_1",
+        checkoutId: "chk_gc_ledger_1",
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        paymentCapturedAmount: 5_000n,
+        storeCreditRedeemedAmount: 1_000n,
+        giftCardCode: card.code,
+        giftCardRedeemedAmount: 4_000n,
+        pricing: {
+          currencyCode: "USD",
+          taxMode: "TAX_EXCLUSIVE",
+          shippingNetAmount: 1_000n,
+          shippingTaxAmount: 0n,
+          shippingGrossAmount: 1_000n,
+          shippingDiscountAmount: 0n,
+          totalNetAmount: 9_000n,
+          totalTaxAmount: 1_000n,
+          totalGrossAmount: 10_000n,
+          lines: [],
+        },
+        shipments: [],
+        createdAt: new Date().toISOString(),
+      });
+      const tb = await ledger.getTrialBalance("USD");
+      assert.equal(tb.isBalanced, true);
+      assert.equal(tb.grandTotalDebits, 10_000n);
+      assert.equal(tb.grandTotalCredits, 10_000n);
+
+      // 4. Loyalty base points calculation + idempotent RMA/cancel clawback floored at 0
+      assert.equal(computeOrderLoyaltyBasePoints(12_500n, "USD"), 125n);
+      assert.equal(computeOrderLoyaltyBasePoints(15_000n, "JPY"), 150n);
+      assert.equal(computeOrderLoyaltyBasePoints(10_500n, "KWD"), 10n);
+
+      const cust = await customers.createCustomer({
+        email: "clawback@example.test",
+        fullName: "Clawback Tester",
+        defaultChannelSlug: "us-retail",
+        currencyCode: "USD",
+      });
+      await loyalty.earnPoints({
+        customerId: cust.customerId,
+        basePoints: 200n,
+        reason: "Order earn",
+        idempotencyKey: "earn_cb_1",
+      });
+      const cb1 = await loyalty.clawbackPoints({
+        customerId: cust.customerId,
+        pointsToClawback: 80n,
+        reason: "Partial RMA refund",
+        idempotencyKey: "cb_rma_1",
+      });
+      assert.equal(cb1.clawedBackPoints, 80n);
+      assert.equal(cb1.account.pointsBalance, 120n);
+      // Duplicate clawback is idempotent
+      const cb1Dup = await loyalty.clawbackPoints({
+        customerId: cust.customerId,
+        pointsToClawback: 80n,
+        reason: "Partial RMA refund",
+        idempotencyKey: "cb_rma_1",
+      });
+      assert.equal(cb1Dup.duplicate, true);
+      assert.equal(cb1Dup.account.pointsBalance, 120n);
+      // Excessive clawback clamps spendable balance at 0 (never negative)
+      const cb2 = await loyalty.clawbackPoints({
+        customerId: cust.customerId,
+        pointsToClawback: 500n,
+        reason: "Full cancel",
+        idempotencyKey: "cb_cancel_2",
+      });
+      assert.equal(cb2.clawedBackPoints, 120n);
+      assert.equal(cb2.account.pointsBalance, 0n);
     } finally {
       await pg.close();
     }

@@ -8,8 +8,14 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const queryClient = useQueryClient();
   const vouchersCaptionId = useId();
   const promosCaptionId = useId();
+  const giftCardsCaptionId = useId();
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [gcDialogOpen, setGcDialogOpen] = useState(false);
+  const [gcCurrency, setGcCurrency] = useState("USD");
+  const [gcAmountMajor, setGcAmountMajor] = useState("50.00");
+  const [gcEmail, setGcEmail] = useState("");
+  const [gcNote, setGcNote] = useState("VIP Appreciation Gift");
   const [voucherDialogOpen, setVoucherDialogOpen] = useState(false);
   const [code, setCode] = useState("SAVE15");
   const [discountType, setDiscountType] = useState<"PERCENTAGE" | "FIXED">("PERCENTAGE");
@@ -40,6 +46,49 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     queryKey: ["discounts", "listPromotions"],
     queryFn: () => rpc.discounts.listPromotions(50),
   });
+
+  const giftCardsQuery = useQuery({
+    queryKey: ["giftCards", "list"],
+    queryFn: () => rpc.giftCards.list(50),
+  });
+
+  const issueGiftCardMutation = useMutation({
+    mutationFn: () =>
+      rpc.giftCards.issue({
+        currencyCode: gcCurrency.trim().toUpperCase(),
+        initialBalanceMinor: parseDecimalToMinorUnits(gcAmountMajor, gcCurrency.trim().toUpperCase()).toString(),
+        issuedToEmail: gcEmail.trim() || undefined,
+        note: gcNote.trim() || undefined,
+      }),
+    onSuccess: (card) => {
+      setStatusMessage(
+        `Issued Gift Card ${card.code} (${formatMinorUnits(card.initialBalanceMinor, card.currencyCode)})`
+      );
+      setGcDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["giftCards"] });
+    },
+    onError: (err) => {
+      setStatusMessage(
+        `Gift card issue failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    },
+  });
+
+  const toggleGiftCardMutation = useMutation({
+    mutationFn: (giftCardId: string) => rpc.giftCards.toggle(giftCardId),
+    onSuccess: (card) => {
+      setStatusMessage(`Gift Card ${card.code} is now ${card.isActive ? "ACTIVE" : "DISABLED"}`);
+      void queryClient.invalidateQueries({ queryKey: ["giftCards"] });
+    },
+    onError: (err) => {
+      setStatusMessage(`Toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  function handleGiftCardSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    issueGiftCardMutation.mutate();
+  }
 
   const upsertVoucherMutation = useMutation({
     mutationFn: () => {
@@ -132,15 +181,16 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
 
   const vouchers = vouchersQuery.data ?? [];
   const promotions = promosQuery.data ?? [];
+  const giftCards = giftCardsQuery.data ?? [];
 
   return (
     <div>
       <header className="page-header">
         <div>
-          <h1>Discounts, Vouchers &amp; Promotions</h1>
+          <h1>Discounts, Vouchers, Promotions &amp; Gift Cards</h1>
           <p>
             Server-authoritative PostgreSQL voucher eligibility, atomic usage-limit enforcement,
-            and catalog/order promotion policies.
+            promotion policies, and multi-use Gift Card balances.
           </p>
         </div>
         <div className="btn-row">
@@ -157,6 +207,13 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
             onClick={() => setPromoDialogOpen(true)}
           >
             Create / Update Promotion
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setGcDialogOpen(true)}
+          >
+            Issue Gift Card
           </button>
           <button
             type="button"
@@ -311,6 +368,64 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                     <span className={`badge ${p.isActive ? "badge-ok" : "badge-warn"}`}>
                       {p.isActive ? "ACTIVE" : "PAUSED"}
                     </span>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div
+        style={{ marginTop: "1.5rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={giftCardsCaptionId}
+      >
+        <table className="data-table">
+          <caption id={giftCardsCaptionId}>Digital &amp; Physical Gift Cards Registry</caption>
+          <thead>
+            <tr>
+              <th scope="col">Code</th>
+              <th scope="col">Remaining / Initial</th>
+              <th scope="col">Recipient</th>
+              <th scope="col">Status</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {giftCards.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_GIFT_CARDS
+                </th>
+                <td colSpan={4}>No gift cards issued yet.</td>
+              </tr>
+            ) : (
+              giftCards.map((gc) => (
+                <tr key={gc.giftCardId}>
+                  <th scope="row" className="mono">
+                    {gc.code}
+                  </th>
+                  <td className="mono">
+                    {formatMinorUnits(gc.currentBalanceMinor, gc.currencyCode)} /{" "}
+                    {formatMinorUnits(gc.initialBalanceMinor, gc.currencyCode)}
+                  </td>
+                  <td className="mono">{gc.issuedToEmail ?? "unassigned"}</td>
+                  <td>
+                    <span className={`badge ${gc.isActive ? "badge-ok" : "badge-warn"}`}>
+                      {gc.isActive ? "ACTIVE" : "DISABLED"}
+                    </span>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => toggleGiftCardMutation.mutate(gc.giftCardId)}
+                    >
+                      {gc.isActive ? "Disable" : "Activate"}
+                    </button>
                   </td>
                 </tr>
               ))
@@ -518,6 +633,62 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
               disabled={upsertPromoMutation.isPending}
             >
               Save Promotion
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
+
+      <LightDismissDialog
+        open={gcDialogOpen}
+        title="Issue Digital Gift Card"
+        onClose={() => setGcDialogOpen(false)}
+      >
+        <form onSubmit={handleGiftCardSubmit} className="form-grid">
+          <div className="field">
+            <label htmlFor="gc-cur">Currency (ISO-4217)</label>
+            <input
+              id="gc-cur"
+              value={gcCurrency}
+              onChange={(e) => setGcCurrency(e.target.value.toUpperCase())}
+              required
+              pattern="[A-Z]{3}"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="gc-amt">Initial Balance (Major Units)</label>
+            <input
+              id="gc-amt"
+              value={gcAmountMajor}
+              onChange={(e) => setGcAmountMajor(e.target.value)}
+              required
+              pattern="\d+(\.\d{1,4})?"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="gc-email">Recipient Email (optional, triggers email)</label>
+            <input
+              id="gc-email"
+              type="email"
+              value={gcEmail}
+              onChange={(e) => setGcEmail(e.target.value)}
+              placeholder="vip@example.com"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="gc-note">Gift Note</label>
+            <input
+              id="gc-note"
+              value={gcNote}
+              onChange={(e) => setGcNote(e.target.value)}
+            />
+          </div>
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={issueGiftCardMutation.isPending}
+            >
+              Issue Gift Card
             </button>
           </div>
         </form>

@@ -11,13 +11,17 @@ import {
   type AllocationStrategy, type PgPoolLike, type PgQueryable, type PgTxClient, type StockAvailabilityMode,
 } from "@super-ecommerce/db";
 import {
+  computeOrderLoyaltyBasePoints,
   generateHumanReadableOrderNumber,
+  GiftCardError,
   InsufficientStockError,
   type OrderAddressSnapshot,
   type OrderRecord,
   type PgCustomersService,
   type PgDiscountsAndVouchersService,
   type PgDoubleEntryLedgerService,
+  type PgGiftCardService,
+  type PgLoyaltyProgramService,
   type PgMsiInventoryService,
   type PgOrdersRepository,
   type PgShippingAndTaxService,
@@ -91,6 +95,9 @@ interface CheckoutRow {
   shipping_method_code?: string | null;
   store_credit_applied_minor?: string | number | null;
   store_credit_ledger_tx_id?: string | null;
+  gift_card_code?: string | null;
+  gift_card_applied_minor?: string | number | null;
+  gift_card_redeemed?: boolean | string;
   applied_promotion_ids_json?: unknown;
 }
 
@@ -209,6 +216,7 @@ export interface CreateCheckoutIntentInput {
   readonly shippingAddressId?: string;
   readonly shippingMethodCode?: string;
   readonly applyStoreCredit?: boolean;
+  readonly giftCardCode?: string;
   readonly locale?: string;
 }
 
@@ -222,6 +230,8 @@ export class ProductionCheckoutService {
     outbox: PgTransactionalOutboxService;
     discounts?: PgDiscountsAndVouchersService;
     customers?: PgCustomersService;
+    giftCards?: PgGiftCardService;
+    loyalty?: PgLoyaltyProgramService;
     shippingTaxService?: PgShippingAndTaxService;
     taxCalculator?: TaxCalculatorPort;
     shippingRatePort?: ShippingRatePort;
@@ -656,6 +666,40 @@ export class ProductionCheckoutService {
         }
       }
 
+      // Optional Gift Card split (guest or member; preserves >= 1 minor unit for Stripe PI binding)
+      let appliedGiftCardCode: string | null = null;
+      let giftCardApplied = 0n;
+      const requestedGiftCard = input.giftCardCode?.trim();
+      if (requestedGiftCard) {
+        if (!this.deps.giftCards) {
+          throw new ProductionCheckoutError(503, "Gift card redemption is not enabled");
+        }
+        try {
+          const card = await this.deps.giftCards.validateForCheckout(
+            {
+              code: requestedGiftCard,
+              currencyCode: pricing.currencyCode,
+              nowIso,
+            },
+            tx
+          );
+          const remainingAfterCredit = pricing.totalGrossAmount - storeCreditApplied;
+          if (remainingAfterCredit > 1n) {
+            const maxGc = remainingAfterCredit - 1n;
+            giftCardApplied = card.currentBalanceMinor > maxGc ? maxGc : card.currentBalanceMinor;
+            appliedGiftCardCode = card.code;
+          }
+        } catch (err) {
+          if (err instanceof GiftCardError) {
+            throw new ProductionCheckoutError(
+              err.status === 404 ? 422 : (err.status as 409 | 422),
+              err.message
+            );
+          }
+          throw err;
+        }
+      }
+
       const appliedPromotionIds = Array.from(
         new Set([
           ...lineLevelPromoBundle.eligiblePromotionIds,
@@ -668,9 +712,9 @@ export class ProductionCheckoutService {
            checkout_id, cart_id, customer_id, guest_email, guest_token_hash, channel_slug, pricing_json,
            stock_availability_mode, allocation_strategy, expires_at, voucher_code,
            shipping_address_json, billing_address_json, shipping_method_code,
-           store_credit_applied_minor, applied_promotion_ids_json
+           store_credit_applied_minor, gift_card_code, gift_card_applied_minor, applied_promotion_ids_json
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::timestamptz, $11, $12::jsonb, $13::jsonb, $14, $15, $16::jsonb)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::timestamptz, $11, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $18::jsonb)
          ON CONFLICT (checkout_id) DO NOTHING`,
         [
           input.checkoutId,
@@ -688,6 +732,8 @@ export class ProductionCheckoutService {
           billingAddress ? JSON.stringify(billingAddress) : null,
           resolvedShippingMethodCode,
           storeCreditApplied.toString(),
+          appliedGiftCardCode,
+          giftCardApplied.toString(),
           JSON.stringify(appliedPromotionIds),
         ],
       );
@@ -712,7 +758,8 @@ export class ProductionCheckoutService {
     }
     const pricing = storedJson<CartCalculationResult>(quote.pricing_json);
     const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
-    const netStripeAmount = pricing.totalGrossAmount - storeCreditApplied;
+    const giftCardApplied = BigInt(quote.gift_card_applied_minor ?? 0);
+    const netStripeAmount = pricing.totalGrossAmount - storeCreditApplied - giftCardApplied;
     const intent = await payments.createPaymentIntent({
       idempotencyKey: checkoutId,
       checkoutId,
@@ -747,6 +794,8 @@ export class ProductionCheckoutService {
       clientSecret: intent.clientSecret,
       amount: netStripeAmount,
       storeCreditApplied,
+      giftCardCode: quote.gift_card_code ?? undefined,
+      giftCardApplied,
       totalGrossAmount: pricing.totalGrossAmount,
       currencyCode: pricing.currencyCode,
       pricing,
@@ -827,6 +876,31 @@ export class ProductionCheckoutService {
         storeCreditLedgerTxId = deducted.ledgerTxId;
       }
 
+      const giftCardApplied = BigInt(quote.gift_card_applied_minor ?? 0);
+      let giftCardRedeemed = isTrueFlag(quote.gift_card_redeemed);
+      if (giftCardApplied > 0n && quote.gift_card_code && !giftCardRedeemed && this.deps.giftCards) {
+        await this.deps.giftCards
+          .redeem(
+            {
+              code: quote.gift_card_code,
+              amountMinor: giftCardApplied,
+              currencyCode: pricing.currencyCode,
+              idempotencyKey: `chk_gc_redeem:${quote.checkout_id}`,
+              referenceType: "CHECKOUT",
+              referenceId: quote.checkout_id,
+              reason: `Checkout ${quote.checkout_id} gift card payment`,
+            },
+            tx
+          )
+          .catch((err) => {
+            if (err instanceof GiftCardError) {
+              throw new ProductionCheckoutError(409, err.message);
+            }
+            throw err;
+          });
+        giftCardRedeemed = true;
+      }
+
       const { allocations } = await inventory.allocateForCheckout({
         demands: pricing.lines.map(({ lineId, variantId, quantity }) => ({ lineId, variantId, quantity })),
         availabilityMode: quote.stock_availability_mode,
@@ -839,9 +913,10 @@ export class ProductionCheckoutService {
         `UPDATE production_checkouts
          SET allocations_json = $1::jsonb,
              voucher_consumed = $2,
-             store_credit_ledger_tx_id = $3
-         WHERE checkout_id = $4`,
-        [serializeWithBigInt(allocations), voucherConsumed, storeCreditLedgerTxId, quote.checkout_id],
+             store_credit_ledger_tx_id = $3,
+             gift_card_redeemed = $4
+         WHERE checkout_id = $5`,
+        [serializeWithBigInt(allocations), voucherConsumed, storeCreditLedgerTxId, giftCardRedeemed, quote.checkout_id],
       );
       return quote;
     });
@@ -868,11 +943,26 @@ export class ProductionCheckoutService {
           tx
         );
       }
+      const giftCardApplied = BigInt(quote.gift_card_applied_minor ?? 0);
+      if (giftCardApplied > 0n && quote.gift_card_code && isTrueFlag(quote.gift_card_redeemed) && this.deps.giftCards) {
+        await this.deps.giftCards.restore(
+          {
+            code: quote.gift_card_code,
+            amountMinor: giftCardApplied,
+            idempotencyKey: `chk_gc_restore:${quote.checkout_id}`,
+            referenceType: "CHECKOUT_CANCEL",
+            referenceId: quote.checkout_id,
+            reason: `Restored gift card balance for canceled checkout ${quote.checkout_id}`,
+          },
+          tx
+        );
+      }
       await tx.query(
         `UPDATE production_checkouts
          SET allocations_json = NULL,
              voucher_consumed = false,
              store_credit_ledger_tx_id = NULL,
+             gift_card_redeemed = false,
              canceled_at = $1::timestamptz
          WHERE checkout_id = $2`,
         [new Date().toISOString(), quote.checkout_id],
@@ -890,7 +980,8 @@ export class ProductionCheckoutService {
 
     const pricing = storedJson<CartCalculationResult>(quote.pricing_json);
     const storeCreditApplied = BigInt(quote.store_credit_applied_minor ?? 0);
-    const amount = pricing.totalGrossAmount - storeCreditApplied;
+    const giftCardApplied = BigInt(quote.gift_card_applied_minor ?? 0);
+    const amount = pricing.totalGrossAmount - storeCreditApplied - giftCardApplied;
     const readPayment = async () => {
       const payment = await payments.readCheckoutPayment(input.paymentIntentId).catch(() => {
         throw new ProductionCheckoutError(502, "Payment status could not be verified; retry the same checkout");
@@ -961,6 +1052,8 @@ export class ProductionCheckoutService {
         paymentCapturedAmount: amount,
         storeCreditRedeemedAmount: storeCreditApplied > 0n ? storeCreditApplied : undefined,
         storeCreditLedgerTxId: locked.store_credit_ledger_tx_id ?? undefined,
+        giftCardCode: locked.gift_card_code ?? undefined,
+        giftCardRedeemedAmount: giftCardApplied > 0n ? giftCardApplied : undefined,
       };
       const consumed =
         owner.kind === "CUSTOMER"
@@ -983,6 +1076,27 @@ export class ProductionCheckoutService {
       if (!consumed.rows.length) throw new ProductionCheckoutError(409, "Payment cannot be consumed for this checkout");
       await orders.upsertOrder(order, { insertOnly: true, guestAccessTokenHash }, tx);
       await ledger.recordOrderCaptureJournal(order, tx);
+      if (order.customerId && this.deps.loyalty && pricing.totalNetAmount > 0n) {
+        const basePoints = computeOrderLoyaltyBasePoints(
+          pricing.totalNetAmount,
+          pricing.currencyCode
+        );
+        if (basePoints > 0n) {
+          await this.deps.loyalty.earnPoints(
+            {
+              customerId: order.customerId,
+              basePoints,
+              applyTierMultiplier: true,
+              entryType: "EARN_ORDER",
+              reason: `Points earned for order ${order.orderNumber ?? order.orderId}`,
+              referenceType: "ORDER",
+              referenceId: order.orderId,
+              idempotencyKey: `order_earn:${order.orderId}`,
+            },
+            tx
+          );
+        }
+      }
       await outbox.enqueue({
         eventType: "order.created", aggregateType: "Order", aggregateId: order.orderId, channelSlug: order.channelSlug,
         payload: {
@@ -995,6 +1109,7 @@ export class ProductionCheckoutService {
           totalGrossAmount: pricing.totalGrossAmount.toString(),
           paymentCapturedAmount: amount.toString(),
           storeCreditRedeemedAmount: storeCreditApplied.toString(),
+          giftCardRedeemedAmount: giftCardApplied.toString(),
           shipmentCount: new Set(order.shipments.map(({ warehouseId }) => warehouseId)).size,
         },
       }, tx);

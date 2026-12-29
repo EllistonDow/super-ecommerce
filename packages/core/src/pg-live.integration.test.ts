@@ -28,6 +28,7 @@ import {
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgFxRateService,
+  PgGiftCardService,
   PgLoyaltyProgramService,
   PgMsiInventoryService,
   PgOrdersRepository,
@@ -741,6 +742,8 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
         carrier_tracking_events,
         loyalty_ledger_entries,
         loyalty_accounts,
+        gift_card_ledger_entries,
+        gift_cards,
         product_reviews,
         customer_wishlists,
         abandoned_cart_reminders
@@ -757,6 +760,7 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     const catalogAdmin = new PgCatalogAdminService(pool, taxonomy);
     const shipTax = new PgShippingAndTaxService(pool);
     const fx = new PgFxRateService(pool);
+    const giftCards = new PgGiftCardService({ pool, outbox });
     const loyalty = new PgLoyaltyProgramService({ pool, customersService: customers, outbox });
     const growth = new PgB2cGrowthAndComplianceService({ pool, outbox });
     const carrierSecret = "whsec_pg_live_carrier_32bytes_ok";
@@ -952,6 +956,37 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
       idempotencyKey: "pg_live_loy_redeem_1",
     });
     assert.equal(redeemed.newStoreCreditBalanceMinor, 1_000n);
+
+    // 4b. Real PostgreSQL 20-way concurrent Gift Card redemption race (SELECT ... FOR UPDATE)
+    const liveCard = await giftCards.issueGiftCard({
+      currencyCode: "USD",
+      initialBalanceMinor: 3_000n,
+      issuedToEmail: "gc.race@example.test",
+    });
+    const gcRace = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, i) =>
+        giftCards.redeem({
+          code: liveCard.code,
+          amountMinor: 1_000n,
+          currencyCode: "USD",
+          idempotencyKey: `pg_live_gc_race_${i}`,
+        })
+      )
+    );
+    assert.equal(gcRace.filter((r) => r.status === "fulfilled").length, 3);
+    assert.equal(gcRace.filter((r) => r.status === "rejected").length, 17);
+    const gcAfterRace = await giftCards.checkBalance(liveCard.code);
+    assert.equal(gcAfterRace.currentBalanceMinor, 0n);
+
+    // 4c. Real PostgreSQL idempotent loyalty clawback on RMA/refund
+    const cbRes = await loyalty.clawbackPoints({
+      customerId: reg.customer.customerId,
+      pointsToClawback: 500n,
+      reason: "Live PG partial refund clawback",
+      idempotencyKey: "pg_live_loy_cb_1",
+    });
+    assert.equal(cbRes.clawedBackPoints, 500n);
+    assert.equal(cbRes.account.pointsBalance, 1_500n);
 
     const rev = await growth.submitReview({
       customerId: reg.customer.customerId,

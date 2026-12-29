@@ -615,6 +615,18 @@ export interface LoyaltyLedgerEntryRecord {
   readonly createdAt: string;
 }
 
+export function computeOrderLoyaltyBasePoints(
+  netAmountMinor: MinorUnits,
+  currencyCode: string
+): bigint {
+  const amt = BigInt(netAmountMinor);
+  if (amt <= 0n) return 0n;
+  const exp = isoCurrencyExponent(currencyCode);
+  const unitDivisor = exp === 0 ? 100n : 10n ** BigInt(exp);
+  const pts = amt / unitDivisor;
+  return pts > 0n ? pts : 1n;
+}
+
 export function resolveLoyaltyTier(lifetimePointsEarned: bigint): {
   readonly tier: LoyaltyTier;
   readonly earnMultiplierBps: number;
@@ -712,16 +724,19 @@ export class PgLoyaltyProgramService {
     };
   }
 
-  async earnPoints(input: {
-    readonly customerId: string;
-    readonly basePoints: bigint | number;
-    readonly applyTierMultiplier?: boolean;
-    readonly entryType?: "EARN_ORDER" | "EARN_BONUS" | "ADJUSTMENT";
-    readonly reason: string;
-    readonly referenceType?: string;
-    readonly referenceId?: string;
-    readonly idempotencyKey: string;
-  }): Promise<{
+  async earnPoints(
+    input: {
+      readonly customerId: string;
+      readonly basePoints: bigint | number;
+      readonly applyTierMultiplier?: boolean;
+      readonly entryType?: "EARN_ORDER" | "EARN_BONUS" | "ADJUSTMENT";
+      readonly reason: string;
+      readonly referenceType?: string;
+      readonly referenceId?: string;
+      readonly idempotencyKey: string;
+    },
+    txOuter?: PgTxClient
+  ): Promise<{
     readonly account: LoyaltyAccountSummary;
     readonly awardedPoints: bigint;
     readonly duplicate: boolean;
@@ -737,7 +752,7 @@ export class PgLoyaltyProgramService {
       throw new FxCarrierLoyaltyError(400, "idempotencyKey is required");
     }
 
-    return await this.pool.withTransaction(async (tx) => {
+    const execute = async (tx: PgTxClient) => {
       const existing = await tx.query<{ points_delta: string }>(
         `SELECT points_delta FROM loyalty_ledger_entries WHERE idempotency_key = $1`,
         [idempotencyKey]
@@ -829,7 +844,137 @@ export class PgLoyaltyProgramService {
         duplicate: false,
         tierUpgraded,
       };
-    });
+    };
+
+    return txOuter ? await execute(txOuter) : await this.pool.withTransaction(execute);
+  }
+
+  /**
+   * Idempotently claws back loyalty points on order cancellation or partial/full RMA refund.
+   * Clamps spendable balance at 0 (never violates `CHECK (points_balance >= 0)`).
+   */
+  async clawbackPoints(
+    input: {
+      readonly customerId: string;
+      readonly pointsToClawback: bigint | number;
+      readonly reason: string;
+      readonly referenceType?: string;
+      readonly referenceId?: string;
+      readonly idempotencyKey: string;
+    },
+    txOuter?: PgTxClient
+  ): Promise<{
+    readonly account: LoyaltyAccountSummary;
+    readonly clawedBackPoints: bigint;
+    readonly duplicate: boolean;
+  }> {
+    const cid = input.customerId.trim();
+    const requested = BigInt(input.pointsToClawback);
+    if (requested <= 0n) {
+      const acct = await this.getAccount(cid);
+      return { account: acct, clawedBackPoints: 0n, duplicate: false };
+    }
+    const idempotencyKey = input.idempotencyKey.trim();
+    if (!idempotencyKey) {
+      throw new FxCarrierLoyaltyError(400, "idempotencyKey is required");
+    }
+
+    const execute = async (tx: PgTxClient) => {
+      const existing = await tx.query<{ points_delta: string }>(
+        `SELECT points_delta FROM loyalty_ledger_entries WHERE idempotency_key = $1`,
+        [idempotencyKey]
+      );
+      if (existing.rows[0]) {
+        const current = await this.ensureAccountRow(cid, tx);
+        return {
+          account: {
+            customerId: cid,
+            pointsBalance: current.pointsBalance,
+            lifetimePointsEarned: current.lifetimePointsEarned,
+            ...resolveLoyaltyTier(current.lifetimePointsEarned),
+          },
+          clawedBackPoints: -BigInt(existing.rows[0].points_delta),
+          duplicate: true,
+        };
+      }
+
+      const acctRes = await tx.query<{
+        points_balance: string;
+        lifetime_points_earned: string;
+      }>(
+        `SELECT points_balance, lifetime_points_earned
+         FROM loyalty_accounts
+         WHERE customer_id = $1
+         FOR UPDATE`,
+        [cid]
+      );
+      if (!acctRes.rows[0]) {
+        return {
+          account: {
+            customerId: cid,
+            pointsBalance: 0n,
+            lifetimePointsEarned: 0n,
+            ...resolveLoyaltyTier(0n),
+          },
+          clawedBackPoints: 0n,
+          duplicate: false,
+        };
+      }
+      const current = {
+        pointsBalance: BigInt(acctRes.rows[0].points_balance),
+        lifetimePointsEarned: BigInt(acctRes.rows[0].lifetime_points_earned),
+      };
+      const actualClawback =
+        requested > current.pointsBalance ? current.pointsBalance : requested;
+      const nextBalance = current.pointsBalance - actualClawback;
+      const nextLifetime =
+        current.lifetimePointsEarned >= actualClawback
+          ? current.lifetimePointsEarned - actualClawback
+          : 0n;
+      const afterTier = resolveLoyaltyTier(nextLifetime);
+      const nowIso = new Date().toISOString();
+
+      await tx.query(
+        `UPDATE loyalty_accounts
+         SET points_balance = $1,
+             lifetime_points_earned = $2,
+             tier = $3,
+             updated_at = $4::timestamptz
+         WHERE customer_id = $5`,
+        [nextBalance.toString(), nextLifetime.toString(), afterTier.tier, nowIso, cid]
+      );
+
+      await tx.query(
+        `INSERT INTO loyalty_ledger_entries (
+           entry_id, idempotency_key, customer_id, entry_type,
+           points_delta, balance_after, reference_type, reference_id, reason, created_at
+         ) VALUES ($1, $2, $3, 'ADJUSTMENT', $4, $5, $6, $7, $8, $9::timestamptz)`,
+        [
+          `loy_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
+          idempotencyKey,
+          cid,
+          (-actualClawback).toString(),
+          nextBalance.toString(),
+          input.referenceType ?? "RMA_CLAWBACK",
+          input.referenceId ?? null,
+          input.reason.trim() || "Loyalty points clawed back on refund/cancellation",
+          nowIso,
+        ]
+      );
+
+      return {
+        account: {
+          customerId: cid,
+          pointsBalance: nextBalance,
+          lifetimePointsEarned: nextLifetime,
+          ...afterTier,
+        },
+        clawedBackPoints: actualClawback,
+        duplicate: false,
+      };
+    };
+
+    return txOuter ? await execute(txOuter) : await this.pool.withTransaction(execute);
   }
 
   /**

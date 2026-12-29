@@ -17,15 +17,39 @@ export interface StorefrontBasePageInput {
   readonly channels: readonly ChannelRecord[];
   readonly activeLocale: string;
   readonly supportedLocales: readonly string[];
+  readonly displayCurrency?: string;
+  readonly displayFxRateMicros?: bigint;
+  readonly availableDisplayCurrencies?: readonly string[];
   readonly siteOrigin?: string;
   readonly categories?: readonly StorefrontNavCategory[];
   readonly freeShippingThresholdMinor?: bigint | null;
 }
 
+function currencyExponentLocal(code: string): number {
+  const c = code.trim().toUpperCase();
+  if (c === "JPY" || c === "KRW" || c === "VND" || c === "CLP") return 0;
+  if (c === "KWD" || c === "BHD" || c === "OMR" || c === "JOD" || c === "TND") return 3;
+  return 2;
+}
+
+function convertDisplayMinorBigInt(
+  amountMinor: bigint,
+  fromCurrency: string,
+  toCurrency: string,
+  rateMicros: bigint
+): bigint {
+  const fromExp = currencyExponentLocal(fromCurrency);
+  const toExp = currencyExponentLocal(toCurrency);
+  const num = amountMinor * rateMicros * 10n ** BigInt(toExp);
+  const den = 1_000_000n * 10n ** BigInt(fromExp);
+  return (num + den / 2n) / den;
+}
+
 function renderProductCards(
   products: readonly CatalogChannelProjectionRecord[],
   locale: string,
-  channelSlug: string
+  channelSlug: string,
+  fx?: { readonly displayCurrency?: string; readonly displayFxRateMicros?: bigint }
 ): string {
   const t = getStorefrontMessages(locale);
   if (products.length === 0) {
@@ -35,10 +59,29 @@ function renderProductCards(
     .map((p) => {
       const firstVar = p.variantsSnapshot[0];
       const pdpHref = `/${encodeURIComponent(locale)}/products/${encodeURIComponent(p.productSlug)}?channel=${encodeURIComponent(channelSlug)}`;
+      const baseFormatted = formatBigIntMoney(p.minEffectivePrice, p.currencyCode);
+      const showFx =
+        Boolean(fx?.displayCurrency) &&
+        Boolean(fx?.displayFxRateMicros) &&
+        fx!.displayCurrency!.toUpperCase() !== p.currencyCode.toUpperCase();
+      const fxFormatted = showFx
+        ? formatBigIntMoney(
+            convertDisplayMinorBigInt(
+              p.minEffectivePrice,
+              p.currencyCode,
+              fx!.displayCurrency!,
+              fx!.displayFxRateMicros!
+            ),
+            fx!.displayCurrency!
+          )
+        : null;
       return `<article class="sf-card" data-product-slug="${escapeHtml(p.productSlug)}">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
           <h2 style="font-size:1.02rem;font-weight:700;margin:0;"><a href="${pdpHref}" style="color:inherit;text-decoration:none;">${escapeHtml(p.productName)}</a></h2>
-          <span class="mono-meta" style="font-weight:700;">${escapeHtml(formatBigIntMoney(p.minEffectivePrice, p.currencyCode))}</span>
+          <div style="text-align:right;">
+            <span class="mono-meta" style="font-weight:700;display:block;">${escapeHtml(fxFormatted ?? baseFormatted)}</span>
+            ${fxFormatted ? `<span class="mono-meta" style="font-size:0.7rem;color:var(--text-muted);">(${escapeHtml(baseFormatted)})</span>` : ""}
+          </div>
         </div>
         <div class="mono-meta" style="font-size:0.76rem;color:var(--text-muted);">
           SKU: ${escapeHtml(firstVar?.sku ?? p.productSlug.toUpperCase())}
@@ -86,7 +129,10 @@ export function renderStorefrontCategoryPageHtml(
         </div>
       </form>
     </section>
-    ${renderProductCards(input.products, input.activeLocale, input.activeChannel.slug)}
+    ${renderProductCards(input.products, input.activeLocale, input.activeChannel.slug, {
+      displayCurrency: input.displayCurrency,
+      displayFxRateMicros: input.displayFxRateMicros,
+    })}
   `;
 
   return renderStorefrontShell({
@@ -96,6 +142,8 @@ export function renderStorefrontCategoryPageHtml(
     channels: input.channels,
     activeLocale: input.activeLocale,
     supportedLocales: input.supportedLocales,
+    displayCurrency: input.displayCurrency,
+    availableDisplayCurrencies: input.availableDisplayCurrencies,
     siteOrigin: input.siteOrigin,
     canonicalPath,
     categories: input.categories,
@@ -141,7 +189,10 @@ export function renderStorefrontSearchPageHtml(
         </div>
       </form>
     </section>
-    ${renderProductCards(input.products, input.activeLocale, input.activeChannel.slug)}
+    ${renderProductCards(input.products, input.activeLocale, input.activeChannel.slug, {
+      displayCurrency: input.displayCurrency,
+      displayFxRateMicros: input.displayFxRateMicros,
+    })}
   `;
 
   return renderStorefrontShell({
@@ -150,6 +201,8 @@ export function renderStorefrontSearchPageHtml(
     channels: input.channels,
     activeLocale: input.activeLocale,
     supportedLocales: input.supportedLocales,
+    displayCurrency: input.displayCurrency,
+    availableDisplayCurrencies: input.availableDisplayCurrencies,
     siteOrigin: input.siteOrigin,
     canonicalPath: "/search",
     categories: input.categories,
@@ -205,6 +258,15 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
           <input id="co-voucher" class="sf-input" placeholder="WELCOME15" />
           <button id="co-apply-voucher" type="button" class="btn-secondary">${escapeHtml(t.applyVoucherBtn)}</button>
         </div>
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <input id="co-giftcard" class="sf-input" placeholder="GC-XXXX-XXXX-XXXX" aria-label="${escapeHtml(t.giftCardLabel)}" />
+          <button id="co-check-giftcard" type="button" class="btn-secondary">${escapeHtml(t.checkGiftCardBtn)}</button>
+        </div>
+        <div id="co-giftcard-info" class="mono-meta" style="font-size:0.78rem;color:var(--text-secondary);"></div>
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:0.84rem;margin-top:6px;">
+          <input id="co-apply-credit" type="checkbox" />
+          Apply Member Store Credit Balance
+        </label>
         <h2 style="font-size:1.05rem;margin:14px 0 0;">${escapeHtml(t.checkoutStepPayment)}</h2>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button id="co-prepare-btn" type="button" class="btn-primary">${escapeHtml(t.preparePaymentBtn)}</button>
@@ -282,9 +344,27 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
     var json = await res.json();
     showStatus(json.ok ? "Voucher applied to cart." : (json.error || "Voucher rejected"));
   });
+  document.getElementById("co-check-giftcard").addEventListener("click", async function() {
+    var code = document.getElementById("co-giftcard").value.trim();
+    if (!code) return;
+    var res = await fetch("/rpc/giftCards.checkBalance", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: code })
+    });
+    var json = await res.json();
+    var box = document.getElementById("co-giftcard-info");
+    if (json.ok && json.data) {
+      box.textContent = json.data.code + ": " + json.data.currentBalanceMinor + " " + json.data.currencyCode + (json.data.redeemable ? " (Redeemable)" : " (Inactive/Expired)");
+    } else {
+      box.textContent = json.error || "Gift card not found";
+    }
+  });
   document.getElementById("co-prepare-btn").addEventListener("click", async function() {
     var cartId = localStorage.getItem("super_cart_id:" + channelSlug);
     if (!cartId) return showStatus("No active cart found in this browser.");
+    var gcCode = document.getElementById("co-giftcard").value.trim();
+    var applyCredit = document.getElementById("co-apply-credit").checked;
     var res = await fetch("/rpc/payments.createIntent", {
       method: "POST",
       headers: headers(),
@@ -293,7 +373,9 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
         idempotencyKey: "co_" + Date.now(),
         guestEmail: document.getElementById("co-email").value.trim(),
         shippingAddress: readAddr(),
-        shippingMethodCode: selectedShippingCode || undefined
+        shippingMethodCode: selectedShippingCode || undefined,
+        applyStoreCredit: applyCredit,
+        giftCardCode: gcCode || undefined
       })
     });
     var json = await res.json();
@@ -322,6 +404,8 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
     channels: input.channels,
     activeLocale: input.activeLocale,
     supportedLocales: input.supportedLocales,
+    displayCurrency: input.displayCurrency,
+    availableDisplayCurrencies: input.availableDisplayCurrencies,
     siteOrigin: input.siteOrigin,
     canonicalPath: "/checkout",
     categories: input.categories,
@@ -359,6 +443,7 @@ export function renderStorefrontOrderLookupPageHtml(
             <button type="submit" class="btn-primary">${escapeHtml(t.lookupSubmit)}</button>
           </div>
         </form>
+        <div id="gl-timeline" style="margin-top:10px;display:flex;flex-direction:column;gap:8px;"></div>
         <pre id="gl-result" class="mono-meta" style="white-space:pre-wrap;font-size:0.8rem;"></pre>
       </section>
 
@@ -396,6 +481,16 @@ export function renderStorefrontOrderLookupPageHtml(
       })
     });
     var json = await res.json();
+    var tl = document.getElementById("gl-timeline");
+    tl.textContent = "";
+    if (json.ok && json.data && Array.isArray(json.data.trackingEvents) && json.data.trackingEvents.length) {
+      json.data.trackingEvents.forEach(function(ev) {
+        var row = document.createElement("div");
+        row.className = "sf-status";
+        row.textContent = "[" + ev.deliveryStatus + "] " + ev.carrier + " " + ev.trackingNumber + (ev.location ? " (" + ev.location + ")" : "") + " : " + (ev.description || ev.occurredAt);
+        tl.appendChild(row);
+      });
+    }
     document.getElementById("gl-result").textContent = JSON.stringify(json, null, 2);
   });
   document.getElementById("guest-claim-form").addEventListener("submit", async function(e) {
@@ -429,6 +524,8 @@ export function renderStorefrontOrderLookupPageHtml(
     channels: input.channels,
     activeLocale: input.activeLocale,
     supportedLocales: input.supportedLocales,
+    displayCurrency: input.displayCurrency,
+    availableDisplayCurrencies: input.availableDisplayCurrencies,
     siteOrigin: input.siteOrigin,
     canonicalPath: "/orders/lookup",
     categories: input.categories,
@@ -443,11 +540,32 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
   const bodyHtml = `
     <h1 style="font-size:1.55rem;margin:0 0 18px;">${escapeHtml(t.accountTitle)}</h1>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px;">
+      <section class="sf-card" id="vip-loyalty-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.loyaltyTitle)}</h2>
+        <button id="acc-load-loyalty" type="button" class="btn-secondary">Load VIP Tier &amp; Points Ledger</button>
+        <div id="acc-loyalty-summary" class="mono-meta" style="font-size:0.84rem;"></div>
+        <form id="acc-redeem-form" style="display:flex;gap:8px;margin-top:6px;">
+          <input id="acc-redeem-pts" class="sf-input" type="number" min="1" step="1" placeholder="Points (e.g. 1000)" required />
+          <button type="submit" class="btn-primary">${escapeHtml(t.redeemPointsBtn)}</button>
+        </form>
+        <div id="acc-redeem-status" class="sf-status" role="status" style="display:none;"></div>
+      </section>
+
+      <section class="sf-card" id="parcel-tracking-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.trackingTimelineTitle)}</h2>
+        <form id="acc-track-form" style="display:flex;gap:8px;">
+          <input id="acc-track-order-id" class="sf-input" placeholder="Order ID (ord_...)" required />
+          <button type="submit" class="btn-secondary">${escapeHtml(t.lookupSubmit)}</button>
+        </form>
+        <div id="acc-track-timeline" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </section>
+
       <section class="sf-card">
         <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.wishlistTitle)}</h2>
         <button id="acc-load-wishlist" type="button" class="btn-secondary">Load Wishlist &amp; Orders</button>
         <pre id="acc-wishlist-out" class="mono-meta" style="white-space:pre-wrap;font-size:0.8rem;"></pre>
       </section>
+
       <section class="sf-card">
         <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.gdprTitle)}</h2>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -461,10 +579,77 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
 
   const inlineScript = `
 (function() {
+  var activeCurrency = ${JSON.stringify(input.activeChannel.currencyCode)};
   function authHeaders() {
     var tok = localStorage.getItem("super_customer_token");
     return tok ? { "content-type": "application/json", "authorization": "Bearer " + tok } : { "content-type": "application/json" };
   }
+  async function loadLoyalty() {
+    var acctRes = await fetch("/rpc/loyalty.getAccount", { method: "POST", headers: authHeaders(), body: "{}" });
+    var ledRes = await fetch("/rpc/loyalty.listLedger", { method: "POST", headers: authHeaders(), body: JSON.stringify({ limit: 10 }) });
+    var acctJson = await acctRes.json();
+    var ledJson = await ledRes.json();
+    var box = document.getElementById("acc-loyalty-summary");
+    if (!acctJson.ok) {
+      box.textContent = acctJson.error || "Sign in to view VIP loyalty tier and points.";
+      return;
+    }
+    var a = acctJson.data;
+    var mult = (Number(a.earnMultiplierBps || 10000) / 10000).toFixed(2) + "x";
+    box.textContent = "Tier: " + a.tier + " (" + mult + ") | Balance: " + a.pointsBalance + " pts | Lifetime: " + a.lifetimePointsEarned + " pts" + (a.nextTier ? " | " + a.pointsToNextTier + " pts to " + a.nextTier : " | Top VIP Tier") + " | Ledger rows: " + ((ledJson.data && ledJson.data.length) || 0);
+  }
+  document.getElementById("acc-load-loyalty").addEventListener("click", loadLoyalty);
+  document.getElementById("acc-redeem-form").addEventListener("submit", async function(e) {
+    e.preventDefault();
+    var pts = document.getElementById("acc-redeem-pts").value.trim();
+    var res = await fetch("/rpc/loyalty.redeemToStoreCredit", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        pointsToRedeem: pts,
+        currencyCode: activeCurrency,
+        idempotencyKey: "sf_redeem_" + Date.now()
+      })
+    });
+    var json = await res.json();
+    var st = document.getElementById("acc-redeem-status");
+    st.style.display = "block";
+    if (json.ok && json.data) {
+      st.textContent = "Redeemed " + json.data.redeemedPoints + " pts -> +" + json.data.storeCreditAwardedMinor + " " + activeCurrency + " store credit (New credit balance: " + json.data.newStoreCreditBalanceMinor + ")";
+      await loadLoyalty();
+    } else {
+      st.textContent = json.error || "Points redemption failed";
+    }
+  });
+  document.getElementById("acc-track-form").addEventListener("submit", async function(e) {
+    e.preventDefault();
+    var orderId = document.getElementById("acc-track-order-id").value.trim();
+    var res = await fetch("/rpc/customers.listOrderTracking", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ orderId: orderId })
+    });
+    var json = await res.json();
+    var host = document.getElementById("acc-track-timeline");
+    host.textContent = "";
+    if (!json.ok || !json.data) {
+      var errEl = document.createElement("div");
+      errEl.className = "sf-status";
+      errEl.textContent = json.error || "Order tracking unavailable";
+      host.appendChild(errEl);
+      return;
+    }
+    var summary = document.createElement("div");
+    summary.className = "mono-meta";
+    summary.textContent = "Status: " + json.data.fulfillmentStatus + " | Parcels: " + (json.data.fulfillments || []).length + " | Events: " + (json.data.trackingEvents || []).length;
+    host.appendChild(summary);
+    (json.data.trackingEvents || []).forEach(function(ev) {
+      var row = document.createElement("div");
+      row.className = "sf-status";
+      row.textContent = "[" + ev.deliveryStatus + "] " + ev.carrier + " " + ev.trackingNumber + (ev.location ? " (" + ev.location + ")" : "") + " : " + (ev.description || ev.occurredAt);
+      host.appendChild(row);
+    });
+  });
   document.getElementById("acc-load-wishlist").addEventListener("click", async function() {
     var wlRes = await fetch("/rpc/wishlist.list", { method: "POST", headers: authHeaders(), body: "{}" });
     var ordRes = await fetch("/rpc/customers.listOrders", { method: "POST", headers: authHeaders(), body: "{}" });
@@ -495,6 +680,8 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
     channels: input.channels,
     activeLocale: input.activeLocale,
     supportedLocales: input.supportedLocales,
+    displayCurrency: input.displayCurrency,
+    availableDisplayCurrencies: input.availableDisplayCurrencies,
     siteOrigin: input.siteOrigin,
     canonicalPath: "/account",
     categories: input.categories,

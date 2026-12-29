@@ -246,6 +246,20 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
     const fxRates = await rpc.fx.listRates();
     assert.ok(fxRates.some((r) => r.baseCurrency === "USD" && r.quoteCurrency === "JPY"));
 
+    const issuedGc = await rpc.giftCards.issue({
+      currencyCode: "USD",
+      initialBalanceMinor: "5000",
+      issuedToEmail: "spa-vip@example.test",
+      note: "SPA Test Gift Card",
+    });
+    assert.equal(issuedGc.currentBalanceMinor, "5000");
+    const gcList = await rpc.giftCards.list(10);
+    assert.ok(gcList.some((c) => c.giftCardId === issuedGc.giftCardId));
+    const toggledGc = await rpc.giftCards.toggle(issuedGc.giftCardId);
+    assert.equal(toggledGc.isActive, false);
+    const trackingList = await rpc.fulfillments.listTrackingEvents({ orderId });
+    assert.ok(Array.isArray(trackingList));
+
     const metricsText = await rpc.getMetricsText();
     assert.match(metricsText, /super_commerce_http_requests_total/);
 
@@ -489,6 +503,22 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
         },
       ]);
       queryClient.setQueryData(["discounts", "listPromotions"], []);
+      queryClient.setQueryData(["giftCards", "list"], [
+        {
+          giftCardId: "gc_spa_1",
+          code: "GC-TEST-5555-ABCD",
+          currencyCode: "USD",
+          initialBalanceMinor: "5000",
+          currentBalanceMinor: "2500",
+          issuedToEmail: "vip@example.test",
+          issuedBy: "admin",
+          note: "VIP",
+          expiresAt: null,
+          isActive: true,
+          createdAt: "2026-12-29T00:00:00.000Z",
+          updatedAt: "2026-12-29T00:00:00.000Z",
+        },
+      ]);
 
       const discountsHtml = renderToStaticMarkup(
         createElement(
@@ -497,10 +527,12 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
           createElement(DiscountsPage, { rpc: dummyRpc })
         )
       );
-      assert.match(discountsHtml, /Discounts, Vouchers &amp; Promotions/);
+      assert.match(discountsHtml, /Discounts, Vouchers, Promotions &amp; Gift Cards/);
       assert.match(discountsHtml, /TITANIUM15/);
       assert.match(discountsHtml, /15% \(1500 bps\)/);
       assert.match(discountsHtml, /Create \/ Update Promotion/);
+      assert.match(discountsHtml, /GC-TEST-5555-ABCD/);
+      assert.match(discountsHtml, /Issue Gift Card/);
 
       queryClient.setQueryData(["inventory", "listSlots"], [
         {

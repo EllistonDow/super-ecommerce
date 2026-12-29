@@ -3236,3 +3236,213 @@ it("serves Sprint 6 production FX rates, signed carrier tracking webhooks, and V
     await pg.close();
   }
 });
+
+it("serves Sprint 7 Gift Cards, member/guest parcel tracking timelines, and Storefront multi-currency FX SSR switcher", async () => {
+  const pg = new OfflinePgPool();
+  const adminSecret = "isolated-admin-session-secret-for-sprint7-tests";
+  const customerSecret = "isolated-customer-session-secret-for-sprint7-tests";
+  const carrierSecret = "carrier-webhook-secret-sprint7-min-32-bytes";
+  try {
+    await runMigrations(pg);
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      access: {
+        adminSessionSecret: adminSecret,
+        customerSessionSecret: customerSecret,
+        carrierWebhookSecrets: [carrierSecret],
+      },
+    });
+    await gateway.ready();
+
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "OPS_S7",
+      displayName: "Ops S7",
+      permissions: ["cockpit:read", "configurator:deploy_dag", "msi:route_and_sync"],
+    });
+    await adminAuth.createAdminUser({
+      email: "ops-s7@example.test",
+      displayName: "Ops S7",
+      passwordPlain: "StrongOpsPass7!",
+      roleSlug: "OPS_S7",
+    });
+    const adminLogin = await gateway.fetch(
+      post("/api/admin/login", { email: "ops-s7@example.test", password: "StrongOpsPass7!" })
+    );
+    const adminHeaders = {
+      authorization: `Bearer ${((await adminLogin.json()) as { data: { sessionToken: string } }).data.sessionToken}`,
+    };
+
+    // 1. Admin issues a Gift Card -> public checkBalance works -> toggle disables it
+    const unauthIssue = await gateway.fetch(
+      post("/rpc/giftCards.issue", { currencyCode: "USD", initialBalanceMinor: "5000" })
+    );
+    assert.equal(unauthIssue.status, 401);
+
+    const issueRes = await gateway.fetch(
+      post(
+        "/rpc/giftCards.issue",
+        {
+          currencyCode: "USD",
+          initialBalanceMinor: "7500",
+          issuedToEmail: "vip-s7@example.test",
+          note: "Sprint 7 VIP Gift",
+        },
+        adminHeaders
+      )
+    );
+    assert.equal(issueRes.status, 200);
+    const issuedCard = ((await issueRes.json()) as {
+      data: { giftCardId: string; code: string; currentBalanceMinor: string };
+    }).data;
+    assert.equal(issuedCard.currentBalanceMinor, "7500");
+
+    const balRes = await gateway.fetch(
+      post("/rpc/giftCards.checkBalance", { code: issuedCard.code })
+    );
+    assert.equal(balRes.status, 200);
+    const balJson = ((await balRes.json()) as {
+      data: { redeemable: boolean; currentBalanceMinor: string };
+    }).data;
+    assert.equal(balJson.redeemable, true);
+    assert.equal(balJson.currentBalanceMinor, "7500");
+
+    const listGcRes = await gateway.fetch(post("/rpc/giftCards.list", {}, adminHeaders));
+    assert.equal(listGcRes.status, 200);
+    assert.equal(((await listGcRes.json()) as { data: unknown[] }).data.length, 1);
+
+    // 2. Member customers.listOrderTracking enforces ownership & returns carrier events
+    const regA = await gateway.fetch(
+      post("/rpc/customers.register", {
+        fullName: "Member A",
+        email: "member-a-s7@example.test",
+        password: "StrongPassword7A!",
+      })
+    );
+    const { customer: custA, sessionToken: tokA } = (
+      (await regA.json()) as { data: { customer: { customerId: string }; sessionToken: string } }
+    ).data;
+    const regB = await gateway.fetch(
+      post("/rpc/customers.register", {
+        fullName: "Member B",
+        email: "member-b-s7@example.test",
+        password: "StrongPassword7B!",
+      })
+    );
+    const tokB = ((await regB.json()) as { data: { sessionToken: string } }).data.sessionToken;
+
+    await gateway.ordersRepo.upsertOrder({
+      orderId: "ord_s7_track_1",
+      orderNumber: "SE-US-20261229-TRK777",
+      checkoutId: "chk_s7_track_1",
+      channelSlug: "us-retail",
+      customerId: custA.customerId,
+      currencyCode: "USD",
+      pricing: {
+        currencyCode: "USD",
+        taxMode: "TAX_EXCLUSIVE",
+        shippingNetAmount: 0n,
+        shippingTaxAmount: 0n,
+        shippingGrossAmount: 0n,
+        shippingDiscountAmount: 0n,
+        totalNetAmount: 10_000n,
+        totalTaxAmount: 0n,
+        totalGrossAmount: 10_000n,
+        lines: [],
+      },
+      shipments: [],
+      paymentStatus: "CAPTURED",
+      fulfillmentStatus: "FULFILLED",
+      createdAt: new Date().toISOString(),
+    });
+    await pg.query(
+      `INSERT INTO order_fulfillments (
+         fulfillment_id, order_id, warehouse_id, tracking_number, carrier, status, delivery_status, created_by
+       ) VALUES ('ful_s7_1', 'ord_s7_track_1', 'WH-US-1', 'UPS-S7-777', 'UPS', 'FULFILLED', 'SHIPPED', 'ops-s7')`
+    );
+    const whBody = JSON.stringify({
+      eventId: "evt_ups_s7_1",
+      carrier: "UPS",
+      trackingNumber: "UPS-S7-777",
+      deliveryStatus: "OUT_FOR_DELIVERY",
+      location: "San Francisco, CA",
+      description: "On delivery truck",
+    });
+    const whRes = await gateway.fetch(
+      new Request("http://localhost/webhooks/carrier", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-super-carrier-signature": signCarrierWebhookPayload({ rawBody: whBody, secret: carrierSecret }),
+        },
+        body: whBody,
+      })
+    );
+    assert.equal(whRes.status, 200);
+
+    // Member B cannot inspect Member A's order tracking (404)
+    const crossTrack = await gateway.fetch(
+      post("/rpc/customers.listOrderTracking", { orderId: "ord_s7_track_1" }, { authorization: `Bearer ${tokB}` })
+    );
+    assert.equal(crossTrack.status, 404);
+
+    // Member A gets full parcel timeline (200)
+    const ownTrack = await gateway.fetch(
+      post("/rpc/customers.listOrderTracking", { orderId: "ord_s7_track_1" }, { authorization: `Bearer ${tokA}` })
+    );
+    assert.equal(ownTrack.status, 200);
+    const trackData = ((await ownTrack.json()) as {
+      data: { fulfillments: unknown[]; trackingEvents: Array<{ deliveryStatus: string }> };
+    }).data;
+    assert.equal(trackData.fulfillments.length, 1);
+    assert.equal(trackData.trackingEvents.length, 1);
+    assert.equal(trackData.trackingEvents[0]!.deliveryStatus, "OUT_FOR_DELIVERY");
+
+    // 3. Storefront SSR Multi-Currency FX Display Switcher + VIP Account Hub
+    await gateway.fetch(
+      post(
+        "/rpc/channels.upsert",
+        {
+          slug: "us-retail",
+          name: "US Flagship",
+          currencyCode: "USD",
+          defaultCountry: "US",
+          taxInclusionMode: "TAX_EXCLUSIVE",
+        },
+        adminHeaders
+      )
+    );
+    await gateway.fetch(
+      post(
+        "/rpc/fx.upsertRate",
+        { baseCurrency: "USD", quoteCurrency: "EUR", rateMicros: "920000", source: "ECB" },
+        adminHeaders
+      )
+    );
+    await gateway.catalogAdminService.upsertProduct({
+      slug: "s7-fx-keyboard",
+      name: "S7 FX Keyboard",
+      variant: { sku: "SKU-S7-FX", name: "Silver" },
+      channelListing: { channelSlug: "us-retail", priceAmount: 10_000n, isPublished: true },
+    });
+
+    const searchEur = await gateway.fetch(
+      new Request("http://localhost/en-US/search?channel=us-retail&q=S7&currency=EUR")
+    );
+    assert.equal(searchEur.status, 200);
+    const searchHtml = await searchEur.text();
+    assert.match(searchHtml, /data-currency-switch="EUR"/);
+    assert.match(searchHtml, /€92\.00/);
+    assert.match(searchHtml, /\$100\.00/);
+
+    const accountRes = await gateway.fetch(new Request("http://localhost/en-US/account?channel=us-retail"));
+    assert.equal(accountRes.status, 200);
+    const accountHtml = await accountRes.text();
+    assert.match(accountHtml, /id="vip-loyalty-card"/);
+    assert.match(accountHtml, /id="parcel-tracking-card"/);
+    assert.match(accountHtml, /\/rpc\/loyalty\.redeemToStoreCredit/);
+    assert.match(accountHtml, /\/rpc\/customers\.listOrderTracking/);
+  } finally {
+    await pg.close();
+  }
+});

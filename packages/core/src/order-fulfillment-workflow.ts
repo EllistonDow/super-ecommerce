@@ -36,6 +36,11 @@ import type {
   StoreCreditLedger,
 } from "./complete-checkout-workflow.ts";
 import type { PgOrdersRepository } from "./orders-repository.ts";
+import {
+  computeOrderLoyaltyBasePoints,
+  type PgLoyaltyProgramService,
+} from "./fx-carrier-loyalty.ts";
+import type { PgGiftCardService } from "./gift-cards.ts";
 
 export interface DispatchFulfillmentLineRequest {
   readonly lineId: string;
@@ -119,6 +124,8 @@ export interface CancelOrderWorkflowDeps {
   readonly ordersRepository?: PgOrdersRepository;
   readonly pgPool?: PgPoolLike;
   readonly orderStore?: Map<string, OrderRecord>;
+  readonly loyaltyService?: PgLoyaltyProgramService;
+  readonly giftCardService?: PgGiftCardService;
 }
 
 async function loadOrder(
@@ -747,6 +754,45 @@ export function buildCancelOrderWorkflow(deps: CancelOrderWorkflowDeps) {
              WHERE id = $4`,
             [nowIso, cancelReason, serializeWithBigInt(updatedOrder), updatedOrder.orderId]
           );
+
+          if (deps.loyaltyService && params.order.customerId) {
+            const clawbackPts = computeOrderLoyaltyBasePoints(
+              params.order.pricing.totalNetAmount,
+              params.order.currencyCode
+            );
+            if (clawbackPts > 0n) {
+              await deps.loyaltyService.clawbackPoints(
+                {
+                  customerId: params.order.customerId,
+                  pointsToClawback: clawbackPts,
+                  reason: `Order ${params.order.orderId} cancelled loyalty clawback`,
+                  referenceType: "ORDER_CANCEL_CLAWBACK",
+                  referenceId: params.order.orderId,
+                  idempotencyKey: `order_cancel_clawback:${params.order.orderId}`,
+                },
+                tx
+              );
+            }
+          }
+
+          if (
+            deps.giftCardService &&
+            params.order.giftCardCode &&
+            params.order.giftCardRedeemedAmount &&
+            params.order.giftCardRedeemedAmount > 0n
+          ) {
+            await deps.giftCardService.restore(
+              {
+                code: params.order.giftCardCode,
+                amountMinor: params.order.giftCardRedeemedAmount,
+                idempotencyKey: `order_cancel_gc_restore:${params.order.orderId}`,
+                referenceType: "ORDER_CANCEL",
+                referenceId: params.order.orderId,
+                reason: `Restored gift card balance for cancelled order ${params.order.orderId}`,
+              },
+              tx
+            );
+          }
 
           if (deps.outboxService.enqueue) {
             await deps.outboxService.enqueue(

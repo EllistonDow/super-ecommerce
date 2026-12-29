@@ -35,6 +35,10 @@ import {
 } from "./inventory-service.ts";
 import { type OutboxStoreLike } from "./outbox-service.ts";
 import { PgDoubleEntryLedgerService } from "./double-entry-ledger.ts";
+import {
+  computeOrderLoyaltyBasePoints,
+  type PgLoyaltyProgramService,
+} from "./fx-carrier-loyalty.ts";
 import type {
   OrderRecord,
   PaymentGatewayStrategy,
@@ -82,6 +86,7 @@ export interface RmaWorkflowDeps {
   readonly orderStore?: Map<string, OrderRecord>;
   readonly rmaStore?: Map<string, OrderReturnRecord>;
   readonly pgPool?: PgPoolLike;
+  readonly loyaltyService?: PgLoyaltyProgramService;
 }
 
 interface VerifiedRmaPlan {
@@ -547,6 +552,29 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
           );
 
           await subledger.recordRmaRefundJournal(rmaRecord, tx);
+          if (
+            deps.loyaltyService &&
+            rmaRecord.customerId &&
+            rmaRecord.calculation.totalRefundNetAmount > 0n
+          ) {
+            const clawbackPts = computeOrderLoyaltyBasePoints(
+              rmaRecord.calculation.totalRefundNetAmount,
+              rmaRecord.currencyCode
+            );
+            if (clawbackPts > 0n) {
+              await deps.loyaltyService.clawbackPoints(
+                {
+                  customerId: rmaRecord.customerId,
+                  pointsToClawback: clawbackPts,
+                  reason: `RMA ${rmaRecord.rmaId} refund loyalty clawback`,
+                  referenceType: "RMA_CLAWBACK",
+                  referenceId: rmaRecord.rmaId,
+                  idempotencyKey: `rma_clawback:${rmaRecord.rmaId}`,
+                },
+                tx
+              );
+            }
+          }
           await deps.outboxService.enqueue(outboxEventParams, tx);
         });
 

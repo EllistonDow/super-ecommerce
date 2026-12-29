@@ -303,6 +303,47 @@ export function renderTransactionalEmailTemplate(params: {
       break;
     }
 
+    case "gift_card.issued.v1": {
+      const code = strVar(v, "code", "GC-XXXX");
+      const currency = strVar(v, "currencyCode", "USD");
+      const initialMinor = strVar(v, "initialBalanceMinor", "0");
+      const note = strVar(v, "note", "");
+      if (locale === "zh-CN") {
+        subject = subject || `您收到一张数字礼品卡 (${code})`;
+        headline = "您的数字礼品卡已生效";
+        bodyLines = [
+          `礼品卡码: ${code}`,
+          `面额 (${currency} 最小单位): ${initialMinor}`,
+          ...(note ? [`留言: ${note}`] : []),
+        ];
+      } else if (locale === "de-DE") {
+        subject = subject || `Ihre digitale Geschenkkarte (${code})`;
+        headline = "Ihre Geschenkkarte ist aktiv";
+        bodyLines = [
+          `Geschenkkartencode: ${code}`,
+          `Guthaben (${currency} kleinste Einheit): ${initialMinor}`,
+          ...(note ? [`Nachricht: ${note}`] : []),
+        ];
+      } else if (locale === "ja-JP") {
+        subject = subject || `デジタルギフトカードをお届けします (${code})`;
+        headline = "ギフトカードが発行されました";
+        bodyLines = [
+          `ギフトカードコード: ${code}`,
+          `残高 (${currency} 最小単位): ${initialMinor}`,
+          ...(note ? [`メッセージ: ${note}`] : []),
+        ];
+      } else {
+        subject = subject || `Your Digital Gift Card is Ready (${code})`;
+        headline = "You received a Gift Card";
+        bodyLines = [
+          `Gift Card Code: ${code}`,
+          `Initial Balance (${currency} minor units): ${initialMinor}`,
+          ...(note ? [`Note: ${note}`] : []),
+        ];
+      }
+      break;
+    }
+
     default: {
       subject = subject || strVar(v, "subject", `Notification · ${params.templateId}`);
       headline = subject;
@@ -695,6 +736,7 @@ const EMAIL_OUTBOX_EVENT_TYPES = new Set([
   "rma.rejected",
   "order.rma.refunded",
   "cart.abandoned.v1",
+  "gift_card.issued.v1",
 ]);
 
 function mapDeliveryRow(row: Record<string, unknown>): NotificationDeliveryRecord {
@@ -790,6 +832,7 @@ export class PgNotificationDeliveryService {
     const directEmail =
       (typeof payload["email"] === "string" && payload["email"].trim()) ||
       (typeof payload["guestEmail"] === "string" && payload["guestEmail"].trim()) ||
+      (typeof payload["recipientEmail"] === "string" && payload["recipientEmail"].trim()) ||
       "";
     if (directEmail && directEmail.includes("@")) {
       return { email: directEmail.toLowerCase(), locale };

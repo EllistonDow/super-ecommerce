@@ -570,6 +570,34 @@ export interface PromotionDto {
   readonly isActive: boolean;
 }
 
+export interface GiftCardDto {
+  readonly giftCardId: string;
+  readonly code: string;
+  readonly currencyCode: string;
+  readonly initialBalanceMinor: string;
+  readonly currentBalanceMinor: string;
+  readonly issuedToEmail: string | null;
+  readonly issuedBy: string | null;
+  readonly note: string | null;
+  readonly expiresAt: string | null;
+  readonly isActive: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CarrierTrackingEventDto {
+  readonly eventId: string;
+  readonly fulfillmentId: string | null;
+  readonly orderId: string | null;
+  readonly carrier: string;
+  readonly trackingNumber: string;
+  readonly deliveryStatus: string;
+  readonly location: string | null;
+  readonly description: string | null;
+  readonly occurredAt: string;
+  readonly receivedAt: string;
+}
+
 export function createAdminRpcClient(options?: {
   readonly baseUrl?: string;
   readonly fetchImpl?: FetchLike;
@@ -1110,6 +1138,27 @@ export function createAdminRpcClient(options?: {
         rateMicros: string;
         source?: string;
       }) => callRpc<FxRateDto>("fx.upsertRate", params),
+    },
+    giftCards: {
+      list: (limit = 50) => callRpc<readonly GiftCardDto[]>("giftCards.list", { limit }),
+      issue: (params: {
+        code?: string;
+        currencyCode: string;
+        initialBalanceMinor: string;
+        issuedToEmail?: string;
+        note?: string;
+        expiresAt?: string;
+        locale?: string;
+      }) => callRpc<GiftCardDto>("giftCards.issue", params),
+      toggle: (giftCardId: string) => callRpc<GiftCardDto>("giftCards.toggle", { giftCardId }),
+    },
+    fulfillments: {
+      listTrackingEvents: (params: {
+        orderId?: string;
+        fulfillmentId?: string;
+        trackingNumber?: string;
+        limit?: number;
+      }) => callRpc<readonly CarrierTrackingEventDto[]>("fulfillments.listTrackingEvents", params),
     },
   };
 }
