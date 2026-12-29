@@ -531,6 +531,40 @@ export function createAdminRpcClient(options?: {
           }[];
         };
       }) => callRpc<{ status: string; output?: unknown }>("rma.processReturn", params),
+      listRequests: (status?: "REQUESTED" | "APPROVED" | "REJECTED" | "REFUNDED") =>
+        callRpc<readonly {
+          readonly requestId: string;
+          readonly orderId: string;
+          readonly customerId: string;
+          readonly requestType: "CANCEL" | "RETURN";
+          readonly status: "REQUESTED" | "APPROVED" | "REJECTED" | "REFUNDED";
+          readonly reason: string;
+          readonly lines: readonly { readonly lineId: string; readonly quantity: number }[];
+          readonly resolutionNote?: string;
+          readonly resolvedBy?: string;
+          readonly createdAt: string;
+        }[]>("rma.listRequests", status ? { status } : {}),
+      decideRequest: (params: {
+        requestId: string;
+        decision: "APPROVED" | "REJECTED";
+        resolutionNote?: string;
+      }) =>
+        callRpc<{ readonly requestId: string; readonly status: string }>(
+          "rma.decideRequest",
+          params
+        ),
+      executeRequest: (params: {
+        requestId: string;
+        resolutionNote?: string;
+        conditionOverride?: "RESELLABLE" | "DAMAGED_QUARANTINE";
+        restockingFeeBps?: number;
+        refundShipping?: boolean;
+      }) =>
+        callRpc<{
+          readonly request: { readonly requestId: string; readonly status: string };
+          readonly workflowStatus: string;
+          readonly alreadyExecuted?: boolean;
+        }>("rma.executeRequest", params),
     },
     carts: {
       listRecent: (limit = 25) => callRpc<readonly HydratedCartDto[]>("carts.listRecent", { limit }),

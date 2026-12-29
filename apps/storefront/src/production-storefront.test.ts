@@ -216,6 +216,8 @@ describe("production-storefront", () => {
     assert.match(html, /id="order-detail-modal"/);
     assert.match(html, /id="customer-address-form"/);
     assert.match(html, /id="password-reset-panel"/);
+    assert.match(html, /id="rma-req-line"/);
+    assert.equal(html.includes("data-first-line-id"), false);
     assert.match(html, /data-open-pdp="/);
     assert.match(html, /https:\/\/js\.stripe\.com\/v3\//);
     assert.match(html, /pk_test_production_key/);

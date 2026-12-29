@@ -424,6 +424,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     requireCheckoutBinding: options.productionSettlement,
     inventoryService,
     outboxService,
+    ledger: subledger,
   });
 
   const customerSelfService = new PgCustomerSelfService({
@@ -999,6 +1000,9 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     },
   };
 
+  const SITEMAP_CACHE_TTL_MS = 60_000;
+  let sitemapCache: { origin: string; xml: string; expiresAtMs: number } | null = null;
+
   async function handleGatewayRequest(req: Request): Promise<Response> {
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -1017,6 +1021,16 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     }
 
     if (req.method === "GET" && url.pathname === "/sitemap.xml") {
+      const nowMs = Date.now();
+      if (sitemapCache && sitemapCache.origin === url.origin && sitemapCache.expiresAtMs > nowMs) {
+        return new Response(sitemapCache.xml, {
+          status: 200,
+          headers: {
+            "content-type": "application/xml; charset=utf-8",
+            "cache-control": "public, max-age=600",
+          },
+        });
+      }
       const activeChannels = await rpcClient.channels.list(false);
       const slugs = new Set<string>();
       for (const ch of activeChannels) {
@@ -1024,6 +1038,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         for (const item of items) slugs.add(item.productSlug);
       }
       const xml = renderProductionSitemapXml(url.origin, [...slugs].sort());
+      sitemapCache = { origin: url.origin, xml, expiresAtMs: nowMs + SITEMAP_CACHE_TTL_MS };
       return new Response(xml, {
         status: 200,
         headers: {
@@ -1034,6 +1049,19 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     }
 
     if (req.method === "GET" && (url.pathname === "/" || url.pathname.startsWith("/products/"))) {
+      let productSlug: string | undefined;
+      if (url.pathname.startsWith("/products/")) {
+        try {
+          productSlug = decodeURIComponent(
+            url.pathname.slice("/products/".length).replace(/\/+$/, "")
+          );
+        } catch {
+          return new Response("Invalid product slug encoding", {
+            status: 400,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
+        }
+      }
       const activeChannels = await rpcClient.channels.list(false);
       const fallbackChannel = {
         id: "ch-us-retail",
@@ -1054,9 +1082,6 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const catalogProjections = await rpcClient.catalog.search({
         channelSlug: activeChannel.slug,
       });
-      const productSlug = url.pathname.startsWith("/products/")
-        ? decodeURIComponent(url.pathname.slice("/products/".length).replace(/\/+$/, ""))
-        : undefined;
       if (productSlug && !catalogProjections.some((p) => p.productSlug === productSlug)) {
         return new Response("Product not found", {
           status: 404,
@@ -1174,6 +1199,9 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           "/rpc/orders.listEdits": { post: { summary: "List OMS pre-fulfillment order edit audit records" } },
           "/rpc/orders.fulfill": { post: { summary: "Dispatch order fulfillment Saga & deduct MSI allocated stock" } },
           "/rpc/orders.cancel": { post: { summary: "Cancel unfulfilled order Saga, release stock & refund payment" } },
+          "/rpc/rma.listRequests": { post: { summary: "List customer self-service cancel/return RMA requests" } },
+          "/rpc/rma.decideRequest": { post: { summary: "Approve or reject a pending customer RMA request" } },
+          "/rpc/rma.executeRequest": { post: { summary: "Execute cancel or return refund Saga for an RMA request and mark REFUNDED" } },
           "/rpc/orders.analyticsBySku": { post: { summary: "Normalized order_lines SKU revenue & tax aggregation" } },
           "/rpc/inventory.listSlots": { post: { summary: "List MSI warehouse stock slots" } },
           "/rpc/inventory.adjustSlot": { post: { summary: "Create or adjust MSI warehouse slot on-hand stock" } },
@@ -1772,7 +1800,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           try {
             const decision = String(body["decision"] ?? "") as "APPROVED" | "REJECTED" | "REFUNDED";
             if (!["APPROVED", "REJECTED", "REFUNDED"].includes(decision)) {
-              return jsonResponse({ ok: false, error: "decision must be APPROVED, REJECTED, or REFUNDED" }, 400);
+              return jsonResponse({ ok: false, error: "decision must be APPROVED or REJECTED" }, 400);
             }
             const updated = await customerSelfService.decideRmaRequest({
               requestId: String(body["requestId"] ?? ""),
@@ -1784,6 +1812,148 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           } catch (err) {
             if (err instanceof CustomerSelfServiceError) {
               return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "rma.executeRequest": {
+          try {
+            const requestId = String(body["requestId"] ?? "").trim();
+            if (!requestId) {
+              return jsonResponse({ ok: false, error: "requestId is required" }, 400);
+            }
+            const resolvedBy = String(body["resolvedBy"] ?? "admin");
+            const resolutionNote =
+              typeof body["resolutionNote"] === "string" ? body["resolutionNote"] : undefined;
+            const conditionOverride =
+              body["conditionOverride"] === "RESELLABLE" ||
+              body["conditionOverride"] === "DAMAGED_QUARANTINE"
+                ? body["conditionOverride"]
+                : undefined;
+            const restockingFeeBps =
+              typeof body["restockingFeeBps"] === "number" &&
+              Number.isInteger(body["restockingFeeBps"]) &&
+              body["restockingFeeBps"] >= 0 &&
+              body["restockingFeeBps"] <= 10_000
+                ? body["restockingFeeBps"]
+                : undefined;
+            const refundShipping = body["refundShipping"] === true;
+
+            const rmaReq = await customerSelfService.getRmaRequest(requestId);
+            if (!rmaReq) {
+              return jsonResponse({ ok: false, error: `RMA request '${requestId}' not found` }, 404);
+            }
+            if (rmaReq.status === "REJECTED") {
+              return jsonResponse(
+                { ok: false, error: `Cannot execute rejected RMA request '${requestId}'` },
+                409
+              );
+            }
+            if (rmaReq.status === "REFUNDED") {
+              return jsonResponse({
+                ok: true,
+                data: { request: rmaReq, alreadyExecuted: true, workflowStatus: "COMPLETED" },
+              });
+            }
+
+            if (rmaReq.requestType === "CANCEL") {
+              const cancelRes = await rpcClient.orders.cancel({
+                idempotencyKey: `rmareq-cancel-${rmaReq.requestId}`,
+                input: {
+                  orderId: rmaReq.orderId,
+                  reason: resolutionNote ?? rmaReq.reason,
+                  cancelledBy: resolvedBy,
+                },
+              });
+              if (cancelRes.status !== "COMPLETED" || !cancelRes.output) {
+                return jsonResponse(
+                  {
+                    ok: false,
+                    error: cancelRes.error ?? `Cancel workflow finished with status '${cancelRes.status}'`,
+                  },
+                  409
+                );
+              }
+              const completed = await customerSelfService.completeRmaRequestAfterWorkflow({
+                requestId: rmaReq.requestId,
+                resolvedBy,
+                resolutionNote:
+                  resolutionNote ??
+                  `Cancelled via Saga (${cancelRes.output.releasedStockUnits} stock units released)`,
+                workflowReferenceId: `cancel:${rmaReq.orderId}`,
+                allowedFromStatuses: ["REQUESTED", "APPROVED"],
+              });
+              return jsonResponse({
+                ok: true,
+                data: {
+                  request: completed,
+                  workflowStatus: cancelRes.status,
+                  cancelResult: cancelRes.output,
+                },
+              });
+            }
+
+            // RETURN request requires prior approval before executing financial refund Saga.
+            if (rmaReq.status !== "APPROVED") {
+              return jsonResponse(
+                {
+                  ok: false,
+                  error: `Return request '${requestId}' must be APPROVED before executing refund saga (current: '${rmaReq.status}')`,
+                },
+                409
+              );
+            }
+            const rmaId = `rma_${rmaReq.requestId}`;
+            const rmaRes = await rpcClient.rma.processReturn({
+              idempotencyKey: `rmareq-return-${rmaReq.requestId}`,
+              input: {
+                rmaId,
+                orderId: rmaReq.orderId,
+                reason: resolutionNote ?? rmaReq.reason,
+                refundShipping,
+                linesToReturn: rmaReq.lines.map((line) => ({
+                  lineId: line.lineId,
+                  quantity: line.quantity,
+                  condition: conditionOverride ?? line.condition ?? "RESELLABLE",
+                  restockingFeeBps,
+                })),
+              },
+            });
+            if (rmaRes.status !== "COMPLETED" || !rmaRes.output) {
+              return jsonResponse(
+                {
+                  ok: false,
+                  error: rmaRes.error ?? `Return refund workflow finished with status '${rmaRes.status}'`,
+                },
+                409
+              );
+            }
+            const completed = await customerSelfService.completeRmaRequestAfterWorkflow({
+              requestId: rmaReq.requestId,
+              resolvedBy,
+              resolutionNote:
+                resolutionNote ??
+                `Refunded via RMA ${rmaId} (${rmaRes.output.calculation.totalRefundGrossAmount.toString()} minor units)`,
+              workflowReferenceId: rmaId,
+              allowedFromStatuses: ["APPROVED"],
+            });
+            return jsonResponse({
+              ok: true,
+              data: {
+                request: completed,
+                workflowStatus: rmaRes.status,
+                returnRecord: rmaRes.output,
+              },
+            });
+          } catch (err) {
+            if (err instanceof CustomerSelfServiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            if (err instanceof WorkflowConcurrentExecutionError) {
+              return jsonResponse(
+                { ok: false, code: "WORKFLOW_CONCURRENT_EXECUTION", error: err.message },
+                409
+              );
             }
             return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
           }

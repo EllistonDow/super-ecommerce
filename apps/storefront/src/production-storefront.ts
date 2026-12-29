@@ -1681,7 +1681,14 @@ export function renderProductionStorefrontHtml(
               return '<div class="row-between muted-note"><span class="mono-meta">' + escapeHtml(req.requestId) + " (" + escapeHtml(req.requestType) + ' / ' + escapeHtml(req.status) + ')</span><span>' + escapeHtml(req.reason) + "</span></div>";
             }).join("")
           : '<p class="muted-note">No open self-service requests for this order.</p>';
-        var firstLine = Array.isArray(pricing.lines) && pricing.lines[0] ? pricing.lines[0] : null;
+        var pricingLines = Array.isArray(pricing.lines) ? pricing.lines : [];
+        var lineOptionsHtml = pricingLines.map(function (line) {
+          var lid = line.lineId || line.variantId;
+          var qty = Math.max(1, Number(line.quantity || 1));
+          return '<option value="' + escapeHtml(lid) + '" data-max-qty="' + qty + '">' +
+            escapeHtml(line.variantId) + " (max " + qty + ")</option>";
+        }).join("");
+        var defaultMaxQty = pricingLines[0] ? Math.max(1, Number(pricingLines[0].quantity || 1)) : 1;
         bodyEl.innerHTML =
           '<div class="quote-box">' +
             '<div class="row-between"><span>Subtotal</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.subtotalNetAmount || "0", currency)) + "</span></div>" +
@@ -1696,12 +1703,14 @@ export function renderProductionStorefrontHtml(
           '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Warehouse Allocation Splits</h3>' + (shipmentsHtml || '<p class="muted-note">Pending allocation details.</p>') + "</div>" +
           '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Returns &amp; Refunds (RMA)</h3>' + returnsHtml + "</div>" +
           '<div><h3 class="panel-title" style="font-size:0.86rem; margin-bottom:6px;">Self-Service Requests</h3>' + requestsHtml +
-            '<form id="order-rma-request-form" class="stack-sm" style="margin-top:8px;" data-order-id="' + escapeHtml(orderId) + '" data-first-line-id="' + escapeHtml(firstLine ? (firstLine.lineId || firstLine.variantId) : "") + '">' +
+            '<form id="order-rma-request-form" class="stack-sm" style="margin-top:8px;" data-order-id="' + escapeHtml(orderId) + '">' +
               '<div class="two-col-form">' +
                 '<div><label class="field-label" for="rma-req-type">Request Type</label>' +
                   '<select id="rma-req-type" class="field-select"><option value="RETURN">Return Item</option><option value="CANCEL">Cancel Order</option></select></div>' +
                 '<div><label class="field-label" for="rma-req-qty">Quantity</label>' +
-                  '<input id="rma-req-qty" class="field-input" type="number" min="1" value="1" /></div>' +
+                  '<input id="rma-req-qty" class="field-input" type="number" min="1" max="' + defaultMaxQty + '" value="1" /></div>' +
+                '<div class="address-grid-span-2" id="rma-req-line-wrap"><label class="field-label" for="rma-req-line">Order Line</label>' +
+                  '<select id="rma-req-line" class="field-select">' + (lineOptionsHtml || '<option value="">No lines available</option>') + '</select></div>' +
               '</div>' +
               '<div><label class="field-label" for="rma-req-reason">Reason</label>' +
                 '<input id="rma-req-reason" class="field-input" type="text" placeholder="Describe reason for cancellation or return..." required /></div>' +
@@ -1710,22 +1719,47 @@ export function renderProductionStorefrontHtml(
             '</form>' +
           "</div>";
         var rmaForm = document.getElementById("order-rma-request-form");
+        var rmaTypeSelect = document.getElementById("rma-req-type");
+        var rmaLineSelect = document.getElementById("rma-req-line");
+        var rmaLineWrap = document.getElementById("rma-req-line-wrap");
+        var rmaQtyInput = document.getElementById("rma-req-qty");
+        function syncRmaLineBounds() {
+          var isReturn = !rmaTypeSelect || rmaTypeSelect.value === "RETURN";
+          if (rmaLineWrap) rmaLineWrap.classList.toggle("hidden", !isReturn);
+          if (rmaQtyInput) {
+            rmaQtyInput.disabled = !isReturn;
+            if (isReturn && rmaLineSelect && rmaLineSelect.options[rmaLineSelect.selectedIndex]) {
+              var maxQ = Number(rmaLineSelect.options[rmaLineSelect.selectedIndex].getAttribute("data-max-qty") || "1");
+              rmaQtyInput.max = String(maxQ);
+              if (Number(rmaQtyInput.value || "1") > maxQ) rmaQtyInput.value = String(maxQ);
+            }
+          }
+        }
+        if (rmaTypeSelect) rmaTypeSelect.addEventListener("change", syncRmaLineBounds);
+        if (rmaLineSelect) rmaLineSelect.addEventListener("change", syncRmaLineBounds);
+        syncRmaLineBounds();
         if (rmaForm) {
           rmaForm.addEventListener("submit", async function (e) {
             e.preventDefault();
             var reqStatus = document.getElementById("rma-req-status");
-            var reqType = document.getElementById("rma-req-type").value;
-            var qtyVal = Number(document.getElementById("rma-req-qty").value || "1");
+            var reqType = rmaTypeSelect ? rmaTypeSelect.value : "RETURN";
+            var qtyVal = Number(rmaQtyInput ? rmaQtyInput.value : "1");
             var reasonVal = document.getElementById("rma-req-reason").value.trim();
-            var lineIdVal = rmaForm.getAttribute("data-first-line-id") || "";
+            var lineIdVal = rmaLineSelect ? rmaLineSelect.value : "";
             try {
               var reqPayload = {
                 orderId: orderId,
                 requestType: reqType,
                 reason: reasonVal
               };
-              if (reqType === "RETURN" && lineIdVal) {
-                reqPayload.lines = [{ lineId: lineIdVal, quantity: Math.max(1, qtyVal), condition: "RESELLABLE" }];
+              if (reqType === "RETURN") {
+                if (!lineIdVal) throw new Error("Select a valid order line to return.");
+                var opt = rmaLineSelect.options[rmaLineSelect.selectedIndex];
+                var maxQty = opt ? Number(opt.getAttribute("data-max-qty") || "1") : 1;
+                if (!Number.isInteger(qtyVal) || qtyVal < 1 || qtyVal > maxQty) {
+                  throw new Error("Return quantity must be between 1 and " + maxQty + ".");
+                }
+                reqPayload.lines = [{ lineId: lineIdVal, quantity: qtyVal, condition: "RESELLABLE" }];
               }
               await rpcPost("/rpc/customers.requestRma", reqPayload, { useAuth: true });
               if (reqStatus) reqStatus.textContent = "Request submitted successfully.";

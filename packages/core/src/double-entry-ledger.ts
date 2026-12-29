@@ -372,6 +372,89 @@ export class PgDoubleEntryLedgerService {
     );
   }
 
+  /**
+   * Posts a balanced double-entry journal for an out-of-band external payment gateway
+   * refund (e.g., issued directly from the Stripe Dashboard and observed via `charge.refunded`).
+   * Debits `CUSTOMER_REFUND_CLEARING` and credits `CASH_GATEWAY_CLEARING`.
+   */
+  async recordExternalPaymentRefundJournal(
+    params: {
+      readonly eventId: string;
+      readonly orderId: string;
+      readonly channelSlug: string;
+      readonly currencyCode: string;
+      readonly refundAmount: MinorUnits;
+      readonly providerObjectId: string;
+    },
+    tx?: PgTxClient
+  ): Promise<LedgerJournalRecord | null> {
+    if (params.refundAmount <= 0n) return null;
+    return await this.recordJournalEntry(
+      {
+        idempotencyKey: `ledger:stripe_webhook_refund:${params.eventId}`,
+        referenceType: "RMA_REFUND",
+        referenceId: params.orderId,
+        channelSlug: params.channelSlug,
+        currencyCode: params.currencyCode,
+        memo: `External Stripe refund ${params.providerObjectId} for Order ${params.orderId}`,
+        postings: [
+          {
+            accountCode: "CUSTOMER_REFUND_CLEARING",
+            direction: "DEBIT",
+            amount: params.refundAmount,
+          },
+          {
+            accountCode: "CASH_GATEWAY_CLEARING",
+            direction: "CREDIT",
+            amount: params.refundAmount,
+          },
+        ],
+      },
+      tx
+    );
+  }
+
+  /**
+   * Posts a balanced double-entry reserve journal when a payment dispute/chargeback
+   * (`charge.dispute.created`) is opened against a captured order.
+   */
+  async recordPaymentDisputeJournal(
+    params: {
+      readonly eventId: string;
+      readonly orderId: string;
+      readonly channelSlug: string;
+      readonly currencyCode: string;
+      readonly disputeAmount: MinorUnits;
+      readonly providerObjectId: string;
+    },
+    tx?: PgTxClient
+  ): Promise<LedgerJournalRecord | null> {
+    if (params.disputeAmount <= 0n) return null;
+    return await this.recordJournalEntry(
+      {
+        idempotencyKey: `ledger:stripe_webhook_dispute:${params.eventId}`,
+        referenceType: "MANUAL_ADJUSTMENT",
+        referenceId: params.orderId,
+        channelSlug: params.channelSlug,
+        currencyCode: params.currencyCode,
+        memo: `Stripe dispute ${params.providerObjectId} for Order ${params.orderId}`,
+        postings: [
+          {
+            accountCode: "CUSTOMER_REFUND_CLEARING",
+            direction: "DEBIT",
+            amount: params.disputeAmount,
+          },
+          {
+            accountCode: "CASH_GATEWAY_CLEARING",
+            direction: "CREDIT",
+            amount: params.disputeAmount,
+          },
+        ],
+      },
+      tx
+    );
+  }
+
   async getJournalByIdempotencyKey(
     idempotencyKey: string,
     runner?: PgQueryable

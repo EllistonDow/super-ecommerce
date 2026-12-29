@@ -48,6 +48,16 @@ export interface RestockedShipmentSlice {
   readonly variantId: string;
   readonly quantityReturned: number;
   readonly condition: ReturnItemCondition;
+  /**
+   * True when the returned units were already physically dispatched/fulfilled via
+   * `deductAllocatedStock` (which already decremented both `quantityAllocated` and `quantityOnHand`).
+   * - Unfulfilled (`false`/omitted): `RESELLABLE` releases `quantityAllocated`; `DAMAGED_QUARANTINE`
+   *   releases `quantityAllocated` and writes off `quantityOnHand`.
+   * - Fulfilled (`true`): `RESELLABLE` increments `quantityOnHand` (`quantityAllocated` untouched);
+   *   `DAMAGED_QUARANTINE` leaves both `quantityAllocated` and `quantityOnHand` untouched so
+   *   already-dispatched damaged units do not double-deduct other sellable inventory.
+   */
+  readonly wasFulfilled?: boolean;
 }
 
 export type StockReservationStatus =
@@ -253,23 +263,31 @@ export class MsiInventoryService {
 
   /**
    * RMA Inventory Restock:
-   * - `RESELLABLE`: Decrements `quantityAllocated` while keeping `quantityOnHand` intact,
-   *   immediately returning the units back to the `Available` pool.
-   * - `DAMAGED_QUARANTINE`: Decrements both `quantityAllocated` and `quantityOnHand` so
-   *   defective returned units are written off to quarantine without inflating sellable stock.
+   * - Unfulfilled (`wasFulfilled` falsy):
+   *   - `RESELLABLE`: Decrements `quantityAllocated` while keeping `quantityOnHand` intact.
+   *   - `DAMAGED_QUARANTINE`: Decrements both `quantityAllocated` and `quantityOnHand`.
+   * - Fulfilled (`wasFulfilled === true`, stock already physically left via `deductAllocatedStock`):
+   *   - `RESELLABLE`: Increments `quantityOnHand` so returned physical goods re-enter sellable stock.
+   *   - `DAMAGED_QUARANTINE`: Leaves sellable `quantityOnHand` and `quantityAllocated` untouched
+   *     (already deducted at dispatch; written off to quarantine without double-deducting other stock).
    */
   restockReturnedItems(slices: readonly RestockedShipmentSlice[]): RestockedShipmentSlice[] {
     const applied: RestockedShipmentSlice[] = [];
     for (const slice of slices) {
       if (slice.quantityReturned <= 0) continue;
-      const onHandDelta = slice.condition === "DAMAGED_QUARANTINE" ? slice.quantityReturned : 0;
       const slot = this.slots.find(
         (s) => s.warehouseId === slice.warehouseId && s.variantId === slice.variantId
       );
       if (slot) {
-        slot.quantityAllocated = Math.max(0, slot.quantityAllocated - slice.quantityReturned);
-        if (onHandDelta > 0) {
-          slot.quantityOnHand = Math.max(0, slot.quantityOnHand - onHandDelta);
+        if (slice.wasFulfilled) {
+          if (slice.condition === "RESELLABLE") {
+            slot.quantityOnHand += slice.quantityReturned;
+          }
+        } else {
+          slot.quantityAllocated = Math.max(0, slot.quantityAllocated - slice.quantityReturned);
+          if (slice.condition === "DAMAGED_QUARANTINE") {
+            slot.quantityOnHand = Math.max(0, slot.quantityOnHand - slice.quantityReturned);
+          }
         }
       }
       applied.push({ ...slice });
@@ -278,19 +296,26 @@ export class MsiInventoryService {
   }
 
   /**
-   * LIFO compensation for `restockReturnedItems`: restores `quantityAllocated` (and `quantityOnHand`
-   * for quarantined items) if a downstream RMA refund step fails.
+   * LIFO compensation for `restockReturnedItems`: exact inverse for both fulfilled and unfulfilled
+   * slices if a downstream RMA refund step fails.
    */
   revertRmaRestock(slices: readonly RestockedShipmentSlice[]): void {
     for (const slice of slices) {
       if (slice.quantityReturned <= 0) continue;
-      const onHandDelta = slice.condition === "DAMAGED_QUARANTINE" ? slice.quantityReturned : 0;
       const slot = this.slots.find(
         (s) => s.warehouseId === slice.warehouseId && s.variantId === slice.variantId
       );
       if (slot) {
-        slot.quantityAllocated += slice.quantityReturned;
-        slot.quantityOnHand += onHandDelta;
+        if (slice.wasFulfilled) {
+          if (slice.condition === "RESELLABLE") {
+            slot.quantityOnHand = Math.max(0, slot.quantityOnHand - slice.quantityReturned);
+          }
+        } else {
+          slot.quantityAllocated += slice.quantityReturned;
+          if (slice.condition === "DAMAGED_QUARANTINE") {
+            slot.quantityOnHand += slice.quantityReturned;
+          }
+        }
       }
     }
   }
@@ -942,6 +967,21 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
 
     await this.runInTx(tx, async (q) => {
       for (const slice of valid) {
+        if (slice.wasFulfilled) {
+          if (slice.condition === "RESELLABLE") {
+            await q.query(
+              `UPDATE msi_stock_slots
+               SET quantity_on_hand = quantity_on_hand + $1,
+                   updated_at = $2::timestamptz
+               WHERE warehouse_id = $3 AND variant_id = $4`,
+              [slice.quantityReturned, nowIso, slice.warehouseId, slice.variantId]
+            );
+          }
+          // Fulfilled DAMAGED_QUARANTINE units already left sellable on_hand at dispatch;
+          // leave sellable slot counters untouched to prevent double deduction.
+          continue;
+        }
+
         const onHandDelta =
           slice.condition === "DAMAGED_QUARANTINE" ? slice.quantityReturned : 0;
         await q.query(
@@ -979,6 +1019,22 @@ export class PgMsiInventoryService implements MsiInventoryServiceLike {
 
     await this.runInTx(tx, async (q) => {
       for (const slice of valid) {
+        if (slice.wasFulfilled) {
+          if (slice.condition === "RESELLABLE") {
+            await q.query(
+              `UPDATE msi_stock_slots
+               SET quantity_on_hand = CASE
+                     WHEN quantity_on_hand - $1 < 0 THEN 0
+                     ELSE quantity_on_hand - $1
+                   END,
+                   updated_at = $2::timestamptz
+               WHERE warehouse_id = $3 AND variant_id = $4`,
+              [slice.quantityReturned, nowIso, slice.warehouseId, slice.variantId]
+            );
+          }
+          continue;
+        }
+
         const onHandDelta =
           slice.condition === "DAMAGED_QUARANTINE" ? slice.quantityReturned : 0;
         await q.query(

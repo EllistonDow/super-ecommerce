@@ -58,6 +58,14 @@ export interface DecideCustomerRmaRequestInput {
   readonly resolutionNote?: string;
 }
 
+export interface CompleteCustomerRmaRequestInput {
+  readonly requestId: string;
+  readonly resolvedBy: string;
+  readonly resolutionNote?: string;
+  readonly workflowReferenceId: string;
+  readonly allowedFromStatuses?: readonly CustomerRmaRequestStatus[];
+}
+
 export interface MediaAssetRecord {
   readonly assetId: string;
   readonly storageKey: string;
@@ -224,7 +232,9 @@ export class PgCustomerSelfService {
       const newHash = hashAdminPasswordScrypt(params.newPassword);
       await tx.query(
         `UPDATE customer_credentials
-         SET password_hash = $1, updated_at = $2::timestamptz
+         SET password_hash = $1,
+             session_version = session_version + 1,
+             updated_at = $2::timestamptz
          WHERE customer_id = $3`,
         [newHash, nowIso, record.customer_id]
       );
@@ -272,13 +282,59 @@ export class PgCustomerSelfService {
     const requestId = `rmareq_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
 
     return await this.pool.withTransaction(async (tx) => {
-      const orderRes = await tx.query<{ id: string; customer_id: string | null; channel_slug: string }>(
-        `SELECT id, customer_id, channel_slug FROM orders WHERE id = $1`,
+      const orderRes = await tx.query<{
+        id: string;
+        customer_id: string | null;
+        channel_slug: string;
+        fulfillment_status: string | null;
+      }>(
+        `SELECT id, customer_id, channel_slug, fulfillment_status FROM orders WHERE id = $1`,
         [orderId]
       );
       const order = orderRes.rows[0];
       if (!order || order.customer_id !== customerId) {
         throw new CustomerSelfServiceError(404, "Order not found");
+      }
+
+      const fulStatus = order.fulfillment_status ?? "UNFULFILLED";
+      if (input.requestType === "CANCEL" && (fulStatus === "FULFILLED" || fulStatus === "CANCELLED")) {
+        throw new CustomerSelfServiceError(
+          409,
+          `Cannot request cancellation for an order in fulfillment status '${fulStatus}'`
+        );
+      }
+      if (input.requestType === "RETURN" && fulStatus === "CANCELLED") {
+        throw new CustomerSelfServiceError(
+          409,
+          "Cannot request return for a cancelled order"
+        );
+      }
+
+      if (input.requestType === "RETURN") {
+        const orderLinesRes = await tx.query<{ line_id: string; quantity: string | number }>(
+          `SELECT line_id, quantity FROM order_lines WHERE order_id = $1`,
+          [orderId]
+        );
+        if (orderLinesRes.rows.length > 0) {
+          const lineQtyMap = new Map(
+            orderLinesRes.rows.map((r) => [String(r.line_id), Number(r.quantity)])
+          );
+          for (const line of lines) {
+            const maxQty = lineQtyMap.get(line.lineId);
+            if (maxQty === undefined) {
+              throw new CustomerSelfServiceError(
+                422,
+                `Order line '${line.lineId}' does not exist on order '${orderId}'`
+              );
+            }
+            if (line.quantity > maxQty) {
+              throw new CustomerSelfServiceError(
+                422,
+                `Return quantity ${line.quantity} exceeds purchased quantity ${maxQty} for line '${line.lineId}'`
+              );
+            }
+          }
+        }
       }
 
       const activeRes = await tx.query<{ request_id: string }>(
@@ -335,6 +391,15 @@ export class PgCustomerSelfService {
     return res.rows.map(mapRmaRow);
   }
 
+  async getRmaRequest(requestId: string): Promise<CustomerRmaRequestRecord | null> {
+    const res = await this.pool.query<Record<string, unknown>>(
+      `SELECT * FROM customer_rma_requests WHERE request_id = $1`,
+      [requestId]
+    );
+    const row = res.rows[0];
+    return row ? mapRmaRow(row) : null;
+  }
+
   async listAllRmaRequests(statusFilter?: CustomerRmaRequestStatus): Promise<CustomerRmaRequestRecord[]> {
     const res = statusFilter
       ? await this.pool.query<Record<string, unknown>>(
@@ -348,6 +413,12 @@ export class PgCustomerSelfService {
   }
 
   async decideRmaRequest(input: DecideCustomerRmaRequestInput): Promise<CustomerRmaRequestRecord> {
+    if (input.decision === "REFUNDED") {
+      throw new CustomerSelfServiceError(
+        409,
+        "Cannot mark RMA request REFUNDED directly without executing cancel/refund saga; use rma.executeRequest"
+      );
+    }
     const nowIso = new Date().toISOString();
     return await this.pool.withTransaction(async (tx) => {
       const existingRes = await tx.query<Record<string, unknown>>(
@@ -359,10 +430,9 @@ export class PgCustomerSelfService {
         throw new CustomerSelfServiceError(404, `RMA request '${input.requestId}' not found`);
       }
       const currentStatus = String(existing["status"]) as CustomerRmaRequestStatus;
-      const allowedFrom: Readonly<Record<DecideCustomerRmaRequestInput["decision"], readonly CustomerRmaRequestStatus[]>> = {
+      const allowedFrom: Readonly<Record<"APPROVED" | "REJECTED", readonly CustomerRmaRequestStatus[]>> = {
         APPROVED: ["REQUESTED"],
         REJECTED: ["REQUESTED"],
-        REFUNDED: ["APPROVED"],
       };
       if (!allowedFrom[input.decision].includes(currentStatus)) {
         throw new CustomerSelfServiceError(
@@ -403,6 +473,80 @@ export class PgCustomerSelfService {
         status: input.decision,
         resolved_by: input.resolvedBy,
         resolution_note: input.resolutionNote ?? null,
+        updated_at: nowIso,
+      });
+    });
+  }
+
+  /**
+   * Transitions a customer cancel/return request to `REFUNDED` strictly after the
+   * corresponding financial/inventory Saga (`orders.cancel` or `rma.processReturn`)
+   * has completed.
+   */
+  async completeRmaRequestAfterWorkflow(
+    input: CompleteCustomerRmaRequestInput
+  ): Promise<CustomerRmaRequestRecord> {
+    if (!input.workflowReferenceId.trim()) {
+      throw new CustomerSelfServiceError(400, "workflowReferenceId is required");
+    }
+    const nowIso = new Date().toISOString();
+    return await this.pool.withTransaction(async (tx) => {
+      const existingRes = await tx.query<Record<string, unknown>>(
+        `SELECT * FROM customer_rma_requests WHERE request_id = $1 FOR UPDATE`,
+        [input.requestId]
+      );
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        throw new CustomerSelfServiceError(404, `RMA request '${input.requestId}' not found`);
+      }
+      const currentStatus = String(existing["status"]) as CustomerRmaRequestStatus;
+      if (currentStatus === "REFUNDED") {
+        return mapRmaRow(existing);
+      }
+      const allowedFrom = input.allowedFromStatuses ?? ["APPROVED"];
+      if (!allowedFrom.includes(currentStatus)) {
+        throw new CustomerSelfServiceError(
+          409,
+          `Cannot complete RMA request from '${currentStatus}' to 'REFUNDED'`
+        );
+      }
+
+      const note =
+        input.resolutionNote?.trim() ||
+        `Completed via workflow '${input.workflowReferenceId}'`;
+
+      await tx.query(
+        `UPDATE customer_rma_requests
+         SET status = 'REFUNDED', resolved_by = $1, resolution_note = $2, updated_at = $3::timestamptz
+         WHERE request_id = $4`,
+        [input.resolvedBy, note, nowIso, input.requestId]
+      );
+
+      if (this.outbox) {
+        await this.outbox.enqueue(
+          {
+            eventType: "rma.refunded",
+            aggregateType: "Order",
+            aggregateId: String(existing["order_id"]),
+            channelSlug: "global",
+            payload: {
+              requestId: input.requestId,
+              orderId: String(existing["order_id"]),
+              customerId: String(existing["customer_id"]),
+              workflowReferenceId: input.workflowReferenceId,
+              resolvedBy: input.resolvedBy,
+              resolutionNote: note,
+            },
+          },
+          tx
+        );
+      }
+
+      return mapRmaRow({
+        ...existing,
+        status: "REFUNDED",
+        resolved_by: input.resolvedBy,
+        resolution_note: note,
         updated_at: nowIso,
       });
     });

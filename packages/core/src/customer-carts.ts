@@ -49,6 +49,7 @@ export interface CustomerSessionClaims {
   readonly fullName: string;
   readonly iat: number;
   readonly exp: number;
+  readonly ver?: number;
 }
 
 export interface CustomerAddressRecord {
@@ -152,7 +153,8 @@ export class PgCustomerAuthAndCartService {
 
   issueCustomerSessionToken(
     customer: Pick<CustomerRecord, "customerId" | "email" | "fullName">,
-    nowUnixSec = Math.floor(Date.now() / 1000)
+    nowUnixSec = Math.floor(Date.now() / 1000),
+    sessionVersion = 1
   ): string {
     const claims: CustomerSessionClaims = {
       sub: customer.customerId,
@@ -160,6 +162,7 @@ export class PgCustomerAuthAndCartService {
       fullName: customer.fullName,
       iat: nowUnixSec,
       exp: nowUnixSec + this.sessionTtlSeconds,
+      ver: sessionVersion,
     };
     const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
     const sigHex = createHmac("sha256", this.signingSecret)
@@ -239,7 +242,11 @@ export class PgCustomerAuthAndCartService {
         [customer.customerId, email, passwordHash, nowIso]
       );
 
-      const sessionToken = this.issueCustomerSessionToken(customer);
+      const sessionToken = this.issueCustomerSessionToken(
+        customer,
+        Math.floor(Date.now() / 1000),
+        1
+      );
       let mergedCart: HydratedCartRecord | undefined;
       if (params.guestCartId) {
         mergedCart = await this.mergeGuestCartIntoCustomerCart(
@@ -253,6 +260,29 @@ export class PgCustomerAuthAndCartService {
 
       return { customer, sessionToken, mergedCart };
     });
+  }
+
+  async isCustomerSessionActive(
+    customerId: string,
+    tokenVersion?: number
+  ): Promise<boolean> {
+    const res = await this.pool.query<{
+      is_active: string | boolean;
+      session_version: string | number;
+    }>(
+      `SELECT is_active, session_version
+       FROM customer_credentials
+       WHERE customer_id = $1`,
+      [customerId]
+    );
+    const row = res.rows[0];
+    if (!row) return false;
+    const isActive =
+      row.is_active === true || row.is_active === "true" || row.is_active === "t";
+    if (!isActive) return false;
+    const currentVersion = Number(row.session_version ?? 1);
+    const claimVersion = tokenVersion ?? 1;
+    return currentVersion === claimVersion;
   }
 
   async authenticateCustomer(params: {
@@ -271,8 +301,9 @@ export class PgCustomerAuthAndCartService {
         customer_id: string;
         password_hash: string;
         is_active: string | boolean;
+        session_version: string | number;
       }>(
-        `SELECT customer_id, password_hash, is_active
+        `SELECT customer_id, password_hash, is_active, session_version
          FROM customer_credentials
          WHERE email = $1`,
         [email]
@@ -302,7 +333,11 @@ export class PgCustomerAuthAndCartService {
         return { ok: false };
       }
 
-      const sessionToken = this.issueCustomerSessionToken(customer);
+      const sessionToken = this.issueCustomerSessionToken(
+        customer,
+        Math.floor(Date.now() / 1000),
+        Number(row.session_version ?? 1)
+      );
       let mergedCart: HydratedCartRecord | undefined;
       if (params.guestCartId) {
         mergedCart = await this.mergeGuestCartIntoCustomerCart(

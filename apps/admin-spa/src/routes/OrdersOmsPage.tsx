@@ -18,6 +18,7 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const queryClient = useQueryClient();
   const ordersCaptionId = useId();
   const editsCaptionId = useId();
+  const rmaQueueCaptionId = useId();
   const [searchText, setSearchText] = useState("");
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -34,6 +35,7 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const [carrier, setCarrier] = useState("DHL Express");
   const [trackingNumber, setTrackingNumber] = useState("TRK-2026-0001");
   const [cancelReason, setCancelReason] = useState("Customer requested cancellation before dispatch");
+  const [rmaReturnCondition, setRmaReturnCondition] = useState<"RESELLABLE" | "DAMAGED_QUARANTINE">("RESELLABLE");
 
   const ordersQuery = useQuery({
     queryKey: ["orders", "list", searchText, cursor],
@@ -56,6 +58,49 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     queryFn: () => rpc.orders.listEdits(),
   });
 
+  const rmaRequestsQuery = useQuery({
+    queryKey: ["rma", "requests"],
+    queryFn: () => rpc.rma.listRequests(),
+  });
+
+  const decideRmaMutation = useMutation({
+    mutationFn: (params: {
+      requestId: string;
+      decision: "APPROVED" | "REJECTED";
+    }) => rpc.rma.decideRequest(params),
+    onSuccess: (res) => {
+      setMutationBanner(`RMA Request ${res.requestId} transitioned to ${res.status}`);
+      void queryClient.invalidateQueries({ queryKey: ["rma", "requests"] });
+    },
+    onError: (err) => {
+      setMutationBanner(
+        `RMA review failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    },
+  });
+
+  const executeRmaMutation = useMutation({
+    mutationFn: (params: {
+      requestId: string;
+      conditionOverride?: "RESELLABLE" | "DAMAGED_QUARANTINE";
+    }) => rpc.rma.executeRequest(params),
+    onSuccess: (res) => {
+      setMutationBanner(
+        `RMA Request ${res.request.requestId} executed via Saga (${res.workflowStatus} -> ${res.request.status})`
+      );
+      void queryClient.invalidateQueries({ queryKey: ["rma", "requests"] });
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+      void queryClient.invalidateQueries({ queryKey: ["inventory"] });
+      void queryClient.invalidateQueries({ queryKey: ["ledger"] });
+      void queryClient.invalidateQueries({ queryKey: ["outbox"] });
+    },
+    onError: (err) => {
+      setMutationBanner(
+        `RMA Saga execution failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    },
+  });
+
   const editMutation = useMutation({
     mutationFn: async (params: {
       orderId: string;
@@ -71,7 +116,7 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         input: {
           editId,
           orderId: params.orderId,
-          editedBy: "admin-spa@kronos.io",
+          editedBy: "admin-spa",
           reason: params.reason,
           paymentTokenForIncrementalCapture: "pm_card_visa_incremental",
           lineMutations: [
@@ -426,6 +471,149 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                       </td>
                     )
                   )}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      <div
+        style={{ marginTop: "1.5rem" }}
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={rmaQueueCaptionId}
+      >
+        <table className="data-table">
+          <caption id={rmaQueueCaptionId}>Self-Service Cancel &amp; RMA Request Queue</caption>
+          <thead>
+            <tr>
+              <th scope="col">Request ID</th>
+              <th scope="col">Order</th>
+              <th scope="col">Type / Status</th>
+              <th scope="col">Reason</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(rmaRequestsQuery.data ?? []).length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NONE
+                </th>
+                <td colSpan={4}>No customer self-service RMA requests pending.</td>
+              </tr>
+            ) : (
+              (rmaRequestsQuery.data ?? []).map((req) => (
+                <tr key={req.requestId}>
+                  <th scope="row" className="mono">
+                    {req.requestId}
+                  </th>
+                  <td className="mono">{req.orderId}</td>
+                  <td>
+                    <span className="pill">
+                      {req.requestType} / {req.status}
+                    </span>
+                  </td>
+                  <td>{req.reason}</td>
+                  <td>
+                    <div className="btn-row">
+                      {req.status === "REQUESTED" && req.requestType === "CANCEL" ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={executeRmaMutation.isPending || decideRmaMutation.isPending}
+                            onClick={() =>
+                              executeRmaMutation.mutate({ requestId: req.requestId })
+                            }
+                          >
+                            Approve &amp; Cancel Order
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={executeRmaMutation.isPending || decideRmaMutation.isPending}
+                            onClick={() =>
+                              decideRmaMutation.mutate({
+                                requestId: req.requestId,
+                                decision: "REJECTED",
+                              })
+                            }
+                          >
+                            Reject
+                          </button>
+                        </>
+                      ) : req.status === "REQUESTED" ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={decideRmaMutation.isPending}
+                            onClick={() =>
+                              decideRmaMutation.mutate({
+                                requestId: req.requestId,
+                                decision: "APPROVED",
+                              })
+                            }
+                          >
+                            Approve Return
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={decideRmaMutation.isPending}
+                            onClick={() =>
+                              decideRmaMutation.mutate({
+                                requestId: req.requestId,
+                                decision: "REJECTED",
+                              })
+                            }
+                          >
+                            Reject
+                          </button>
+                        </>
+                      ) : req.status === "APPROVED" ? (
+                        <>
+                          {req.requestType === "RETURN" ? (
+                            <select
+                              aria-label="Return item condition"
+                              className="input"
+                              style={{ maxInlineSize: "11rem" }}
+                              value={rmaReturnCondition}
+                              onChange={(e) =>
+                                setRmaReturnCondition(
+                                  e.target.value as "RESELLABLE" | "DAMAGED_QUARANTINE"
+                                )
+                              }
+                            >
+                              <option value="RESELLABLE">Resellable (Restock)</option>
+                              <option value="DAMAGED_QUARANTINE">Damaged (Quarantine)</option>
+                            </select>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={executeRmaMutation.isPending}
+                            onClick={() =>
+                              executeRmaMutation.mutate({
+                                requestId: req.requestId,
+                                conditionOverride:
+                                  req.requestType === "RETURN" ? rmaReturnCondition : undefined,
+                              })
+                            }
+                          >
+                            {req.requestType === "CANCEL"
+                              ? "Execute Cancel Saga"
+                              : "Execute Refund Saga"}
+                          </button>
+                        </>
+                      ) : (
+                        <span className="mono">{req.resolvedBy ?? "closed"}</span>
+                      )}
+                    </div>
+                  </td>
                 </tr>
               ))
             )}

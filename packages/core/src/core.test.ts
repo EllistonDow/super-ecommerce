@@ -2890,4 +2890,189 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
       await pg.close();
     }
   });
+
+  it("conserves physical on-hand stock across fulfilled-order RESELLABLE and DAMAGED_QUARANTINE returns plus LIFO compensation", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const wfStore = new PgWorkflowStateStore(pg);
+      const inv = new PgMsiInventoryService(pg);
+      const outbox = new PgTransactionalOutboxService(pg);
+      const ordersRepo = new PgOrdersRepository(pg);
+      const subledger = new PgDoubleEntryLedgerService(pg);
+
+      await inv.upsertExternalSlots([
+        {
+          warehouseId: "WH-FULFILL",
+          priorityRank: 1,
+          linkedToChannel: true,
+          supportsShippingZone: true,
+          variantId: "SKU-FUL-RMA",
+          quantityOnHand: 10,
+          quantityReserved: 0,
+          quantityAllocated: 0,
+        },
+      ]);
+
+      const paymentGateway: PaymentGatewayStrategy = {
+        async capture(p) {
+          return { transactionId: `tx_${p.checkoutId}`, capturedAmount: p.amount };
+        },
+        async voidOrRefund() {},
+      };
+
+      const checkoutWf = buildCompleteCheckoutWorkflow({
+        inventoryService: inv,
+        paymentGateway,
+        outboxService: outbox,
+        pgPool: pg,
+      });
+      const fulfillWf = buildFulfillmentDispatchWorkflow({
+        inventoryService: inv,
+        outboxService: outbox,
+        ordersRepository: ordersRepo,
+        pgPool: pg,
+      });
+      const rmaWf = buildProcessReturnRefundWorkflow({
+        inventoryService: inv,
+        paymentGateway,
+        outboxService: outbox,
+        pgPool: pg,
+      });
+      const cancelWf = buildCancelOrderWorkflow({
+        inventoryService: inv,
+        paymentGateway,
+        outboxService: outbox,
+        ordersRepository: ordersRepo,
+        pgPool: pg,
+      });
+
+      // 1. Checkout 3 units: onHand 10 -> 10, allocated 0 -> 3 (available = 7)
+      const chk = await checkoutWf.execute(
+        {
+          checkoutId: "chk-ful-rma-1",
+          channelSlug: "us-retail",
+          stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+          allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+          paymentToken: "tok_ok",
+          cart: {
+            currencyCode: "USD",
+            taxMode: "TAX_EXCLUSIVE",
+            shippingBaseAmount: 0n,
+            shippingTaxRateBps: 0,
+            lines: [
+              {
+                lineId: "L-1",
+                variantId: "SKU-FUL-RMA",
+                quantity: 3,
+                baseUnitPrice: 1_000n,
+                taxRateBps: 0,
+              },
+            ],
+          },
+        },
+        { idempotencyKey: "idem-ful-rma-chk", store: wfStore }
+      );
+      assert.equal(chk.status, "COMPLETED");
+      const orderId = chk.output!.orderId;
+      let slot = await inv.getSlot("WH-FULFILL", "SKU-FUL-RMA");
+      assert.equal(slot?.quantityOnHand, 10);
+      assert.equal(slot?.quantityAllocated, 3);
+
+      // 2. Dispatch fulfillment: onHand 10 -> 7, allocated 3 -> 0 (available = 7)
+      const ful = await fulfillWf.execute(
+        { orderId, carrier: "DHL", trackingNumber: "TRK-FUL-1" },
+        { idempotencyKey: "idem-ful-rma-dispatch", store: wfStore }
+      );
+      assert.equal(ful.status, "COMPLETED");
+      slot = await inv.getSlot("WH-FULFILL", "SKU-FUL-RMA");
+      assert.equal(slot?.quantityOnHand, 7);
+      assert.equal(slot?.quantityAllocated, 0);
+
+      // 3. Wave 1: Customer returns 2 fulfilled units as RESELLABLE -> onHand MUST increase 7 -> 9!
+      const wave1 = await rmaWf.execute(
+        {
+          rmaId: "rma-ful-wave1",
+          orderId,
+          linesToReturn: [{ lineId: "L-1", quantity: 2, condition: "RESELLABLE" }],
+        },
+        { idempotencyKey: "idem-ful-rma-w1", store: wfStore }
+      );
+      assert.equal(wave1.status, "COMPLETED");
+      assert.equal(wave1.output?.restockedSlices[0]?.wasFulfilled, true);
+      slot = await inv.getSlot("WH-FULFILL", "SKU-FUL-RMA");
+      assert.equal(slot?.quantityOnHand, 9);
+      assert.equal(slot?.quantityAllocated, 0);
+
+      // 4. Wave 2 (Fault): Simulate Stripe refund failure on final unit -> LIFO revert must restore onHand 10 -> 9!
+      const wave2Fault = await rmaWf.execute(
+        {
+          rmaId: "rma-ful-wave2-fault",
+          orderId,
+          linesToReturn: [{ lineId: "L-1", quantity: 1, condition: "RESELLABLE" }],
+          simulateGatewayRefundFault: true,
+        },
+        { idempotencyKey: "idem-ful-rma-w2-fault", store: wfStore }
+      );
+      assert.equal(wave2Fault.status, "COMPENSATED");
+      slot = await inv.getSlot("WH-FULFILL", "SKU-FUL-RMA");
+      assert.equal(slot?.quantityOnHand, 9);
+      assert.equal(slot?.quantityAllocated, 0);
+
+      // 5. Wave 3: Customer returns final 1 fulfilled unit as DAMAGED_QUARANTINE -> onHand MUST remain 9 (no double deduction!)
+      const wave3 = await rmaWf.execute(
+        {
+          rmaId: "rma-ful-wave3-damaged",
+          orderId,
+          linesToReturn: [{ lineId: "L-1", quantity: 1, condition: "DAMAGED_QUARANTINE" }],
+        },
+        { idempotencyKey: "idem-ful-rma-w3", store: wfStore }
+      );
+      assert.equal(wave3.status, "COMPLETED");
+      assert.equal(wave3.output?.restockedSlices[0]?.wasFulfilled, true);
+      slot = await inv.getSlot("WH-FULFILL", "SKU-FUL-RMA");
+      assert.equal(slot?.quantityOnHand, 9);
+      assert.equal(slot?.quantityAllocated, 0);
+
+      const tb = await subledger.getTrialBalance("USD");
+      assert.equal(tb.isBalanced, true);
+      assert.equal(tb.grandTotalDebits, tb.grandTotalCredits);
+
+      // 6. Verify RMA is rejected on an already CANCELLED order
+      const chk2 = await checkoutWf.execute(
+        {
+          checkoutId: "chk-cancelled-no-rma",
+          channelSlug: "us-retail",
+          stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+          allocationStrategy: "MINIMIZE_SPLIT_THEN_HIGH_STOCK",
+          paymentToken: "tok_ok",
+          cart: {
+            currencyCode: "USD",
+            taxMode: "TAX_EXCLUSIVE",
+            shippingBaseAmount: 0n,
+            shippingTaxRateBps: 0,
+            lines: [{ lineId: "L-1", variantId: "SKU-FUL-RMA", quantity: 1, baseUnitPrice: 1_000n, taxRateBps: 0 }],
+          },
+        },
+        { idempotencyKey: "idem-chk-cancel-rma", store: wfStore }
+      );
+      assert.equal(chk2.status, "COMPLETED");
+      const cancelled = await cancelWf.execute(
+        { orderId: chk2.output!.orderId, reason: "Buyer changed mind" },
+        { idempotencyKey: "idem-cancel-rma-guard", store: wfStore }
+      );
+      assert.equal(cancelled.status, "COMPLETED");
+      const rmaOnCancelled = await rmaWf.execute(
+        {
+          rmaId: "rma-on-cancelled",
+          orderId: chk2.output!.orderId,
+          linesToReturn: [{ lineId: "L-1", quantity: 1, condition: "RESELLABLE" }],
+        },
+        { idempotencyKey: "idem-rma-on-cancelled", store: wfStore }
+      );
+      assert.notEqual(rmaOnCancelled.status, "COMPLETED");
+    } finally {
+      await pg.close();
+    }
+  });
 });

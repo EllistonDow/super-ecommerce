@@ -99,13 +99,16 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
       let order = deps.orderStore?.get(input.orderId);
       let priorReturns: OrderReturnRecord[] = [];
 
+      let fulfilledQtyBySliceKey = new Map<string, number>();
+
       if (deps.pgPool) {
         const orderRes = await deps.pgPool.query<{
           id: string;
           payment_status: OrderRecord["paymentStatus"];
+          fulfillment_status: OrderRecord["fulfillmentStatus"] | null;
           payload_json: string | null;
         }>(
-          `SELECT id, payment_status, payload_json
+          `SELECT id, payment_status, fulfillment_status, payload_json
            FROM orders
            WHERE id = $1`,
           [input.orderId]
@@ -116,6 +119,8 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
           order = {
             ...parsedOrder,
             paymentStatus: row.payment_status ?? parsedOrder.paymentStatus,
+            fulfillmentStatus:
+              row.fulfillment_status ?? parsedOrder.fulfillmentStatus ?? "UNFULFILLED",
           };
         }
 
@@ -129,6 +134,35 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
         priorReturns = rmaRes.rows.map((r) =>
           deserializeWithBigInt<OrderReturnRecord>(r.payload_json)
         );
+
+        const activeFulfillmentsRes = await deps.pgPool.query<{ fulfillment_id: string }>(
+          `SELECT fulfillment_id
+           FROM order_fulfillments
+           WHERE order_id = $1 AND status = 'FULFILLED'`,
+          [input.orderId]
+        );
+        if (activeFulfillmentsRes.rows.length > 0) {
+          const activeIds = new Set(activeFulfillmentsRes.rows.map((r) => r.fulfillment_id));
+          const fulLinesRes = await deps.pgPool.query<{
+            fulfillment_id: string;
+            warehouse_id: string;
+            line_id: string;
+            quantity: string | number;
+          }>(
+            `SELECT fulfillment_id, warehouse_id, line_id, quantity
+             FROM order_fulfillment_lines
+             WHERE order_id = $1`,
+            [input.orderId]
+          );
+          for (const fl of fulLinesRes.rows) {
+            if (!activeIds.has(fl.fulfillment_id)) continue;
+            const key = `${fl.warehouse_id}::${fl.line_id}`;
+            fulfilledQtyBySliceKey.set(
+              key,
+              (fulfilledQtyBySliceKey.get(key) ?? 0) + Number(fl.quantity)
+            );
+          }
+        }
       } else {
         priorReturns = [...(deps.rmaStore?.values() ?? [])].filter(
           (r) => r.orderId === input.orderId
@@ -137,6 +171,12 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
 
       if (!order) {
         throw new Error(`Order '${input.orderId}' not found for RMA '${input.rmaId}'`);
+      }
+
+      if (order.fulfillmentStatus === "CANCELLED") {
+        throw new Error(
+          `RMA '${input.rmaId}' rejected: order '${input.orderId}' is already cancelled`
+        );
       }
 
       // Accumulate prior returned quantities & consumed ceilings per line
@@ -228,15 +268,25 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
         );
       }
 
-      // Map accepted return quantities back onto the order's warehouse shipment slices
-      const priorRestockedBySliceKey = new Map<string, number>();
+      // Map accepted return quantities back onto the order's warehouse shipment slices,
+      // tracking fulfilled vs unfulfilled quantities separately so physical returns of
+      // shipped goods increment `quantity_on_hand` while unshipped returns release `quantity_allocated`.
+      const priorReturnedFulfilledBySliceKey = new Map<string, number>();
+      const priorReturnedUnfulfilledBySliceKey = new Map<string, number>();
       for (const prev of priorReturns) {
         for (const s of prev.restockedSlices) {
           const key = `${s.warehouseId}::${s.lineId}`;
-          priorRestockedBySliceKey.set(
-            key,
-            (priorRestockedBySliceKey.get(key) ?? 0) + s.quantityReturned
-          );
+          if (s.wasFulfilled) {
+            priorReturnedFulfilledBySliceKey.set(
+              key,
+              (priorReturnedFulfilledBySliceKey.get(key) ?? 0) + s.quantityReturned
+            );
+          } else {
+            priorReturnedUnfulfilledBySliceKey.set(
+              key,
+              (priorReturnedUnfulfilledBySliceKey.get(key) ?? 0) + s.quantityReturned
+            );
+          }
         }
       }
 
@@ -253,21 +303,57 @@ export function buildProcessReturnRefundWorkflow(deps: RmaWorkflowDeps) {
         for (const ship of matchingShipments) {
           if (remainingToAssign <= 0) break;
           const key = `${ship.warehouseId}::${ship.lineId}`;
-          const alreadyRestockedFromSlice = priorRestockedBySliceKey.get(key) ?? 0;
-          const sliceReturnable = Math.max(
+          const recordedFulfilled = fulfilledQtyBySliceKey.get(key);
+          const sliceFulfilledTotal =
+            recordedFulfilled !== undefined
+              ? Math.min(ship.quantityAllocated, recordedFulfilled)
+              : order.fulfillmentStatus === "FULFILLED"
+                ? ship.quantityAllocated
+                : 0;
+          const sliceUnfulfilledTotal = Math.max(0, ship.quantityAllocated - sliceFulfilledTotal);
+
+          const remFulfilled = Math.max(
             0,
-            ship.quantityAllocated - alreadyRestockedFromSlice
+            sliceFulfilledTotal - (priorReturnedFulfilledBySliceKey.get(key) ?? 0)
           );
-          const take = Math.min(remainingToAssign, sliceReturnable);
-          if (take > 0) {
+          const remUnfulfilled = Math.max(
+            0,
+            sliceUnfulfilledTotal - (priorReturnedUnfulfilledBySliceKey.get(key) ?? 0)
+          );
+
+          // Apply returns to physically fulfilled units first, then any unfulfilled allocation.
+          const takeFulfilled = Math.min(remainingToAssign, remFulfilled);
+          if (takeFulfilled > 0) {
             restockPlan.push({
               warehouseId: ship.warehouseId,
               lineId: ship.lineId,
               variantId: ship.variantId,
-              quantityReturned: take,
+              quantityReturned: takeFulfilled,
               condition,
+              wasFulfilled: true,
             });
-            remainingToAssign -= take;
+            priorReturnedFulfilledBySliceKey.set(
+              key,
+              (priorReturnedFulfilledBySliceKey.get(key) ?? 0) + takeFulfilled
+            );
+            remainingToAssign -= takeFulfilled;
+          }
+
+          const takeUnfulfilled = Math.min(remainingToAssign, remUnfulfilled);
+          if (takeUnfulfilled > 0) {
+            restockPlan.push({
+              warehouseId: ship.warehouseId,
+              lineId: ship.lineId,
+              variantId: ship.variantId,
+              quantityReturned: takeUnfulfilled,
+              condition,
+              wasFulfilled: false,
+            });
+            priorReturnedUnfulfilledBySliceKey.set(
+              key,
+              (priorReturnedUnfulfilledBySliceKey.get(key) ?? 0) + takeUnfulfilled
+            );
+            remainingToAssign -= takeUnfulfilled;
           }
         }
       }

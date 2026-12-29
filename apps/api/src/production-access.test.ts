@@ -383,11 +383,27 @@ it("reconciles only the bound payment and preserves order status on later stale 
     });
     assert.equal((await gateway.fetch(refund.clone())).status, 200);
     assert.equal((await gateway.ordersRepo.getOrder(orderId))?.order.paymentStatus, "PARTIALLY_REFUNDED");
+    assert.equal((await gateway.paymentIntentService.getPaymentIntent(quote.paymentIntentId))?.amountRefunded, 400n);
     const replay = await gateway.fetch(refund);
     assert.equal(replay.status, 200);
     assert.equal((await replay.json() as { data: { duplicate: boolean } }).data.duplicate, true);
+
+    // Second incremental partial refund (400 -> 900 cumulative, +500 delta) must still post ledger delta!
+    const refund2 = stripeEvent("evt_bound_refund_2", "charge.refunded", {
+      ...refundObject, amount_refunded: 900, payment_intent: quote.paymentIntentId,
+    });
+    assert.equal((await gateway.fetch(refund2)).status, 200);
+    assert.equal((await gateway.ordersRepo.getOrder(orderId))?.order.paymentStatus, "PARTIALLY_REFUNDED");
+    assert.equal((await gateway.paymentIntentService.getPaymentIntent(quote.paymentIntentId))?.amountRefunded, 900n);
+
+    // Duplicate cumulative refund event with 0 delta must not post duplicate ledger entries
+    const refundNoDelta = stripeEvent("evt_bound_refund_nodelta", "charge.refunded", {
+      ...refundObject, amount_refunded: 900, payment_intent: quote.paymentIntentId,
+    });
+    assert.equal((await gateway.fetch(refundNoDelta)).status, 200);
+
     const dispute = await gateway.fetch(stripeEvent("evt_bound_dispute", "charge.dispute.created", {
-      id: "dp_fixture", payment_intent: quote.paymentIntentId, amount: 2900, currency: "usd",
+      id: "dp_fixture", payment_intent: quote.paymentIntentId, amount: 2400, currency: "usd",
     }));
     assert.equal(dispute.status, 200);
     const lateSuccess = await gateway.fetch(stripeEvent("evt_late_success", "payment_intent.succeeded", {
@@ -398,8 +414,19 @@ it("reconciles only the bound payment and preserves order status on later stale 
     assert.equal(order?.paymentStatus, "DISPUTED");
     assert.equal(order?.paymentTransactionId, quote.paymentIntentId);
     const events = await gateway.rpcClient.outbox.listPending();
-    assert.equal(events.filter((event) => event.eventType === "payment.refunded").length, 1);
+    assert.equal(events.filter((event) => event.eventType === "payment.refunded").length, 2);
     assert.equal(events.filter((event) => event.eventType === "payment.disputed").length, 1);
+
+    // Verify double-entry subledger reconciled both partial refunds (400 + 500) and dispute (2400) cleanly!
+    const trialBalance = await gateway.subledger.getTrialBalance("USD");
+    assert.equal(trialBalance.isBalanced, true);
+    assert.equal(trialBalance.grandTotalDebits, trialBalance.grandTotalCredits);
+    const cashAccount = trialBalance.accounts.find((a) => a.accountCode === "CASH_GATEWAY_CLEARING");
+    assert.equal(cashAccount?.debitTotal, 3300n);
+    assert.equal(cashAccount?.creditTotal, 3300n); // 400 + 500 external refunds + 2400 dispute
+    assert.equal(cashAccount?.netBalance, 0n);
+    const refundClearing = trialBalance.accounts.find((a) => a.accountCode === "CUSTOMER_REFUND_CLEARING");
+    assert.equal(refundClearing?.debitTotal, 3300n);
   } finally {
     await pg.close();
   }
@@ -1385,6 +1412,9 @@ it("handles password reset (anti-enumeration, single-use, outbox), self-service 
     const missingProductRes = await gateway.fetch(new Request("http://shop.test/products/no-such-item"));
     assert.equal(missingProductRes.status, 404);
 
+    const malformedSlugRes = await gateway.fetch(new Request("http://shop.test/products/%E0%A4%A"));
+    assert.equal(malformedSlugRes.status, 400);
+
     // 2. Register customer and test anti-enumeration password reset via Outbox
     const regRes = await gateway.fetch(post("/rpc/customers.register", {
       fullName: "Reset Test",
@@ -1434,11 +1464,25 @@ it("handles password reset (anti-enumeration, single-use, outbox), self-service 
       password: "InitialPassword1!",
     }));
     assert.equal(oldLogin.status, 401);
+
+    // Pre-reset session token must be immediately revoked after password reset
+    const revokedOldSession = await gateway.fetch(
+      post("/rpc/customers.me", {}, { authorization: `Bearer ${sessionToken}` })
+    );
+    assert.equal(revokedOldSession.status, 401);
+
     const newLogin = await gateway.fetch(post("/rpc/customers.login", {
       email: "reset@example.test",
       password: "NewStrongPassword2!",
     }));
     assert.equal(newLogin.status, 200);
+    const activeNewSessionToken = (
+      (await newLogin.json()) as { data: { sessionToken: string } }
+    ).data.sessionToken;
+    const activeMe = await gateway.fetch(
+      post("/rpc/customers.me", {}, { authorization: `Bearer ${activeNewSessionToken}` })
+    );
+    assert.equal(activeMe.status, 200);
 
     // 3. Self-service RMA request ownership & admin approval flow
     await pg.query(
@@ -1466,7 +1510,7 @@ it("handles password reset (anti-enumeration, single-use, outbox), self-service 
       requestType: "RETURN",
       reason: "Switch feel mismatch",
       lines: [{ lineId: "line_1", quantity: 1, condition: "RESELLABLE" }],
-    }, { authorization: `Bearer ${sessionToken}` }));
+    }, { authorization: `Bearer ${activeNewSessionToken}` }));
     assert.equal(createReqRes.status, 200);
     const rmaReq = ((await createReqRes.json()) as { data: { requestId: string; status: string } }).data;
     assert.equal(rmaReq.status, "REQUESTED");
@@ -1509,7 +1553,205 @@ it("handles password reset (anti-enumeration, single-use, outbox), self-service 
     }, { authorization: `Bearer ${adminToken}` }));
     assert.equal(invalidTransition.status, 409);
 
-    // 4. Media asset metadata registration in Core
+    // Direct status override to REFUNDED without executing saga must be blocked (409)
+    const directRefundOverride = await gateway.fetch(post("/rpc/rma.decideRequest", {
+      requestId: rmaReq.requestId,
+      decision: "REFUNDED",
+    }, { authorization: `Bearer ${adminToken}` }));
+    assert.equal(directRefundOverride.status, 409);
+
+    // Execute real Return Refund Saga via rma.executeRequest (hydrate ord_rma_1 with pricing/shipments + payment intent)
+    await gateway.inventoryService.upsertExternalSlots([
+      {
+        warehouseId: "WH-1",
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        variantId: "SKU-1",
+        quantityOnHand: 5,
+        quantityReserved: 0,
+        quantityAllocated: 1,
+      },
+    ]);
+    await gateway.paymentIntentService.createPaymentIntent({
+      idempotencyKey: "pi-self-service-1",
+      checkoutId: "chk_rma_1",
+      orderId: "ord_rma_1",
+      customerId: customer.customerId,
+      channelSlug: "us-retail",
+      currencyCode: "USD",
+      amount: 10_000n,
+      captureMethod: "automatic",
+      confirmImmediately: true,
+      paymentMethodToken: "pm_card_visa",
+    });
+    const piSelf = await gateway.paymentIntentService.getByIdempotencyKey("pi-self-service-1");
+    await gateway.ordersRepo.upsertOrder({
+      orderId: "ord_rma_1",
+      checkoutId: "chk_rma_1",
+      customerId: customer.customerId,
+      channelSlug: "us-retail",
+      currencyCode: "USD",
+      pricing: {
+        currencyCode: "USD",
+        taxMode: "TAX_EXCLUSIVE",
+        subtotalNetAmount: 10_000n,
+        subtotalGrossAmount: 10_000n,
+        shippingNetAmount: 0n,
+        shippingGrossAmount: 0n,
+        totalTaxAmount: 0n,
+        totalDiscountAmount: 0n,
+        totalNetAmount: 10_000n,
+        totalGrossAmount: 10_000n,
+        winningOrderDiscount: null,
+        lines: [{
+          lineId: "line_1",
+          variantId: "SKU-1",
+          quantity: 1,
+          isGift: false,
+          effectiveBaseUnitPrice: 10_000n,
+          undiscountedLineSubtotal: 10_000n,
+          lineLevelDiscountAmount: 0n,
+          subtotalAfterLineDiscount: 10_000n,
+          allocatedOrderDiscountAmount: 0n,
+          marginGuardClampedAmount: 0n,
+          discountAttributions: [],
+          totalNetAmount: 10_000n,
+          totalTaxAmount: 0n,
+          totalGrossAmount: 10_000n,
+        }],
+      },
+      shipments: [{ warehouseId: "WH-1", lineId: "line_1", variantId: "SKU-1", quantityAllocated: 1 }],
+      paymentStatus: "CAPTURED",
+      fulfillmentStatus: "UNFULFILLED",
+      paymentTransactionId: piSelf!.paymentIntentId,
+      paymentCapturedAmount: 10_000n,
+      createdAt: new Date().toISOString(),
+    });
+    const execReturnRes = await gateway.fetch(post("/rpc/rma.executeRequest", {
+      requestId: rmaReq.requestId,
+      conditionOverride: "RESELLABLE",
+      resolutionNote: "Warehouse inspected and refunded",
+    }, { authorization: `Bearer ${adminToken}` }));
+    assert.equal(execReturnRes.status, 200);
+    const execReturnData = ((await execReturnRes.json()) as {
+      data: {
+        request: { status: string; resolvedBy: string };
+        workflowStatus: string;
+        returnRecord: { rmaId: string; orderPaymentStatusAfter: string };
+      };
+    }).data;
+    assert.equal(execReturnData.workflowStatus, "COMPLETED");
+    assert.equal(execReturnData.request.status, "REFUNDED");
+    assert.equal(execReturnData.request.resolvedBy, adminLoginData.principal.userId);
+    assert.equal(execReturnData.returnRecord.orderPaymentStatusAfter, "REFUNDED");
+    assert.equal((await gateway.ordersRepo.getOrder("ord_rma_1"))?.order.paymentStatus, "REFUNDED");
+    assert.equal((await gateway.inventoryService.getSlot("WH-1", "SKU-1"))?.quantityAllocated, 0);
+    assert.equal((await gateway.paymentIntentService.getPaymentIntent(piSelf!.paymentIntentId))?.amountRefunded, 10_000n);
+    assert.equal((await gateway.subledger.getTrialBalance("USD")).isBalanced, true);
+
+    // Verify CANCEL self-service request executes real orders.cancel Saga + releases stock
+    await gateway.inventoryService.upsertExternalSlots([
+      {
+        warehouseId: "WH-1",
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        variantId: "SKU-CANCEL",
+        quantityOnHand: 4,
+        quantityReserved: 0,
+        quantityAllocated: 2,
+      },
+    ]);
+    await gateway.ordersRepo.upsertOrder({
+      orderId: "ord_self_cancel_1",
+      checkoutId: "chk_self_cancel_1",
+      customerId: customer.customerId,
+      channelSlug: "us-retail",
+      currencyCode: "USD",
+      pricing: {
+        currencyCode: "USD",
+        taxMode: "TAX_EXCLUSIVE",
+        subtotalNetAmount: 2000n,
+        subtotalGrossAmount: 2000n,
+        shippingNetAmount: 0n,
+        shippingGrossAmount: 0n,
+        totalTaxAmount: 0n,
+        totalDiscountAmount: 0n,
+        totalNetAmount: 2000n,
+        totalGrossAmount: 2000n,
+        winningOrderDiscount: null,
+        lines: [{
+          lineId: "line_c1",
+          variantId: "SKU-CANCEL",
+          quantity: 2,
+          isGift: false,
+          effectiveBaseUnitPrice: 1000n,
+          undiscountedLineSubtotal: 2000n,
+          lineLevelDiscountAmount: 0n,
+          subtotalAfterLineDiscount: 2000n,
+          allocatedOrderDiscountAmount: 0n,
+          marginGuardClampedAmount: 0n,
+          discountAttributions: [],
+          totalNetAmount: 2000n,
+          totalTaxAmount: 0n,
+          totalGrossAmount: 2000n,
+        }],
+      },
+      shipments: [{ warehouseId: "WH-1", lineId: "line_c1", variantId: "SKU-CANCEL", quantityAllocated: 2 }],
+      paymentStatus: "CAPTURED",
+      fulfillmentStatus: "UNFULFILLED",
+      paymentTransactionId: piSelf!.paymentIntentId,
+      paymentCapturedAmount: 0n,
+      createdAt: new Date().toISOString(),
+    });
+    const cancelReqRes = await gateway.fetch(post("/rpc/customers.requestRma", {
+      orderId: "ord_self_cancel_1",
+      requestType: "CANCEL",
+      reason: "Ordered wrong color",
+    }, { authorization: `Bearer ${activeNewSessionToken}` }));
+    assert.equal(cancelReqRes.status, 200);
+    const cancelReq = ((await cancelReqRes.json()) as { data: { requestId: string } }).data;
+
+    const execCancelRes = await gateway.fetch(post("/rpc/rma.executeRequest", {
+      requestId: cancelReq.requestId,
+    }, { authorization: `Bearer ${adminToken}` }));
+    assert.equal(execCancelRes.status, 200);
+    const execCancelData = ((await execCancelRes.json()) as {
+      data: {
+        request: { status: string };
+        workflowStatus: string;
+        cancelResult: { status: string; releasedStockUnits: number };
+      };
+    }).data;
+    assert.equal(execCancelData.workflowStatus, "COMPLETED");
+    assert.equal(execCancelData.request.status, "REFUNDED");
+    assert.equal(execCancelData.cancelResult.status, "CANCELLED");
+    assert.equal(execCancelData.cancelResult.releasedStockUnits, 2);
+    assert.equal((await gateway.ordersRepo.getOrder("ord_self_cancel_1"))?.fulfillmentStatus, "CANCELLED");
+    assert.equal((await gateway.inventoryService.getSlot("WH-1", "SKU-CANCEL"))?.quantityAllocated, 0);
+
+    // Verify CANCEL request on already CANCELLED order is blocked (409)
+    const cancelAgainRes = await gateway.fetch(post("/rpc/customers.requestRma", {
+      orderId: "ord_self_cancel_1",
+      requestType: "CANCEL",
+      reason: "Duplicate cancel",
+    }, { authorization: `Bearer ${activeNewSessionToken}` }));
+    assert.equal(cancelAgainRes.status, 409);
+
+    // 4. Concurrent PgAuthRateLimiter atomic UPSERT check (no reset-to-1 race)
+    const burstLimiter = new PgAuthRateLimiter(pg, { maxAttempts: 2, windowMs: 60_000 });
+    const burstNow = Date.now();
+    const burstResults = await Promise.all([
+      burstLimiter.check("admin.login:burst-ip", burstNow),
+      burstLimiter.check("admin.login:burst-ip", burstNow),
+      burstLimiter.check("admin.login:burst-ip", burstNow),
+      burstLimiter.check("admin.login:burst-ip", burstNow),
+    ]);
+    assert.equal(burstResults.filter((r) => r.allowed).length, 2);
+    assert.equal(burstResults.filter((r) => !r.allowed).length, 2);
+
+    // 5. Media asset metadata registration in Core
     const asset = await gateway.customerSelfService.registerMediaAsset({
       storageKey: "products/kronos-field-75/hero.webp",
       publicUrl: "https://cdn.example.test/products/kronos-field-75/hero.webp",

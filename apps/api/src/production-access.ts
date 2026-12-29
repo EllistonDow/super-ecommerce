@@ -90,6 +90,7 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["rma.processReturn", "saga:execute_checkout"],
   ["rma.listRequests", "cockpit:read"],
   ["rma.decideRequest", "saga:execute_checkout"],
+  ["rma.executeRequest", "saga:execute_checkout"],
   ["inventory.listSlots", "cockpit:read"],
   ["inventory.adjustSlot", "msi:route_and_sync"],
   ["inventory.listReservations", "cockpit:read"],
@@ -209,43 +210,40 @@ export class PgAuthRateLimiter implements AuthRateLimiter {
     const nowIso = new Date(nowMs).toISOString();
 
     try {
-      const decision = await this.pool.withTransaction(async (tx) => {
-        const res = await tx.query<{ window_start_ms: string; attempt_count: string }>(
-          `SELECT window_start_ms, attempt_count
-           FROM auth_rate_limit_buckets
-           WHERE bucket_key = $1
-           FOR UPDATE`,
-          [bucketKey]
-        );
-        const existing = res.rows[0];
-        if (!existing || Number(existing.window_start_ms) < windowStart) {
-          await tx.query(
-            `INSERT INTO auth_rate_limit_buckets (bucket_key, window_start_ms, attempt_count, updated_at)
-             VALUES ($1, $2, 1, $3::timestamptz)
-             ON CONFLICT (bucket_key) DO UPDATE SET
-               window_start_ms = EXCLUDED.window_start_ms,
-               attempt_count = 1,
-               updated_at = EXCLUDED.updated_at`,
-            [bucketKey, windowStart, nowIso]
-          );
-          return { allowed: true } as const;
-        }
-        const currentCount = Number(existing.attempt_count);
-        if (currentCount >= this.maxAttempts) {
-          const retryAfterMs = Math.max(1_000, Number(existing.window_start_ms) + this.windowMs - nowMs);
-          return {
-            allowed: false,
-            retryAfterSeconds: Math.ceil(retryAfterMs / 1_000),
-          } as const;
-        }
-        await tx.query(
-          `UPDATE auth_rate_limit_buckets
-           SET attempt_count = attempt_count + 1, updated_at = $1::timestamptz
-           WHERE bucket_key = $2`,
-          [nowIso, bucketKey]
-        );
-        return { allowed: true } as const;
-      });
+      // Single atomic UPSERT eliminates concurrent insert races that could reset attempt_count to 1.
+      const upsertRes = await this.pool.query<{
+        window_start_ms: string;
+        attempt_count: string;
+      }>(
+        `INSERT INTO auth_rate_limit_buckets (bucket_key, window_start_ms, attempt_count, updated_at)
+         VALUES ($1, $2, 1, $3::timestamptz)
+         ON CONFLICT (bucket_key) DO UPDATE SET
+           window_start_ms = CASE
+             WHEN auth_rate_limit_buckets.window_start_ms < EXCLUDED.window_start_ms
+               THEN EXCLUDED.window_start_ms
+             ELSE auth_rate_limit_buckets.window_start_ms
+           END,
+           attempt_count = CASE
+             WHEN auth_rate_limit_buckets.window_start_ms < EXCLUDED.window_start_ms
+               THEN 1
+             ELSE auth_rate_limit_buckets.attempt_count + 1
+           END,
+           updated_at = EXCLUDED.updated_at
+         RETURNING window_start_ms, attempt_count`,
+        [bucketKey, windowStart, nowIso]
+      );
+      const row = upsertRes.rows[0];
+      const currentCount = Number(row?.attempt_count ?? 1);
+      const activeWindowStart = Number(row?.window_start_ms ?? windowStart);
+      const decision: AuthRateLimitDecision =
+        currentCount > this.maxAttempts
+          ? {
+              allowed: false,
+              retryAfterSeconds: Math.ceil(
+                Math.max(1_000, activeWindowStart + this.windowMs - nowMs) / 1_000
+              ),
+            }
+          : { allowed: true };
 
       if (nowMs - this.lastCleanupMs > this.windowMs * 5) {
         this.lastCleanupMs = nowMs;
@@ -376,14 +374,28 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         });
       }
       delete body.customerId; // Customer IDs are allocated by the service.
-      if (body.guestCartId !== undefined && !await ownedGuestCart(body.guestCartId, guestToken)) {
+      if (
+        (procedure === "customers.register" || procedure === "customers.login") &&
+        body.guestCartId !== undefined &&
+        !await ownedGuestCart(body.guestCartId, guestToken)
+      ) {
         return deny(404, "Guest cart not found");
       }
       return dispatch();
     }
 
     const session = core.customerCartService.verifyCustomerSessionToken(bearer(request));
-    const customerId = session.valid ? session.claims?.sub : undefined;
+    let customerId = session.valid ? session.claims?.sub : undefined;
+    if (customerId) {
+      await core.ready();
+      const sessionActive = await core.customerCartService.isCustomerSessionActive(
+        customerId,
+        session.claims?.ver
+      );
+      if (!sessionActive) {
+        customerId = undefined;
+      }
+    }
     if (!customerId && request.headers.has("authorization")) return deny(401, "Customer session required");
     if (body.customerId !== undefined && body.customerId !== customerId) return deny(403, "Customer ownership required");
     if (customerId) body.customerId = customerId;
@@ -612,10 +624,10 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
           input.cancelledBy = admin.userId;
           return noStore(await core.fetch(withJsonBody(request, body)));
         }
-        if (procedure === "rma.decideRequest") {
+        if (procedure === "rma.decideRequest" || procedure === "rma.executeRequest") {
           const body = await readJsonObject(request);
           if (!body || typeof body.requestId !== "string" || !body.requestId.trim()) {
-            return deny(400, "Invalid RMA decision input");
+            return deny(400, "Invalid RMA request input");
           }
           body.resolvedBy = admin.userId;
           return noStore(await core.fetch(withJsonBody(request, body)));

@@ -38,6 +38,7 @@ import {
   TransactionalOutboxService,
   type PgTransactionalOutboxService,
 } from "./outbox-service.ts";
+import { PgDoubleEntryLedgerService } from "./double-entry-ledger.ts";
 
 export type OrderPaymentStatus =
   | "AUTHORIZED"
@@ -403,6 +404,12 @@ interface CheckoutWebhookBinding {
   readonly order_id: string | null;
   readonly payment_intent_id: string;
   readonly allocations_json: string | null;
+  readonly voucher_code?: string | null;
+  readonly voucher_consumed?: boolean | string;
+}
+
+function isPgTrue(value: boolean | string | null | undefined): boolean {
+  return value === true || value === "true" || value === "t";
 }
 
 function positiveMinorUnits(value: number | undefined): bigint {
@@ -411,7 +418,7 @@ function positiveMinorUnits(value: number | undefined): bigint {
 
 /**
  * Verifies Stripe signatures and deduplicates events in PostgreSQL. Reconciliation
- * and resulting inventory or outbox writes share the audit transaction.
+ * and resulting inventory, ledger, or outbox writes share the audit transaction.
  */
 export class PgStripeWebhookService {
   private readonly pool: PgPoolLike;
@@ -419,6 +426,7 @@ export class PgStripeWebhookService {
   private readonly toleranceSeconds: number;
   private readonly inventoryService: MsiInventoryServiceLike;
   private readonly outboxService: Pick<PgTransactionalOutboxService, "enqueue">;
+  private readonly ledger: PgDoubleEntryLedgerService;
   private readonly requireCheckoutBinding: boolean;
 
   constructor(params: {
@@ -427,6 +435,7 @@ export class PgStripeWebhookService {
     toleranceSeconds?: number;
     inventoryService: MsiInventoryServiceLike;
     outboxService: Pick<PgTransactionalOutboxService, "enqueue">;
+    ledger?: PgDoubleEntryLedgerService;
     requireCheckoutBinding?: boolean;
   }) {
     this.pool = params.pool;
@@ -437,6 +446,7 @@ export class PgStripeWebhookService {
     this.toleranceSeconds = params.toleranceSeconds ?? 300;
     this.inventoryService = params.inventoryService;
     this.outboxService = params.outboxService;
+    this.ledger = params.ledger ?? new PgDoubleEntryLedgerService(params.pool);
     this.requireCheckoutBinding = params.requireCheckoutBinding ?? false;
   }
 
@@ -464,7 +474,7 @@ export class PgStripeWebhookService {
         ? object.id : object.payment_intent;
       const binding = this.requireCheckoutBinding && typeof candidateId === "string"
         ? (await tx.query<CheckoutWebhookBinding>(
-            `SELECT checkout_id, order_id, payment_intent_id, allocations_json
+            `SELECT checkout_id, order_id, payment_intent_id, allocations_json, voucher_code, voucher_consumed
              FROM production_checkouts WHERE payment_intent_id = $1 FOR UPDATE`,
             [candidateId],
           )).rows[0]
@@ -628,14 +638,22 @@ export class PgStripeWebhookService {
     );
     if (!intent || typeof object.currency !== "string" || intent.currency_code !== object.currency.toUpperCase()) return result;
     const intentAmount = BigInt(intent.amount);
+    const priorRefunded = BigInt(intent.amount_refunded);
     const affected = isRefund ? positiveMinorUnits(object.amount_refunded) : amountMinor;
     if (affected <= 0n || affected > intentAmount || (isRefund && amountMinor !== intentAmount)) return result;
     if (!binding.order_id) {
       const allocations = binding.allocations_json
         ? deserializeWithBigInt<OrderRecord["shipments"]>(binding.allocations_json) : [];
       await this.inventoryService.releaseAllocations(allocations, tx);
+      if (binding.voucher_code && isPgTrue(binding.voucher_consumed)) {
+        await tx.query(
+          `UPDATE vouchers SET used_count = used_count - 1, updated_at = $1::timestamptz
+           WHERE code = $2 AND used_count > 0`,
+          [processedAt, binding.voucher_code],
+        );
+      }
       await tx.query(
-        `UPDATE production_checkouts SET payment_blocked = true, allocations_json = NULL WHERE checkout_id = $1`,
+        `UPDATE production_checkouts SET payment_blocked = true, allocations_json = NULL, voucher_consumed = false WHERE checkout_id = $1`,
         [binding.checkout_id],
       );
       return { ...result, releasedWarehouseSlices: allocations.length };
@@ -646,15 +664,53 @@ export class PgStripeWebhookService {
     if (!row?.payload_json || row.payment_transaction_id !== binding.payment_intent_id ||
       row.payment_status === "REFUNDED" || row.payment_status === "DISPUTED") return result;
     const order = deserializeWithBigInt<OrderRecord>(row.payload_json);
-    if (order.paymentCapturedAmount !== intentAmount || (isRefund && affected < BigInt(intent.amount_refunded))) return result;
+    if (order.paymentCapturedAmount !== intentAmount || (isRefund && affected < priorRefunded)) return result;
+    const deltaRefund = isRefund ? affected - priorRefunded : 0n;
     const targetStatus: OrderPaymentStatus = !isRefund ? "DISPUTED" : affected === intentAmount ? "REFUNDED" : "PARTIALLY_REFUNDED";
-    if (row.payment_status === targetStatus) return result;
+    if (row.payment_status === targetStatus && (!isRefund || deltaRefund === 0n)) return result;
+
+    if (isRefund && deltaRefund > 0n) {
+      await tx.query(
+        `UPDATE payment_intents SET amount_refunded = $1, updated_at = $2::timestamptz WHERE payment_intent_id = $3`,
+        [affected.toString(), processedAt, binding.payment_intent_id],
+      );
+      await this.ledger.recordExternalPaymentRefundJournal(
+        {
+          eventId: event.id,
+          orderId: binding.order_id,
+          channelSlug: order.channelSlug,
+          currencyCode: order.currencyCode,
+          refundAmount: deltaRefund,
+          providerObjectId: object.id,
+        },
+        tx,
+      );
+    } else if (!isRefund) {
+      await this.ledger.recordPaymentDisputeJournal(
+        {
+          eventId: event.id,
+          orderId: binding.order_id,
+          channelSlug: order.channelSlug,
+          currencyCode: order.currencyCode,
+          disputeAmount: affected,
+          providerObjectId: object.id,
+        },
+        tx,
+      );
+    }
+
     await tx.query(`UPDATE orders SET payment_status = $1, payload_json = $2::jsonb, updated_at = $3::timestamptz WHERE id = $4`,
       [targetStatus, serializeWithBigInt({ ...order, paymentStatus: targetStatus }), processedAt, binding.order_id]);
     await this.outboxService.enqueue({
       eventType: isRefund ? "payment.refunded" : "payment.disputed", aggregateType: "Order",
       aggregateId: binding.order_id, channelSlug: order.channelSlug,
-      payload: { stripeEventId: event.id, orderId: binding.order_id, paymentStatus: targetStatus, amountMinorUnits: affected.toString() },
+      payload: {
+        stripeEventId: event.id,
+        orderId: binding.order_id,
+        paymentStatus: targetStatus,
+        amountMinorUnits: affected.toString(),
+        ...(isRefund ? { deltaMinorUnits: deltaRefund.toString() } : {}),
+      },
       nowIso: processedAt,
     }, tx);
     return { ...result, updatedPaymentStatus: targetStatus };
