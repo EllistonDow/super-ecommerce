@@ -6,7 +6,13 @@ import {
   type PgQueryable,
   type PgTxClient,
 } from "@super-ecommerce/db";
+import { constantTimeHexEqual } from "./admin-auth-rbac.ts";
 import type { OrderRecord } from "./complete-checkout-workflow.ts";
+import type {
+  FulfillmentDeliveryStatus,
+  OrderFulfillmentLineRecord,
+  OrderFulfillmentRecord,
+} from "./order-fulfillment-workflow.ts";
 import type { OrderReturnRecord } from "./rma-refund-workflow.ts";
 
 /**
@@ -129,6 +135,7 @@ interface PgOrderRow {
   channel_slug: string;
   customer_id: string | null;
   guest_email?: string | null;
+  guest_access_token_hash?: string | null;
   locale?: string | null;
   currency_code: string;
   total_gross_amount: string;
@@ -144,6 +151,10 @@ interface PgOrderRow {
   cancelled_at: string | null;
   cancel_reason: string | null;
   created_at: string;
+}
+
+export interface GuestOrderLookupResult extends HydratedOrderEntry {
+  readonly fulfillments: readonly OrderFulfillmentRecord[];
 }
 
 function normalizeIso(raw: string): string {
@@ -305,6 +316,7 @@ export class PgOrdersRepository {
       readonly fulfillmentStatus?: OrderFulfillmentStatus;
       readonly cancelledAt?: string;
       readonly cancelReason?: string;
+      readonly guestAccessTokenHash?: string | null;
       readonly ignoreConflict?: boolean;
       readonly insertOnly?: boolean;
     },
@@ -313,7 +325,9 @@ export class PgOrdersRepository {
     const orderNumber =
       order.orderNumber ??
       generateHumanReadableOrderNumber(order.channelSlug, order.checkoutId, order.createdAt);
-    const enrichedOrder: OrderRecord = { ...order, orderNumber };
+    // Never persist the raw one-time guest access token inside `payload_json`.
+    const { guestOrderAccessToken: _omitRawToken, ...persistedOrderBase } = order;
+    const enrichedOrder: OrderRecord = { ...persistedOrderBase, orderNumber };
     const fulfillmentStatus =
       options?.fulfillmentStatus ?? enrichedOrder.fulfillmentStatus ?? "UNFULFILLED";
     const conflictClause = options?.insertOnly
@@ -334,6 +348,7 @@ export class PgOrdersRepository {
            tax_total_amount = excluded.tax_total_amount,
            shipping_gross_amount = excluded.shipping_gross_amount,
            store_credit_redeemed_amount = excluded.store_credit_redeemed_amount,
+           guest_access_token_hash = COALESCE(excluded.guest_access_token_hash, orders.guest_access_token_hash),
            fulfillment_status = excluded.fulfillment_status,
            cancelled_at = excluded.cancelled_at,
            cancel_reason = excluded.cancel_reason,
@@ -355,7 +370,7 @@ export class PgOrdersRepository {
     await this.runner(tx).query(
       `INSERT INTO orders (
          id, order_number, checkout_id, channel_slug, customer_id,
-         guest_email, locale,
+         guest_email, guest_access_token_hash, locale,
          currency_code, total_gross_amount, payment_transaction_id,
          payment_status, allocations_json, payload_json,
          shipping_address_json, billing_address_json,
@@ -365,14 +380,14 @@ export class PgOrdersRepository {
          fulfillment_status, cancelled_at, cancel_reason, created_at, updated_at
        ) VALUES (
          $1, $2, $3, $4, $5,
-         $6, $7,
-         $8, $9, $10,
-         $11, $12::jsonb, $13::jsonb,
-         $14::jsonb, $15::jsonb,
-         $16, $17,
-         $18, $19, $20,
-         $21, $22,
-         $23, $24::timestamptz, $25, $26::timestamptz, $26::timestamptz
+         $6, $7, $8,
+         $9, $10, $11,
+         $12, $13::jsonb, $14::jsonb,
+         $15::jsonb, $16::jsonb,
+         $17, $18,
+         $19, $20, $21,
+         $22, $23,
+         $24, $25::timestamptz, $26, $27::timestamptz, $27::timestamptz
        )
        ${conflictClause}`,
       [
@@ -382,6 +397,7 @@ export class PgOrdersRepository {
         enrichedOrder.channelSlug,
         enrichedOrder.customerId ?? null,
         enrichedOrder.guestEmail ?? null,
+        options?.guestAccessTokenHash ?? null,
         enrichedOrder.locale ?? null,
         enrichedOrder.currencyCode,
         enrichedOrder.pricing.totalGrossAmount.toString(),
@@ -484,9 +500,11 @@ export class PgOrdersRepository {
   ): Promise<HydratedOrderEntry | null> {
     const runner = this.runner(tx);
     const res = await runner.query<PgOrderRow>(
-      `SELECT id, checkout_id, channel_slug, customer_id,
+      `SELECT id, order_number, checkout_id, channel_slug, customer_id,
+              guest_email, locale,
               currency_code, total_gross_amount, payment_transaction_id,
               payment_status, allocations_json, payload_json,
+              shipping_method_code, shipping_method_name,
               fulfillment_status, cancelled_at, cancel_reason, created_at
        FROM orders
        WHERE id = $1`,
@@ -506,6 +524,139 @@ export class PgOrdersRepository {
       deserializeWithBigInt<OrderReturnRecord>(r.payload_json)
     );
     return hydrateOrderRow(row, returns);
+  }
+
+  async listFulfillmentsForOrder(
+    orderId: string,
+    tx?: PgTxClient
+  ): Promise<readonly OrderFulfillmentRecord[]> {
+    const runner = this.runner(tx);
+    const fulRes = await runner.query<{
+      fulfillment_id: string;
+      order_id: string;
+      warehouse_id: string;
+      tracking_number: string | null;
+      tracking_url: string | null;
+      delivery_status: string | null;
+      carrier: string | null;
+      status: string;
+      created_by: string;
+      shipped_at: string | null;
+      delivered_at: string | null;
+      created_at: string;
+    }>(
+      `SELECT fulfillment_id, order_id, warehouse_id, tracking_number,
+              tracking_url, delivery_status, carrier, status,
+              created_by, shipped_at, delivered_at, created_at
+       FROM order_fulfillments
+       WHERE order_id = $1
+       ORDER BY created_at ASC`,
+      [orderId]
+    );
+    if (fulRes.rows.length === 0) return [];
+
+    const linesRes = await runner.query<{
+      id: string;
+      fulfillment_id: string;
+      order_id: string;
+      line_id: string;
+      variant_id: string;
+      sku: string;
+      warehouse_id: string;
+      quantity: string | number;
+    }>(
+      `SELECT id, fulfillment_id, order_id, line_id, variant_id, sku, warehouse_id, quantity
+       FROM order_fulfillment_lines
+       WHERE order_id = $1
+       ORDER BY id ASC`,
+      [orderId]
+    );
+
+    const linesByFulId = new Map<string, OrderFulfillmentLineRecord[]>();
+    for (const l of linesRes.rows) {
+      const list = linesByFulId.get(l.fulfillment_id) ?? [];
+      list.push({
+        id: l.id,
+        fulfillmentId: l.fulfillment_id,
+        orderId: l.order_id,
+        lineId: l.line_id,
+        variantId: l.variant_id,
+        sku: l.sku,
+        warehouseId: l.warehouse_id,
+        quantity: Number(l.quantity),
+      });
+      linesByFulId.set(l.fulfillment_id, list);
+    }
+
+    return fulRes.rows.map((r) => ({
+      fulfillmentId: r.fulfillment_id,
+      orderId: r.order_id,
+      warehouseId: r.warehouse_id,
+      trackingNumber: r.tracking_number ?? undefined,
+      trackingUrl: r.tracking_url ?? undefined,
+      deliveryStatus: (r.delivery_status as FulfillmentDeliveryStatus | null) ?? "SHIPPED",
+      carrier: r.carrier ?? undefined,
+      status: "FULFILLED" as const,
+      lines: linesByFulId.get(r.fulfillment_id) ?? [],
+      createdBy: r.created_by,
+      shippedAt: r.shipped_at ? normalizeIso(r.shipped_at) : undefined,
+      deliveredAt: r.delivered_at ? normalizeIso(r.delivered_at) : undefined,
+      createdAt: normalizeIso(r.created_at),
+    }));
+  }
+
+  /**
+   * Constant-time signed guest order lookup by `(orderId | orderNumber) + guestEmail + accessToken`.
+   * Returns `null` when the token does not match or the order has already been claimed by a member.
+   */
+  async lookupGuestOrder(
+    params: {
+      readonly orderRef: string;
+      readonly email: string;
+      readonly accessToken: string;
+    },
+    tx?: PgTxClient
+  ): Promise<GuestOrderLookupResult | null> {
+    const orderRef = params.orderRef.trim();
+    const email = params.email.trim().toLowerCase();
+    const accessToken = params.accessToken.trim();
+    if (!orderRef || !email || !accessToken) return null;
+
+    const runner = this.runner(tx);
+    const res = await runner.query<PgOrderRow>(
+      `SELECT id, order_number, checkout_id, channel_slug, customer_id,
+              guest_email, guest_access_token_hash, locale,
+              currency_code, total_gross_amount, payment_transaction_id,
+              payment_status, allocations_json, payload_json,
+              shipping_method_code, shipping_method_name,
+              fulfillment_status, cancelled_at, cancel_reason, created_at
+       FROM orders
+       WHERE (id = $1 OR order_number = $1) AND guest_email = $2`,
+      [orderRef, email]
+    );
+    const row = res.rows[0];
+    if (!row || !row.guest_access_token_hash) return null;
+
+    const candidateHash = createHash("sha256").update(accessToken, "utf8").digest("hex");
+    if (!constantTimeHexEqual(candidateHash, row.guest_access_token_hash)) {
+      return null;
+    }
+
+    const returnsRes = await runner.query<{ payload_json: string }>(
+      `SELECT payload_json
+       FROM order_returns
+       WHERE order_id = $1
+       ORDER BY created_at DESC`,
+      [row.id]
+    );
+    const returns = returnsRes.rows.map((r) =>
+      deserializeWithBigInt<OrderReturnRecord>(r.payload_json)
+    );
+    const fulfillments = await this.listFulfillmentsForOrder(row.id, tx);
+    return {
+      ...hydrateOrderRow(row, returns),
+      fulfillments,
+    };
   }
 
   private buildBaseFilters(input: ListOrdersKeysetInput): {
@@ -609,9 +760,11 @@ export class PgOrdersRepository {
     const limitParam = `$${rowParams.length}`;
 
     const rowsRes = await this.pool.query<PgOrderRow>(
-      `SELECT id, checkout_id, channel_slug, customer_id,
+      `SELECT id, order_number, checkout_id, channel_slug, customer_id,
+              guest_email, locale,
               currency_code, total_gross_amount, payment_transaction_id,
               payment_status, allocations_json, payload_json,
+              shipping_method_code, shipping_method_name,
               fulfillment_status, cancelled_at, cancel_reason, created_at
        FROM orders
        ${rowWhereSql}

@@ -2366,3 +2366,432 @@ it("supports global multi-site i18n, taxonomy/collections, CJK PostgreSQL search
     await pg.close();
   }
 });
+
+it("executes end-to-end Guest Checkout with DB shipping/tax rules, partial fulfillment tracking, signed guest lookup, and claim-to-member", async () => {
+  const pg = new OfflinePgPool();
+  try {
+    const adminSecret = "isolated-admin-session-secret-for-tests-only";
+    const customerSecret = "isolated-customer-session-secret-for-tests-only";
+    // Dynamic expected capture amount:
+    // 2 * 1250 = 2500 subtotal (meets free shipping threshold 2000 -> shipping = 0)
+    // US/CA/941 tax rate = 800 bps (8.00%) -> tax = 200 -> totalGross = 2700!
+    let captured = false;
+    const guestPiId = "pi_guest_checkout_sprint3";
+    const guestStripeFetch: typeof fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const bodyObj = () => ({
+        id: guestPiId,
+        amount: 2700,
+        currency: "usd",
+        capture_method: "manual",
+        status: captured ? "succeeded" : "requires_capture",
+        amount_received: captured ? 2700 : 0,
+        amount_capturable: captured ? 0 : 2700,
+        latest_charge: captured
+          ? {
+              payment_intent: guestPiId,
+              captured: true,
+              paid: true,
+              disputed: false,
+              currency: "usd",
+              amount_captured: 2700,
+              amount_refunded: 0,
+            }
+          : null,
+      });
+      if (path === "/v1/payment_intents" && init?.method === "POST") {
+        assert.equal(new URLSearchParams(String(init.body)).get("amount"), "2700");
+        return Response.json({
+          ...bodyObj(),
+          status: "requires_payment_method",
+          amount_capturable: 0,
+          client_secret: `${guestPiId}_secret_guest`,
+        });
+      }
+      if (path === `/v1/payment_intents/${guestPiId}` && init?.method === "GET") {
+        return Response.json(bodyObj());
+      }
+      if (path === `/v1/payment_intents/${guestPiId}/capture` && init?.method === "POST") {
+        assert.equal(new URLSearchParams(String(init.body)).get("amount_to_capture"), "2700");
+        captured = true;
+        return Response.json(bodyObj());
+      }
+      throw new Error(`Unexpected Stripe call: ${init?.method} ${path}`);
+    };
+
+    const { gateway } = createProductionNodeListener({
+      pgPool: pg,
+      stripe: { stripeSecretKey: "sk_test_guest_sprint3", fetchImpl: guestStripeFetch },
+      access: {
+        adminSessionSecret: adminSecret,
+        customerSessionSecret: customerSecret,
+        checkoutPolicy: fixtureCheckoutPolicy,
+        stripeWebhookSecrets: [fixtureWebhookSecret],
+      },
+    });
+    await gateway.ready();
+    await seedCheckoutCatalog(pg);
+    await gateway.inventoryService.upsertExternalSlots([
+      {
+        warehouseId: "WH-GUEST-A",
+        variantId: fixtureSku,
+        priorityRank: 1,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        quantityOnHand: 1,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+      {
+        warehouseId: "WH-GUEST-B",
+        variantId: fixtureSku,
+        priorityRank: 2,
+        linkedToChannel: true,
+        supportsShippingZone: true,
+        quantityOnHand: 5,
+        quantityReserved: 0,
+        quantityAllocated: 0,
+      },
+    ]);
+
+    // 1. Admin configures table-driven shipping method & California postal tax rate
+    const adminAuth = new PgAdminAuthRbacService(pg, { signingSecret: adminSecret });
+    await adminAuth.createOrUpdateRole({
+      roleSlug: "OPS_SPRINT3",
+      displayName: "Sprint 3 Ops",
+      permissions: ROLE_PERMISSION_MATRIX.SUPER_ADMIN,
+    });
+    await adminAuth.createAdminUser({
+      email: "ops-sprint3@example.test",
+      displayName: "Sprint 3 Ops",
+      passwordPlain: "StrongOpsPass3!",
+      roleSlug: "OPS_SPRINT3",
+    });
+    const adminLogin = await gateway.fetch(
+      post("/api/admin/login", { email: "ops-sprint3@example.test", password: "StrongOpsPass3!" })
+    );
+    const adminToken = ((await adminLogin.json()) as { data: { sessionToken: string } }).data.sessionToken;
+    const adminHeaders = { authorization: `Bearer ${adminToken}` };
+
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/shipping.upsertMethod",
+            {
+              channelSlug: "us-retail",
+              code: "standard-us",
+              carrier: "UPS",
+              serviceName: "UPS Ground",
+              countries: ["US"],
+              pricingType: "FLAT",
+              baseAmountMinor: "900",
+              freeShippingMinOrderMinor: "2000",
+              estimatedDaysMin: 3,
+              estimatedDaysMax: 5,
+            },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/tax.upsertRate",
+            {
+              id: "tax_us_ca_941",
+              channelSlug: "us-retail",
+              countryCode: "US",
+              regionCode: "CA",
+              postalPrefix: "941",
+              taxClassSlug: "STANDARD",
+              rateBps: 800,
+              taxShipping: false,
+            },
+            adminHeaders
+          )
+        )
+      ).status,
+      200
+    );
+
+    // Public quote RPCs work without auth
+    const pubShipRes = await gateway.fetch(
+      post("/rpc/shipping.quoteRates", {
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        totalWeightGrams: 500,
+        subtotalNetAmount: "2500",
+      })
+    );
+    assert.equal(pubShipRes.status, 200);
+    const pubRates = ((await pubShipRes.json()) as { data: { code: string; amountMinor: string; freeShippingApplied: boolean }[] }).data;
+    assert.equal(pubRates[0]?.code, "standard-us");
+    assert.equal(pubRates[0]?.amountMinor, "0");
+    assert.equal(pubRates[0]?.freeShippingApplied, true);
+
+    const pubTaxRes = await gateway.fetch(
+      post("/rpc/tax.quote", {
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        destinationRegionCode: "CA",
+        destinationPostalCode: "94107",
+        subtotalNetAmount: "2500",
+        shippingNetAmount: "0",
+      })
+    );
+    assert.equal(pubTaxRes.status, 200);
+    const pubTax = ((await pubTaxRes.json()) as { data: { taxRateBps: number; totalTaxAmount: string } }).data;
+    assert.equal(pubTax.taxRateBps, 800);
+    assert.equal(pubTax.totalTaxAmount, "200");
+
+    // 2. Guest creates anonymous cart & adds 2 units (subtotal 2500 -> free shipping + 8% SF tax = 2700!)
+    const cartRes = await gateway.fetch(post("/rpc/carts.createOrGet", { channelSlug: "us-retail" }));
+    assert.equal(cartRes.status, 200);
+    const guestCart = ((await cartRes.json()) as { data: { cartId: string; guestToken: string } }).data;
+    const guestHeaders = { "x-super-guest-token": guestCart.guestToken };
+
+    assert.equal(
+      (
+        await gateway.fetch(
+          post(
+            "/rpc/carts.upsertLine",
+            {
+              cartId: guestCart.cartId,
+              variantId: fixtureVariantId,
+              sku: fixtureSku,
+              title: "Fixture Item",
+              quantity: 2,
+              baseUnitPrice: "1250",
+            },
+            guestHeaders
+          )
+        )
+      ).status,
+      200
+    );
+
+    const sfAddress = {
+      recipientName: "Guest Buyer",
+      line1: "548 Market St",
+      city: "San Francisco",
+      regionCode: "CA",
+      postalCode: "94107",
+      countryCode: "US",
+    };
+
+    // Missing guestEmail must be rejected with 422
+    const missingEmailRes = await gateway.fetch(
+      post(
+        "/rpc/payments.createIntent",
+        {
+          cartId: guestCart.cartId,
+          idempotencyKey: "guest-checkout-1",
+          shippingAddress: sfAddress,
+        },
+        guestHeaders
+      )
+    );
+    assert.equal(missingEmailRes.status, 422);
+
+    // Another guest token cannot steal the cart (404)
+    const otherCartRes = await gateway.fetch(post("/rpc/carts.createOrGet", { channelSlug: "us-retail" }));
+    const otherGuestToken = ((await otherCartRes.json()) as { data: { guestToken: string } }).data.guestToken;
+    const stolenIntent = await gateway.fetch(
+      post(
+        "/rpc/payments.createIntent",
+        {
+          cartId: guestCart.cartId,
+          idempotencyKey: "guest-checkout-1",
+          guestEmail: "thief@example.test",
+          shippingAddress: sfAddress,
+        },
+        { "x-super-guest-token": otherGuestToken }
+      )
+    );
+    assert.equal(stolenIntent.status, 404);
+
+    // 3. Valid guest payment intent uses DB shipping (0 via free threshold) & DB SF tax (800 bps -> 2700 total)
+    const intentRes = await gateway.fetch(
+      post(
+        "/rpc/payments.createIntent",
+        {
+          cartId: guestCart.cartId,
+          idempotencyKey: "guest-checkout-1",
+          guestEmail: "guest.shopper@example.test",
+          shippingAddress: sfAddress,
+          shippingMethodCode: "standard-us",
+        },
+        guestHeaders
+      )
+    );
+    assert.equal(intentRes.status, 200);
+    const quote = ((await intentRes.json()) as {
+      data: {
+        checkoutId: string;
+        paymentIntentId: string;
+        amount: string;
+        guestEmail: string;
+        shippingMethodCode: string;
+      };
+    }).data;
+    assert.equal(quote.amount, "2700");
+    assert.equal(quote.guestEmail, "guest.shopper@example.test");
+    assert.equal(quote.shippingMethodCode, "standard-us");
+
+    // Wrong guest cannot complete checkout (404)
+    const crossGuestComplete = await gateway.fetch(
+      post(
+        "/rpc/checkout.complete",
+        { checkoutId: quote.checkoutId, paymentIntentId: quote.paymentIntentId },
+        { "x-super-guest-token": otherGuestToken }
+      )
+    );
+    assert.equal(crossGuestComplete.status, 404);
+
+    // 4. Guest completes checkout and receives one-time guestOrderAccessToken
+    const completeRes = await gateway.fetch(
+      post(
+        "/rpc/checkout.complete",
+        { checkoutId: quote.checkoutId, paymentIntentId: quote.paymentIntentId },
+        guestHeaders
+      )
+    );
+    assert.equal(completeRes.status, 200);
+    const completedOrder = ((await completeRes.json()) as {
+      data: {
+        orderId: string;
+        orderNumber: string;
+        guestEmail: string;
+        customerId?: string;
+        guestOrderAccessToken?: string;
+        pricing: { totalGrossAmount: string; shippingGrossAmount: string; totalTaxAmount: string };
+      };
+    }).data;
+    assert.equal(completedOrder.customerId, undefined);
+    assert.equal(completedOrder.guestEmail, "guest.shopper@example.test");
+    assert.equal(completedOrder.pricing.shippingGrossAmount, "0");
+    assert.equal(completedOrder.pricing.totalTaxAmount, "200");
+    assert.equal(completedOrder.pricing.totalGrossAmount, "2700");
+    assert.ok(completedOrder.guestOrderAccessToken && completedOrder.guestOrderAccessToken.length >= 32);
+
+    // Ensure raw access token is NEVER persisted in orders.payload_json
+    const rawOrderDb = await pg.query<{ payload_json: string; guest_access_token_hash: string | null }>(
+      `SELECT payload_json, guest_access_token_hash FROM orders WHERE id = $1`,
+      [completedOrder.orderId]
+    );
+    assert.ok(rawOrderDb.rows[0]?.guest_access_token_hash);
+    assert.equal(
+      String(rawOrderDb.rows[0]?.payload_json).includes(completedOrder.guestOrderAccessToken!),
+      false
+    );
+
+    // 5. Admin dispatches partial fulfillment (1 of 2 units) with tracking URL
+    const fulfillRes = await gateway.fetch(
+      post(
+        "/rpc/orders.fulfill",
+        {
+          idempotencyKey: "guest-partial-fulfill-1",
+          input: {
+            orderId: completedOrder.orderId,
+            lines: [{ lineId: `line_${fixtureVariantId}`, quantity: 1 }],
+            carrier: "UPS",
+            trackingNumber: "1ZGUEST001",
+            trackingUrl: "https://track.ups.example/1ZGUEST001",
+          },
+        },
+        adminHeaders
+      )
+    );
+    assert.equal(fulfillRes.status, 200);
+
+    const fulListRes = await gateway.fetch(
+      post("/rpc/orders.listFulfillments", { orderId: completedOrder.orderId }, adminHeaders)
+    );
+    assert.equal(fulListRes.status, 200);
+    const fulList = ((await fulListRes.json()) as { data: { trackingNumber: string; trackingUrl: string }[] }).data;
+    assert.equal(fulList.length, 1);
+    assert.equal(fulList[0]?.trackingNumber, "1ZGUEST001");
+    assert.equal(fulList[0]?.trackingUrl, "https://track.ups.example/1ZGUEST001");
+
+    // 6. Guest order lookup succeeds with signed token and rejects wrong token / wrong email
+    const badLookup = await gateway.fetch(
+      post("/rpc/orders.lookupGuest", {
+        orderRef: completedOrder.orderNumber,
+        email: "guest.shopper@example.test",
+        accessToken: "wrong-token-value",
+      })
+    );
+    assert.equal(badLookup.status, 404);
+
+    const goodLookup = await gateway.fetch(
+      post("/rpc/orders.lookupGuest", {
+        orderRef: completedOrder.orderNumber,
+        email: "guest.shopper@example.test",
+        accessToken: completedOrder.guestOrderAccessToken,
+      })
+    );
+    assert.equal(goodLookup.status, 200);
+    const lookupData = ((await goodLookup.json()) as {
+      data: {
+        fulfillmentStatus: string;
+        order: { orderId: string };
+        fulfillments: { trackingNumber: string; trackingUrl: string }[];
+      };
+    }).data;
+    assert.equal(lookupData.order.orderId, completedOrder.orderId);
+    assert.equal(lookupData.fulfillmentStatus, "PARTIALLY_FULFILLED");
+    assert.equal(lookupData.fulfillments[0]?.trackingNumber, "1ZGUEST001");
+
+    // 7. Claim-to-member converts guest order into registered account & revokes one-time guest link
+    const claimRes = await gateway.fetch(
+      post("/rpc/customers.claimGuestOrder", {
+        orderRef: completedOrder.orderNumber,
+        email: "guest.shopper@example.test",
+        accessToken: completedOrder.guestOrderAccessToken,
+        password: "NewMemberPassword123!",
+        fullName: "Guest Shopper Converted",
+      })
+    );
+    assert.equal(claimRes.status, 200);
+    const claimData = ((await claimRes.json()) as {
+      data: {
+        customer: { customerId: string; email: string };
+        sessionToken: string;
+        claimedOrderCount: number;
+        createdAccount: boolean;
+      };
+    }).data;
+    assert.equal(claimData.createdAccount, true);
+    assert.equal(claimData.claimedOrderCount, 1);
+    assert.equal(claimData.customer.email, "guest.shopper@example.test");
+
+    // After claim, old guest lookup token is revoked (404), while member session sees the order!
+    const revokedLookup = await gateway.fetch(
+      post("/rpc/orders.lookupGuest", {
+        orderRef: completedOrder.orderNumber,
+        email: "guest.shopper@example.test",
+        accessToken: completedOrder.guestOrderAccessToken,
+      })
+    );
+    assert.equal(revokedLookup.status, 404);
+
+    const memberOrdersRes = await gateway.fetch(
+      post("/rpc/customers.listOrders", {}, { authorization: `Bearer ${claimData.sessionToken}` })
+    );
+    assert.equal(memberOrdersRes.status, 200);
+    const memberOrders = ((await memberOrdersRes.json()) as {
+      data: { items: { order: { orderId: string; customerId: string } }[] };
+    }).data.items;
+    assert.equal(memberOrders.length, 1);
+    assert.equal(memberOrders[0]?.order.orderId, completedOrder.orderId);
+    assert.equal(memberOrders[0]?.order.customerId, claimData.customer.customerId);
+  } finally {
+    await pg.close();
+  }
+});

@@ -86,18 +86,24 @@ const PUBLIC_RPC = new Set([
   "taxonomy.getCategoryTree",
   "taxonomy.listCollections",
   "sites.resolve",
+  "shipping.quoteRates",
+  "shipping.freeShippingProgress",
+  "tax.quote",
 ]);
 const CUSTOMER_RPC = new Set([
   "customers.register", "customers.login", "customers.me",
   "customers.requestPasswordReset", "customers.confirmPasswordReset",
+  "customers.claimGuestOrder",
   "customers.requestRma", "customers.listRmaRequests",
   "customers.saveAddress", "customers.listAddresses", "customers.listOrders", "customers.getOrder",
+  "orders.lookupGuest",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
 const ADMIN_RPC = new Map<string, AdminPermission>([
   ["orders.list", "cockpit:read"],
   ["orders.get", "cockpit:read"],
+  ["orders.listFulfillments", "cockpit:read"],
   ["orders.analyticsBySku", "cockpit:read"],
   ["orders.listEdits", "cockpit:read"],
   ["orders.edit", "saga:execute_checkout"],
@@ -147,6 +153,12 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["i18n.upsertTranslation", "configurator:deploy_dag"],
   ["i18n.listTranslations", "cockpit:read"],
   ["sites.updateChannelConfig", "configurator:deploy_dag"],
+  ["shipping.listMethods", "cockpit:read"],
+  ["shipping.upsertMethod", "configurator:deploy_dag"],
+  ["tax.listClasses", "cockpit:read"],
+  ["tax.upsertClass", "configurator:deploy_dag"],
+  ["tax.listRates", "cockpit:read"],
+  ["tax.upsertRate", "configurator:deploy_dag"],
 ]);
 
 const ADMIN_COOKIE = "__Host-super_admin_session";
@@ -358,6 +370,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         pool: core.pgPool, payments: core.paymentIntentService, inventory: core.inventoryService,
         orders: core.ordersRepo, ledger: core.subledger, outbox: core.outboxService,
         discounts: core.discountsService, customers: core.customersService,
+        shippingTaxService: core.shippingTaxService,
         taxCalculator: access.taxCalculator, shippingRatePort: access.shippingRatePort,
       }, access.checkoutPolicy);
 
@@ -384,7 +397,8 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
       procedure === "customers.register" ||
       procedure === "customers.login" ||
       procedure === "customers.requestPasswordReset" ||
-      procedure === "customers.confirmPasswordReset"
+      procedure === "customers.confirmPasswordReset" ||
+      procedure === "orders.lookupGuest"
     ) {
       const rate = await authLimiter.check(`${procedure}:${clientAddressKey(request, trustProxy)}`);
       if (!rate.allowed) {
@@ -424,6 +438,23 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     if (body.customerId !== undefined && body.customerId !== customerId) return deny(403, "Customer ownership required");
     if (customerId) body.customerId = customerId;
 
+    if (procedure === "customers.claimGuestOrder") {
+      const rate = await authLimiter.check(`${procedure}:${clientAddressKey(request, trustProxy)}`);
+      if (!rate.allowed) {
+        return new Response(JSON.stringify({ ok: false, error: "Too many authentication attempts" }), {
+          status: 429,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "retry-after": String(rate.retryAfterSeconds),
+          },
+        });
+      }
+      delete body.existingCustomerId;
+      if (customerId) body.existingCustomerId = customerId;
+      return dispatch();
+    }
+
     if (procedure.startsWith("carts.") && procedure !== "carts.mergeGuestCart") {
       delete body.guestToken;
       if (procedure === "carts.createOrGet" && body.cartId === undefined) {
@@ -441,6 +472,74 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
       return dispatch();
     }
 
+    // Checkout endpoints support both signed-in members and verified guest-cart owners.
+    if (procedure === "payments.createIntent" || procedure === "checkout.complete") {
+      if (!customerId && !guestToken) return deny(401, "Customer session or guest cart token required");
+      await core.ready();
+      try {
+        if (procedure === "payments.createIntent") {
+          const {
+            idempotencyKey: retryKey,
+            cartId,
+            guestEmail,
+            shippingAddress,
+            billingAddress,
+            shippingAddressId,
+            shippingMethodCode,
+            applyStoreCredit,
+            locale,
+          } = body;
+          if (typeof retryKey !== "string" || !retryKey.trim() || retryKey.length > 200 || typeof cartId !== "string" || !cartId) {
+            return deny(400, "Valid cartId and idempotencyKey required");
+          }
+          if (!customerId) {
+            const ownedCart = await ownedGuestCart(cartId, guestToken);
+            if (!ownedCart) return deny(404, "Active cart not found");
+            if (typeof guestEmail !== "string" || !guestEmail.trim().includes("@") || guestEmail.trim().length > 254) {
+              return deny(422, "Valid guestEmail is required for guest checkout");
+            }
+          }
+          if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
+          return noStore(jsonResponse({
+            ok: true,
+            data: await checkout.createIntent({
+              customerId,
+              guestToken: customerId ? undefined : guestToken,
+              guestEmail: customerId ? undefined : (typeof guestEmail === "string" ? guestEmail : undefined),
+              cartId,
+              retryKey,
+              shippingAddress: shippingAddress as OrderAddressSnapshot | undefined,
+              billingAddress: billingAddress as OrderAddressSnapshot | undefined,
+              shippingAddressId: typeof shippingAddressId === "string" ? shippingAddressId : undefined,
+              shippingMethodCode: typeof shippingMethodCode === "string" ? shippingMethodCode : undefined,
+              applyStoreCredit: Boolean(customerId) && applyStoreCredit === true,
+              locale: typeof locale === "string" ? locale : undefined,
+            }),
+          }));
+        }
+        if (procedure === "checkout.complete") {
+          const { checkoutId, paymentIntentId } = body;
+          if (typeof checkoutId !== "string" || !/^pc_[0-9a-f]{64}$/.test(checkoutId) ||
+              typeof paymentIntentId !== "string" || !/^pi_[A-Za-z0-9_]{1,128}$/.test(paymentIntentId)) {
+            return deny(400, "Valid checkoutId and paymentIntentId required");
+          }
+          if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
+          return noStore(jsonResponse({
+            ok: true,
+            data: await checkout.complete({
+              customerId,
+              guestToken: customerId ? undefined : guestToken,
+              checkoutId,
+              paymentIntentId,
+            }),
+          }));
+        }
+      } catch (error) {
+        if (error instanceof ProductionCheckoutError) return deny(error.status, error.message);
+        throw error;
+      }
+    }
+
     if (!customerId) return deny(401, "Customer session required");
     await core.ready();
     if (procedure === "carts.mergeGuestCart" && !await ownedGuestCart(body.guestCartId, guestToken)) {
@@ -449,50 +548,6 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     if (procedure === "customers.saveAddress" && body.addressId !== undefined) {
       const addresses = await core.customerCartService.listAddresses(customerId);
       if (!addresses.some((address) => address.addressId === body.addressId)) return deny(404, "Address not found");
-    }
-    try {
-      if (procedure === "payments.createIntent") {
-        const {
-          idempotencyKey: retryKey,
-          cartId,
-          shippingAddress,
-          billingAddress,
-          shippingAddressId,
-          shippingMethodCode,
-          applyStoreCredit,
-          locale,
-        } = body;
-        if (typeof retryKey !== "string" || !retryKey.trim() || retryKey.length > 200 || typeof cartId !== "string" || !cartId) {
-          return deny(400, "Valid cartId and idempotencyKey required");
-        }
-        if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
-        return noStore(jsonResponse({
-          ok: true,
-          data: await checkout.createIntent({
-            customerId,
-            cartId,
-            retryKey,
-            shippingAddress: shippingAddress as OrderAddressSnapshot | undefined,
-            billingAddress: billingAddress as OrderAddressSnapshot | undefined,
-            shippingAddressId: typeof shippingAddressId === "string" ? shippingAddressId : undefined,
-            shippingMethodCode: typeof shippingMethodCode === "string" ? shippingMethodCode : undefined,
-            applyStoreCredit: applyStoreCredit === true,
-            locale: typeof locale === "string" ? locale : undefined,
-          }),
-        }));
-      }
-      if (procedure === "checkout.complete") {
-        const { checkoutId, paymentIntentId } = body;
-        if (typeof checkoutId !== "string" || !/^pc_[0-9a-f]{64}$/.test(checkoutId) ||
-            typeof paymentIntentId !== "string" || !/^pi_[A-Za-z0-9_]{1,128}$/.test(paymentIntentId)) {
-          return deny(400, "Valid checkoutId and paymentIntentId required");
-        }
-        if (!checkout) return deny(503, "Production checkout requires PostgreSQL");
-        return noStore(jsonResponse({ ok: true, data: await checkout.complete({ customerId, checkoutId, paymentIntentId }) }));
-      }
-    } catch (error) {
-      if (error instanceof ProductionCheckoutError) return deny(error.status, error.message);
-      throw error;
     }
     return dispatch();
   }

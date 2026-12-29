@@ -46,7 +46,9 @@ export interface TaxQuoteRequest {
   readonly channelSlug: string;
   readonly currencyCode: string;
   readonly destinationCountry: string;
+  readonly destinationRegionCode?: string;
   readonly destinationPostalCode?: string;
+  readonly taxClassSlug?: string;
   readonly subtotalNetAmount: MinorUnits;
   readonly shippingNetAmount: MinorUnits;
 }
@@ -55,6 +57,9 @@ export interface TaxQuoteResult {
   readonly taxRateBps: number;
   readonly totalTaxAmount: MinorUnits;
   readonly providerId: string;
+  readonly taxShipping?: boolean;
+  readonly matchedRateId?: string;
+  readonly taxClassSlug?: string;
 }
 
 export interface TaxCalculatorPort {

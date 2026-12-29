@@ -61,6 +61,7 @@ export interface OrderAddressSnapshot {
   readonly line1: string;
   readonly line2?: string;
   readonly city: string;
+  readonly regionCode?: string;
   readonly postalCode: string;
   readonly countryCode: string;
   readonly phone?: string;
@@ -73,6 +74,11 @@ export interface OrderRecord {
   readonly channelSlug: string;
   readonly customerId?: string;
   readonly guestEmail?: string;
+  /**
+   * One-time signed lookup/claim token returned strictly when a guest order is first committed.
+   * Never persisted in `orders.payload_json` (only its SHA-256 hash is stored in `orders.guest_access_token_hash`).
+   */
+  readonly guestOrderAccessToken?: string;
   readonly locale?: string;
   readonly currencyCode: string;
   readonly shippingAddress?: OrderAddressSnapshot;

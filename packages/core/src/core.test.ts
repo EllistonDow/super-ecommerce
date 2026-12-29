@@ -20,6 +20,7 @@ import {
   PgMsiInventoryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
+  PgShippingAndTaxService,
   PgSlottedInventoryService,
   PgStripePaymentIntentService,
   PgStripeWebhookService,
@@ -3196,6 +3197,402 @@ describe("@super-ecommerce/core — PostgreSQL Primary Stores (PgPoolLike)", () 
         projBack.rows[0]?.is_in_stock === true || projBack.rows[0]?.is_in_stock === "true" || projBack.rows[0]?.is_in_stock === "t",
         true
       );
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("evaluates table-driven shipping tiers, free-shipping progress, and destination/class tax specificity in PgShippingAndTaxService", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const svc = new PgShippingAndTaxService(pg);
+
+      // 1. Weight-tiered standard shipping with free shipping threshold >= $100 (10_000)
+      await svc.upsertShippingMethod({
+        channelSlug: "us-retail",
+        code: "ground-weight",
+        carrier: "UPS",
+        serviceName: "UPS Ground",
+        countries: ["US"],
+        pricingType: "WEIGHT_TIERED",
+        baseAmountMinor: 1_500n,
+        tiers: [
+          { minWeightGrams: 0, maxWeightGrams: 1_000, amountMinor: 699n },
+          { minWeightGrams: 1_001, maxWeightGrams: 5_000, amountMinor: 1_199n },
+        ],
+        freeShippingMinOrderMinor: 10_000n,
+        estimatedDaysMin: 3,
+        estimatedDaysMax: 5,
+      });
+
+      // 2. Order-value-tiered express shipping (never free)
+      await svc.upsertShippingMethod({
+        channelSlug: "us-retail",
+        code: "express-air",
+        carrier: "FedEx",
+        serviceName: "FedEx 2Day",
+        countries: ["US", "CA"],
+        pricingType: "ORDER_VALUE_TIERED",
+        baseAmountMinor: 2_500n,
+        tiers: [
+          { minOrderMinor: 0n, maxOrderMinor: 4_999n, amountMinor: 2_200n },
+          { minOrderMinor: 5_000n, amountMinor: 1_800n },
+        ],
+        estimatedDaysMin: 1,
+        estimatedDaysMax: 2,
+      });
+
+      // Below free-shipping threshold ($60, 1500g) -> ground 1199, express 1800, sorted cheapest first
+      const lowRates = await svc.quoteRates({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        totalWeightGrams: 1_500,
+        subtotalNetAmount: 6_000n,
+      });
+      assert.equal(lowRates.length, 2);
+      assert.equal(lowRates[0]?.code, "ground-weight");
+      assert.equal(lowRates[0]?.amountMinor, 1_199n);
+      assert.equal(lowRates[0]?.freeShippingApplied, false);
+      assert.equal(lowRates[1]?.code, "express-air");
+      assert.equal(lowRates[1]?.amountMinor, 1_800n);
+
+      // Free shipping progress bar calculation
+      const progBefore = await svc.calculateFreeShippingProgress("us-retail", 6_000n);
+      assert.equal(progBefore.eligible, true);
+      assert.equal(progBefore.thresholdMinor, 10_000n);
+      assert.equal(progBefore.remainingMinor, 4_000n);
+      assert.equal(progBefore.qualifies, false);
+
+      // At/above threshold ($120, 800g) -> ground becomes $0 (original 699), express stays 1800
+      const highRates = await svc.quoteRates({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        totalWeightGrams: 800,
+        subtotalNetAmount: 12_000n,
+      });
+      assert.equal(highRates[0]?.code, "ground-weight");
+      assert.equal(highRates[0]?.amountMinor, 0n);
+      assert.equal(highRates[0]?.originalAmountMinor, 699n);
+      assert.equal(highRates[0]?.freeShippingApplied, true);
+
+      // Canada only matches express-air (ground-weight is US-only)
+      const caRates = await svc.quoteRates({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "CA",
+        totalWeightGrams: 500,
+        subtotalNetAmount: 12_000n,
+      });
+      assert.equal(caRates.length, 1);
+      assert.equal(caRates[0]?.code, "express-air");
+
+      // 3. Tax classes & specificity ranking: postal > region > country > wildcard
+      await svc.upsertTaxClass({ slug: "STANDARD", name: "Standard Rate" });
+      await svc.upsertTaxClass({ slug: "REDUCED", name: "Reduced Books/Essentials" });
+
+      await svc.upsertTaxRate({
+        id: "tax_wild",
+        channelSlug: "us-retail",
+        countryCode: "*",
+        taxClassSlug: "STANDARD",
+        rateBps: 500,
+        taxShipping: true,
+        priority: 200,
+      });
+      await svc.upsertTaxRate({
+        id: "tax_us",
+        channelSlug: "us-retail",
+        countryCode: "US",
+        taxClassSlug: "STANDARD",
+        rateBps: 600,
+        taxShipping: true,
+        priority: 100,
+      });
+      await svc.upsertTaxRate({
+        id: "tax_us_ca",
+        channelSlug: "us-retail",
+        countryCode: "US",
+        regionCode: "CA",
+        taxClassSlug: "STANDARD",
+        rateBps: 725,
+        taxShipping: false,
+        priority: 50,
+      });
+      await svc.upsertTaxRate({
+        id: "tax_us_ca_sf",
+        channelSlug: "us-retail",
+        countryCode: "US",
+        regionCode: "CA",
+        postalPrefix: "941",
+        taxClassSlug: "STANDARD",
+        rateBps: 863,
+        taxShipping: false,
+        priority: 50,
+      });
+      await svc.upsertTaxRate({
+        id: "tax_us_ca_reduced",
+        channelSlug: "us-retail",
+        countryCode: "US",
+        regionCode: "CA",
+        taxClassSlug: "REDUCED",
+        rateBps: 200,
+        taxShipping: false,
+        priority: 50,
+      });
+
+      // SF 94107 wins over CA state & US & wildcard, and respects taxShipping=false!
+      const sfTax = await svc.quoteTax({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        destinationRegionCode: "CA",
+        destinationPostalCode: "94107",
+        taxClassSlug: "STANDARD",
+        subtotalNetAmount: 10_000n,
+        shippingNetAmount: 1_000n,
+      });
+      assert.equal(sfTax.matchedRateId, "tax_us_ca_sf");
+      assert.equal(sfTax.taxRateBps, 863);
+      assert.equal(sfTax.taxShipping, false);
+      assert.equal(sfTax.totalTaxAmount, 863n); // only subtotal taxed, shipping excluded
+
+      // REDUCED class in CA matches 200 bps
+      const reducedTax = await svc.quoteTax({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        destinationRegionCode: "CA",
+        destinationPostalCode: "94107",
+        taxClassSlug: "REDUCED",
+        subtotalNetAmount: 10_000n,
+        shippingNetAmount: 1_000n,
+      });
+      assert.equal(reducedTax.matchedRateId, "tax_us_ca_reduced");
+      assert.equal(reducedTax.taxRateBps, 200);
+
+      // Unknown tax class falls back to STANDARD (country-level US 600 bps with taxShipping=true)
+      const fallbackTax = await svc.quoteTax({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "US",
+        destinationRegionCode: "TX",
+        taxClassSlug: "LUXURY",
+        subtotalNetAmount: 10_000n,
+        shippingNetAmount: 1_000n,
+      });
+      assert.equal(fallbackTax.matchedRateId, "tax_us");
+      assert.equal(fallbackTax.taxRateBps, 600);
+      assert.equal(fallbackTax.totalTaxAmount, 660n); // 6% of (10000 + 1000)
+
+      // Unmatched country falls back to wildcard '*'
+      const wildTax = await svc.quoteTax({
+        channelSlug: "us-retail",
+        currencyCode: "USD",
+        destinationCountry: "JP",
+        subtotalNetAmount: 10_000n,
+        shippingNetAmount: 0n,
+      });
+      assert.equal(wildTax.matchedRateId, "tax_wild");
+      assert.equal(wildTax.taxRateBps, 500);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("supports multi-warehouse multi-parcel partial fulfillment, blocks over-fulfillment & cancel, and reconciles mixed fulfilled/unfulfilled RMA returns", async () => {
+    const pg = new OfflinePgPool();
+    await runMigrations(pg);
+    try {
+      const wfStore = new PgWorkflowStateStore(pg);
+      const inv = new PgMsiInventoryService(pg);
+      const outbox = new PgTransactionalOutboxService(pg);
+      const ordersRepo = new PgOrdersRepository(pg);
+
+      await inv.upsertExternalSlots([
+        {
+          warehouseId: "WH-EAST",
+          priorityRank: 1,
+          linkedToChannel: true,
+          supportsShippingZone: true,
+          variantId: "SKU-SPLIT",
+          quantityOnHand: 2,
+          quantityReserved: 0,
+          quantityAllocated: 0,
+        },
+        {
+          warehouseId: "WH-WEST",
+          priorityRank: 2,
+          linkedToChannel: true,
+          supportsShippingZone: true,
+          variantId: "SKU-SPLIT",
+          quantityOnHand: 5,
+          quantityReserved: 0,
+          quantityAllocated: 0,
+        },
+      ]);
+
+      const paymentGateway: PaymentGatewayStrategy = {
+        async capture(p) {
+          return {
+            transactionId: `pi_${p.checkoutId}`,
+            provider: "stripe",
+            capturedAmount: p.amount,
+          };
+        },
+        async voidOrRefund() {},
+      };
+
+      const checkoutWf = buildCompleteCheckoutWorkflow({
+        inventoryService: inv,
+        paymentGateway,
+        outboxService: outbox,
+        pgPool: pg,
+      });
+      const fulfillWf = buildFulfillmentDispatchWorkflow({
+        inventoryService: inv,
+        outboxService: outbox,
+        ordersRepository: ordersRepo,
+        pgPool: pg,
+      });
+      const cancelWf = buildCancelOrderWorkflow({
+        inventoryService: inv,
+        paymentGateway,
+        outboxService: outbox,
+        ordersRepository: ordersRepo,
+        pgPool: pg,
+      });
+      const rmaWf = buildProcessReturnRefundWorkflow({
+        inventoryService: inv,
+        paymentGateway,
+        outboxService: outbox,
+        pgPool: pg,
+      });
+
+      // Order 4 units -> splits 2 from WH-EAST + 2 from WH-WEST (PRIORITIZE_RANK_ORDER)
+      const chk = await checkoutWf.execute(
+        {
+          checkoutId: "chk-multi-parcel-1",
+          channelSlug: "us-retail",
+          stockAvailabilityMode: "DIRECT_CHANNEL_WAREHOUSES",
+          allocationStrategy: "PRIORITIZE_RANK_ORDER",
+          paymentToken: "tok_split",
+          cart: {
+            currencyCode: "USD",
+            taxMode: "TAX_EXCLUSIVE",
+            shippingBaseAmount: 0n,
+            shippingTaxRateBps: 0,
+            lines: [
+              {
+                lineId: "L-SPLIT",
+                variantId: "SKU-SPLIT",
+                quantity: 4,
+                baseUnitPrice: 2_500n,
+                taxRateBps: 0,
+              },
+            ],
+          },
+        },
+        { idempotencyKey: "idem-chk-multi-parcel", store: wfStore }
+      );
+      assert.equal(chk.status, "COMPLETED");
+      const orderId = chk.output!.orderId;
+      assert.equal(chk.output!.shipments.length, 2);
+
+      // Parcel 1: Dispatch ONLY WH-EAST (2 units) with tracking URL -> PARTIALLY_FULFILLED
+      const parcel1 = await fulfillWf.execute(
+        {
+          orderId,
+          warehouseId: "WH-EAST",
+          carrier: "UPS",
+          trackingNumber: "1Z999EAST",
+          trackingUrl: "https://track.ups.example/1Z999EAST",
+          createdBy: "ops-east",
+        },
+        { idempotencyKey: "idem-parcel-1", store: wfStore }
+      );
+      assert.equal(parcel1.status, "COMPLETED");
+      assert.equal(parcel1.output?.orderFulfillmentStatusAfter, "PARTIALLY_FULFILLED");
+      assert.equal(parcel1.output?.trackingUrl, "https://track.ups.example/1Z999EAST");
+      assert.equal(parcel1.output?.lines.length, 1);
+      assert.equal(parcel1.output?.lines[0]?.quantity, 2);
+
+      assert.equal((await ordersRepo.getOrder(orderId))?.fulfillmentStatus, "PARTIALLY_FULFILLED");
+      assert.equal((await inv.getSlot("WH-EAST", "SKU-SPLIT"))?.quantityOnHand, 0);
+      assert.equal((await inv.getSlot("WH-EAST", "SKU-SPLIT"))?.quantityAllocated, 0);
+      assert.equal((await inv.getSlot("WH-WEST", "SKU-SPLIT"))?.quantityOnHand, 5);
+      assert.equal((await inv.getSlot("WH-WEST", "SKU-SPLIT"))?.quantityAllocated, 2);
+
+      // Cancel must be rejected once partially fulfilled
+      const cancelPartial = await cancelWf.execute(
+        { orderId, reason: "Too late" },
+        { idempotencyKey: "idem-cancel-partial", store: wfStore }
+      );
+      assert.notEqual(cancelPartial.status, "COMPLETED");
+      assert.match(String(cancelPartial.error ?? ""), /Cannot cancel partially fulfilled order/);
+
+      // Over-fulfillment on WH-WEST (asking for 3 when only 2 remain) must be rejected
+      const overFulfill = await fulfillWf.execute(
+        {
+          orderId,
+          warehouseId: "WH-WEST",
+          lines: [{ lineId: "L-SPLIT", quantity: 3 }],
+        },
+        { idempotencyKey: "idem-over-fulfill", store: wfStore }
+      );
+      assert.notEqual(overFulfill.status, "COMPLETED");
+      assert.match(String(overFulfill.error ?? ""), /exceeds remaining unfulfilled quantity 2/);
+
+      // Mixed RMA on PARTIALLY_FULFILLED order: customer returns 3 units total:
+      // 2 already-shipped units from WH-EAST (wasFulfilled=true -> onHand 0 -> 2)
+      // + 1 unshipped unit from WH-WEST (wasFulfilled=false -> allocated 2 -> 1, onHand stays 5)
+      const mixedRma = await rmaWf.execute(
+        {
+          rmaId: "rma-mixed-parcel",
+          orderId,
+          linesToReturn: [{ lineId: "L-SPLIT", quantity: 3, condition: "RESELLABLE" }],
+        },
+        { idempotencyKey: "idem-rma-mixed-parcel", store: wfStore }
+      );
+      assert.equal(mixedRma.status, "COMPLETED");
+      const eastRestock = mixedRma.output?.restockedSlices.find((s) => s.warehouseId === "WH-EAST");
+      const westRestock = mixedRma.output?.restockedSlices.find((s) => s.warehouseId === "WH-WEST");
+      assert.equal(eastRestock?.quantityReturned, 2);
+      assert.equal(eastRestock?.wasFulfilled, true);
+      assert.equal(westRestock?.quantityReturned, 1);
+      assert.equal(westRestock?.wasFulfilled, false);
+      assert.equal((await inv.getSlot("WH-EAST", "SKU-SPLIT"))?.quantityOnHand, 2);
+      assert.equal((await inv.getSlot("WH-WEST", "SKU-SPLIT"))?.quantityOnHand, 5);
+      assert.equal((await inv.getSlot("WH-WEST", "SKU-SPLIT"))?.quantityAllocated, 1);
+
+      // Parcel 2: Dispatch remaining 1 unshipped unit from WH-WEST -> order becomes FULFILLED!
+      const parcel2 = await fulfillWf.execute(
+        {
+          orderId,
+          warehouseId: "WH-WEST",
+          carrier: "FedEx",
+          trackingNumber: "FX888WEST",
+          trackingUrl: "https://track.fedex.example/FX888WEST",
+          createdBy: "ops-west",
+        },
+        { idempotencyKey: "idem-parcel-2", store: wfStore }
+      );
+      assert.equal(parcel2.status, "COMPLETED");
+      assert.equal(parcel2.output?.orderFulfillmentStatusAfter, "FULFILLED");
+      assert.equal(parcel2.output?.lines[0]?.quantity, 1);
+      assert.equal((await ordersRepo.getOrder(orderId))?.fulfillmentStatus, "FULFILLED");
+      assert.equal((await inv.getSlot("WH-WEST", "SKU-SPLIT"))?.quantityOnHand, 4);
+      assert.equal((await inv.getSlot("WH-WEST", "SKU-SPLIT"))?.quantityAllocated, 0);
+
+      // Verify both parcel records are persisted cleanly via listFulfillmentsForOrder
+      const fulfillments = await ordersRepo.listFulfillmentsForOrder(orderId);
+      assert.equal(fulfillments.length, 2);
+      assert.equal(fulfillments[0]?.trackingNumber, "1Z999EAST");
+      assert.equal(fulfillments[0]?.deliveryStatus, "SHIPPED");
+      assert.equal(fulfillments[1]?.trackingNumber, "FX888WEST");
+      assert.equal(fulfillments[1]?.lines[0]?.quantity, 1);
     } finally {
       await pg.close();
     }

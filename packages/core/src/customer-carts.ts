@@ -15,7 +15,7 @@
  *    guest cart `MERGED`.
  */
 
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   calculateCart,
   type Bps,
@@ -39,8 +39,19 @@ import {
   hashAdminPasswordScrypt,
   verifyAdminPasswordConstantTime,
 } from "./admin-auth-rbac.ts";
+import type { OrderRecord } from "./complete-checkout-workflow.ts";
 import { PgCustomersService, type CustomerRecord } from "./customers-ledger.ts";
 import { PgDiscountsAndVouchersService } from "./discounts-vouchers.ts";
+
+export class GuestOrderClaimError extends Error {
+  readonly status: 400 | 401 | 404 | 409;
+
+  constructor(status: GuestOrderClaimError["status"], message: string) {
+    super(message);
+    this.name = "GuestOrderClaimError";
+    this.status = status;
+  }
+}
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -375,6 +386,204 @@ export class PgCustomerAuthAndCartService {
       }
 
       return { ok: true, customer, sessionToken, mergedCart };
+    });
+  }
+
+  /**
+   * Converts a completed guest checkout into a registered member account (or binds it to an
+   * existing matching-email account) after verifying the signed `guestOrderAccessToken`.
+   * Attaches all unclaimed guest orders sharing `guest_email` to the member and clears their
+   * one-time `guest_access_token_hash` so old guest links can no longer bypass member auth.
+   */
+  async claimGuestOrder(params: {
+    readonly orderRef: string;
+    readonly email: string;
+    readonly accessToken: string;
+    readonly passwordPlain?: string;
+    readonly fullName?: string;
+    readonly existingCustomerId?: string;
+  }): Promise<{
+    readonly customer: CustomerRecord;
+    readonly sessionToken: string;
+    readonly claimedOrderIds: readonly string[];
+    readonly claimedOrderCount: number;
+    readonly createdAccount: boolean;
+  }> {
+    const orderRef = params.orderRef.trim();
+    const email = params.email.trim().toLowerCase();
+    const accessToken = params.accessToken.trim();
+    if (!orderRef || !email || !email.includes("@") || !accessToken) {
+      throw new GuestOrderClaimError(
+        400,
+        "orderRef, valid email, and accessToken are required"
+      );
+    }
+
+    const candidateHash = createHash("sha256").update(accessToken, "utf8").digest("hex");
+    const nowIso = new Date().toISOString();
+
+    return await this.pool.withTransaction(async (tx) => {
+      const targetRes = await tx.query<{
+        id: string;
+        customer_id: string | null;
+        guest_email: string | null;
+        guest_access_token_hash: string | null;
+        channel_slug: string;
+        currency_code: string;
+      }>(
+        `SELECT id, customer_id, guest_email, guest_access_token_hash, channel_slug, currency_code
+         FROM orders
+         WHERE (id = $1 OR order_number = $1) AND guest_email = $2
+         FOR UPDATE`,
+        [orderRef, email]
+      );
+      const targetOrder = targetRes.rows[0];
+      if (!targetOrder) {
+        throw new GuestOrderClaimError(404, "Guest order not found");
+      }
+      if (targetOrder.customer_id !== null) {
+        throw new GuestOrderClaimError(409, "Order has already been claimed by an account");
+      }
+      if (
+        !targetOrder.guest_access_token_hash ||
+        !constantTimeHexEqual(candidateHash, targetOrder.guest_access_token_hash)
+      ) {
+        throw new GuestOrderClaimError(401, "Invalid guest order access token");
+      }
+
+      let customer: CustomerRecord | null = null;
+      let sessionVersion = 1;
+      let createdAccount = false;
+
+      if (params.existingCustomerId) {
+        const existing = await this.customersService.getCustomer(params.existingCustomerId, tx);
+        if (!existing || existing.email.toLowerCase() !== email) {
+          throw new GuestOrderClaimError(
+            409,
+            "Signed-in customer email must match the guest order email"
+          );
+        }
+        const credRes = await tx.query<{ session_version: string | number }>(
+          `SELECT session_version FROM customer_credentials WHERE customer_id = $1`,
+          [existing.customerId]
+        );
+        sessionVersion = Number(credRes.rows[0]?.session_version ?? 1);
+        customer = existing;
+      } else {
+        const credRes = await tx.query<{
+          customer_id: string;
+          password_hash: string;
+          is_active: boolean | string;
+          session_version: string | number;
+        }>(
+          `SELECT customer_id, password_hash, is_active, session_version
+           FROM customer_credentials
+           WHERE email = $1`,
+          [email]
+        );
+        const existingCred = credRes.rows[0];
+        if (existingCred) {
+          const isActive =
+            existingCred.is_active === true ||
+            existingCred.is_active === "true" ||
+            existingCred.is_active === "t";
+          if (!isActive || !params.passwordPlain) {
+            throw new GuestOrderClaimError(
+              409,
+              "An account already exists for this email; provide your password or sign in to claim the order"
+            );
+          }
+          const verification = verifyAdminPasswordConstantTime(
+            email,
+            params.passwordPlain,
+            existingCred.password_hash
+          );
+          if (!verification.valid) {
+            throw new GuestOrderClaimError(401, "Invalid password for existing customer account");
+          }
+          customer = await this.customersService.getCustomer(existingCred.customer_id, tx);
+          sessionVersion = Number(existingCred.session_version ?? 1);
+        } else {
+          if (!params.passwordPlain || params.passwordPlain.length < 8) {
+            throw new GuestOrderClaimError(
+              400,
+              "Customer password must be at least 8 characters to create an account"
+            );
+          }
+          const fullName =
+            params.fullName?.trim() || email.split("@")[0] || "Customer";
+          customer = await this.customersService.createCustomer(
+            {
+              email,
+              fullName,
+              defaultChannelSlug: targetOrder.channel_slug,
+              currencyCode: targetOrder.currency_code,
+            },
+            tx
+          );
+          const passwordHash = hashAdminPasswordScrypt(params.passwordPlain);
+          await tx.query(
+            `INSERT INTO customer_credentials (
+               customer_id, email, password_hash, is_active, last_login_at, created_at, updated_at
+             ) VALUES ($1, $2, $3, true, $4::timestamptz, $4::timestamptz, $4::timestamptz)`,
+            [customer.customerId, email, passwordHash, nowIso]
+          );
+          createdAccount = true;
+        }
+      }
+
+      if (!customer) {
+        throw new GuestOrderClaimError(404, "Customer account could not be resolved");
+      }
+
+      // Attach all unclaimed guest orders with the same verified email to this member account.
+      const guestOrdersRes = await tx.query<{
+        id: string;
+        payload_json: string | null;
+      }>(
+        `SELECT id, payload_json
+         FROM orders
+         WHERE guest_email = $1 AND customer_id IS NULL
+         FOR UPDATE`,
+        [email]
+      );
+
+      const claimedOrderIds: string[] = [];
+      for (const row of guestOrdersRes.rows) {
+        let nextPayloadJson: string | null = row.payload_json;
+        if (row.payload_json) {
+          const parsed = deserializeWithBigInt<OrderRecord>(row.payload_json);
+          const updatedRecord: OrderRecord = {
+            ...parsed,
+            customerId: customer.customerId,
+          };
+          nextPayloadJson = serializeWithBigInt(updatedRecord);
+        }
+        await tx.query(
+          `UPDATE orders
+           SET customer_id = $1,
+               guest_access_token_hash = NULL,
+               payload_json = $2::jsonb,
+               updated_at = $3::timestamptz
+           WHERE id = $4`,
+          [customer.customerId, nextPayloadJson, nowIso, row.id]
+        );
+        claimedOrderIds.push(row.id);
+      }
+
+      const sessionToken = this.issueCustomerSessionToken(
+        customer,
+        Math.floor(Date.now() / 1000),
+        sessionVersion
+      );
+
+      return {
+        customer,
+        sessionToken,
+        claimedOrderIds,
+        claimedOrderCount: claimedOrderIds.length,
+        createdAccount,
+      };
     });
   }
 

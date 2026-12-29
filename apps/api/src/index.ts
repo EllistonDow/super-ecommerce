@@ -43,6 +43,7 @@ import {
   buildProcessReturnRefundWorkflow,
   CatalogTaxonomyValidationError,
   CustomerSelfServiceError,
+  GuestOrderClaimError,
   InvalidOrderCursorError,
   listOrderEditsFromPg,
   parseLocalePrefixFromPathname,
@@ -60,10 +61,12 @@ import {
   PgMsiInventoryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
+  PgShippingAndTaxService,
   PgStripePaymentIntentService,
   PgStripeWebhookService,
   PgTransactionalOutboxService,
   ROLE_PERMISSION_MATRIX,
+  ShippingTaxValidationError,
   StripeWebhookVerificationError,
   type AddStoreCreditInput,
   type AdminPermission,
@@ -77,9 +80,14 @@ import {
   type PaymentGatewayStrategy,
   type ProcessReturnRefundInput,
   type SaveCustomerAddressInput,
+  type ShippingRateRequest,
   type StockReservationStatus,
   type SubmitB2bPurchaseOrderInput,
+  type TaxQuoteRequest,
   type UpsertPromotionInput,
+  type UpsertShippingMethodInput,
+  type UpsertTaxClassInput,
+  type UpsertTaxRateInput,
   type UpsertVoucherInput,
 } from "@super-ecommerce/core";
 import {
@@ -441,6 +449,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   });
 
   const taxonomyService = new PgCatalogTaxonomyI18nService(pgPool);
+  const shippingTaxService = new PgShippingAndTaxService(pgPool);
 
   let isReady = false;
   let readyPromise: Promise<void> | null = null;
@@ -624,6 +633,18 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         if (!isReady) await ensureReady();
         return ordersRepo.getOrder(params.orderId);
       },
+      listFulfillments: async (params: { readonly orderId: string }) => {
+        if (!isReady) await ensureReady();
+        return ordersRepo.listFulfillmentsForOrder(params.orderId);
+      },
+      lookupGuest: async (params: {
+        readonly orderRef: string;
+        readonly email: string;
+        readonly accessToken: string;
+      }) => {
+        if (!isReady) await ensureReady();
+        return ordersRepo.lookupGuestOrder(params);
+      },
       analyticsBySku: async (params?: { readonly channelSlug?: string }) => {
         if (!isReady) await ensureReady();
         return ordersRepo.getSkuRevenueAnalytics(params);
@@ -704,6 +725,58 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           return null;
         }
         return found;
+      },
+      claimGuestOrder: async (
+        params: Parameters<typeof customerCartService.claimGuestOrder>[0]
+      ) => {
+        if (!isReady) await ensureReady();
+        return customerCartService.claimGuestOrder(params);
+      },
+    },
+    shipping: {
+      listMethods: async (options?: { channelSlug?: string; includeInactive?: boolean }) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.listShippingMethods(options);
+      },
+      upsertMethod: async (input: UpsertShippingMethodInput) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.upsertShippingMethod(input);
+      },
+      quoteRates: async (request: ShippingRateRequest) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.quoteRates(request);
+      },
+      freeShippingProgress: async (params: {
+        channelSlug: string;
+        subtotalNetAmount: bigint;
+      }) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.calculateFreeShippingProgress(
+          params.channelSlug,
+          params.subtotalNetAmount
+        );
+      },
+    },
+    tax: {
+      listClasses: async () => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.listTaxClasses();
+      },
+      upsertClass: async (input: UpsertTaxClassInput) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.upsertTaxClass(input);
+      },
+      listRates: async (options?: { channelSlug?: string; includeInactive?: boolean }) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.listTaxRates(options);
+      },
+      upsertRate: async (input: UpsertTaxRateInput) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.upsertTaxRate(input);
+      },
+      quote: async (request: TaxQuoteRequest) => {
+        if (!isReady) await ensureReady();
+        return shippingTaxService.quoteTax(request);
       },
     },
     carts: {
@@ -1780,6 +1853,213 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             );
           }
           return jsonResponse({ ok: true, data: found });
+        }
+        case "orders.listFulfillments": {
+          const orderId =
+            typeof body["orderId"] === "string" ? body["orderId"].trim() : "";
+          if (!orderId) {
+            return jsonResponse({ ok: false, error: "orderId is required" }, 400);
+          }
+          const fulfillments = await rpcClient.orders.listFulfillments({ orderId });
+          return jsonResponse({ ok: true, data: fulfillments });
+        }
+        case "orders.lookupGuest": {
+          const orderRef =
+            typeof body["orderRef"] === "string"
+              ? body["orderRef"].trim()
+              : typeof body["orderNumber"] === "string"
+                ? body["orderNumber"].trim()
+                : typeof body["orderId"] === "string"
+                  ? body["orderId"].trim()
+                  : "";
+          const email = typeof body["email"] === "string" ? body["email"].trim() : "";
+          const accessToken =
+            typeof body["accessToken"] === "string" ? body["accessToken"].trim() : "";
+          if (!orderRef || !email || !accessToken) {
+            return jsonResponse(
+              { ok: false, error: "orderRef, email, and accessToken are required" },
+              400
+            );
+          }
+          const found = await rpcClient.orders.lookupGuest({ orderRef, email, accessToken });
+          if (!found) {
+            return jsonResponse({ ok: false, error: "Guest order not found" }, 404);
+          }
+          return jsonResponse({ ok: true, data: found });
+        }
+        case "customers.claimGuestOrder": {
+          try {
+            const orderRef =
+              typeof body["orderRef"] === "string"
+                ? body["orderRef"].trim()
+                : typeof body["orderNumber"] === "string"
+                  ? body["orderNumber"].trim()
+                  : typeof body["orderId"] === "string"
+                    ? body["orderId"].trim()
+                    : "";
+            const email = typeof body["email"] === "string" ? body["email"].trim() : "";
+            const accessToken =
+              typeof body["accessToken"] === "string" ? body["accessToken"].trim() : "";
+            const passwordPlain =
+              typeof body["passwordPlain"] === "string"
+                ? body["passwordPlain"]
+                : typeof body["password"] === "string"
+                  ? body["password"]
+                  : undefined;
+            const fullName =
+              typeof body["fullName"] === "string" ? body["fullName"] : undefined;
+            const existingCustomerId =
+              typeof body["existingCustomerId"] === "string"
+                ? body["existingCustomerId"]
+                : undefined;
+            const claimed = await rpcClient.customers.claimGuestOrder({
+              orderRef,
+              email,
+              accessToken,
+              passwordPlain,
+              fullName,
+              existingCustomerId,
+            });
+            return jsonResponse({ ok: true, data: claimed });
+          } catch (err) {
+            if (err instanceof GuestOrderClaimError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "shipping.listMethods": {
+          const methods = await rpcClient.shipping.listMethods({
+            channelSlug:
+              typeof body["channelSlug"] === "string" ? body["channelSlug"] : undefined,
+            includeInactive: Boolean(body["includeInactive"]),
+          });
+          return jsonResponse({ ok: true, data: methods });
+        }
+        case "shipping.upsertMethod": {
+          try {
+            const method = await rpcClient.shipping.upsertMethod(
+              body as unknown as UpsertShippingMethodInput
+            );
+            return jsonResponse({ ok: true, data: method });
+          } catch (err) {
+            if (err instanceof ShippingTaxValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "shipping.quoteRates": {
+          try {
+            const options = await rpcClient.shipping.quoteRates({
+              channelSlug: String(body["channelSlug"] ?? "us-retail"),
+              currencyCode: String(body["currencyCode"] ?? "USD"),
+              destinationCountry: String(body["destinationCountry"] ?? ""),
+              destinationPostalCode:
+                typeof body["destinationPostalCode"] === "string"
+                  ? body["destinationPostalCode"]
+                  : undefined,
+              totalWeightGrams:
+                typeof body["totalWeightGrams"] === "number" ? body["totalWeightGrams"] : 0,
+              subtotalNetAmount: toBigIntMinor(body["subtotalNetAmount"]),
+            });
+            return jsonResponse({ ok: true, data: options });
+          } catch (err) {
+            if (err instanceof ShippingTaxValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "shipping.freeShippingProgress": {
+          const progress = await rpcClient.shipping.freeShippingProgress({
+            channelSlug: String(body["channelSlug"] ?? "us-retail"),
+            subtotalNetAmount: toBigIntMinor(body["subtotalNetAmount"]),
+          });
+          return jsonResponse({ ok: true, data: progress });
+        }
+        case "tax.listClasses": {
+          const classes = await rpcClient.tax.listClasses();
+          return jsonResponse({ ok: true, data: classes });
+        }
+        case "tax.upsertClass": {
+          try {
+            const cls = await rpcClient.tax.upsertClass(
+              body as unknown as UpsertTaxClassInput
+            );
+            return jsonResponse({ ok: true, data: cls });
+          } catch (err) {
+            if (err instanceof ShippingTaxValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "tax.listRates": {
+          const rates = await rpcClient.tax.listRates({
+            channelSlug:
+              typeof body["channelSlug"] === "string" ? body["channelSlug"] : undefined,
+            includeInactive: Boolean(body["includeInactive"]),
+          });
+          return jsonResponse({ ok: true, data: rates });
+        }
+        case "tax.upsertRate": {
+          try {
+            const rate = await rpcClient.tax.upsertRate(
+              body as unknown as UpsertTaxRateInput
+            );
+            return jsonResponse({ ok: true, data: rate });
+          } catch (err) {
+            if (err instanceof ShippingTaxValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
+        }
+        case "tax.quote": {
+          try {
+            const quote = await rpcClient.tax.quote({
+              channelSlug: String(body["channelSlug"] ?? "us-retail"),
+              currencyCode: String(body["currencyCode"] ?? "USD"),
+              destinationCountry: String(body["destinationCountry"] ?? ""),
+              destinationRegionCode:
+                typeof body["destinationRegionCode"] === "string"
+                  ? body["destinationRegionCode"]
+                  : undefined,
+              destinationPostalCode:
+                typeof body["destinationPostalCode"] === "string"
+                  ? body["destinationPostalCode"]
+                  : undefined,
+              taxClassSlug:
+                typeof body["taxClassSlug"] === "string" ? body["taxClassSlug"] : undefined,
+              subtotalNetAmount: toBigIntMinor(body["subtotalNetAmount"]),
+              shippingNetAmount: toBigIntMinor(body["shippingNetAmount"]),
+            });
+            return jsonResponse({ ok: true, data: quote });
+          } catch (err) {
+            if (err instanceof ShippingTaxValidationError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500
+            );
+          }
         }
         case "inventory.listReservations": {
           const reservations = await rpcClient.inventory.listReservations(
@@ -2998,6 +3278,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     customersService,
     customerSelfService,
     taxonomyService,
+    shippingTaxService,
     paymentIntentService,
     orderEditWorkflow,
     workflowStore,
