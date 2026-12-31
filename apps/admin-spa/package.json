@@ -1,6 +1,6 @@
 {
   "name": "@super-ecommerce/admin-spa",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Modular React 19 + TanStack (Router, Query, Table) Merchant Backoffice & OMS Studio",
