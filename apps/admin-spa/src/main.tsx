@@ -6,6 +6,14 @@ import { createAdminRpcClient } from "./api/rpc-client.ts";
 import { buildAdminRouter } from "./router.tsx";
 import "./styles/app.css";
 
+if (typeof window !== "undefined" && window.location.pathname === "/admin-spa") {
+  window.history.replaceState(
+    null,
+    "",
+    `/admin-spa/${window.location.search}${window.location.hash}`
+  );
+}
+
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {

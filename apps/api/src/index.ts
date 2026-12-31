@@ -21,6 +21,7 @@ import {
   type CartCalculationInput,
 } from "@super-ecommerce/kernel";
 import {
+  HybridCatalogSearchEngine,
   localizeCatalogProjection,
   OfflinePgPool,
   queryCatalogMultilingualPg,
@@ -603,8 +604,26 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           readonly defaultLocale?: string;
         }
       ) => {
-        if (pgPim && !isReady) await ensureReady();
-        const report = await mcpServer.searchPublishedCatalog(query);
+        if (!isReady) await ensureReady();
+        const pgCheck = await pgPool.query<{ product_id: string }>(
+          `SELECT product_id::text AS product_id FROM catalog_channel_projections WHERE channel_slug = $1 LIMIT 1`,
+          [query.channelSlug]
+        );
+        let report;
+        if (pgCheck.rows.length > 0) {
+          const allChannelRes = await queryCatalogMultilingualPg(pgPool, {
+            channelSlug: query.channelSlug,
+            locale: query.locale,
+            defaultLocale: query.defaultLocale,
+            limit: 500,
+          });
+          const engine = new HybridCatalogSearchEngine(
+            allChannelRes.hits.map((hit) => hit.projection)
+          );
+          report = engine.search(query);
+        } else {
+          report = await mcpServer.searchPublishedCatalog(query);
+        }
         if (!query.locale) return report;
         return {
           ...report,
@@ -1798,7 +1817,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.6.0",
+        version: "0.6.1",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1814,7 +1833,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.6.0",
+          version: "0.6.1",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },

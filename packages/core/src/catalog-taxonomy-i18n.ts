@@ -949,7 +949,7 @@ export class PgCatalogTaxonomyI18nService {
       activeChannel = pool.find((c) => c.primaryHost?.toLowerCase() === cleanHost);
     }
     if (!activeChannel) {
-      activeChannel = pool[0]!;
+      activeChannel = pool.find((c) => c.slug === "us-retail") ?? pool[0]!;
     }
 
     const defaultLocale = activeChannel.defaultLocale ?? "en-US";

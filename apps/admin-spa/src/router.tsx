@@ -12,10 +12,8 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient } from "./api/rpc-client.ts";
 import { ValidationAriaSync } from "./components/ValidationSync.tsx";
+import { OverviewPage } from "./routes/OverviewPage.tsx";
 
-const OverviewPage = lazy(() =>
-  import("./routes/OverviewPage.tsx").then((m) => ({ default: m.OverviewPage }))
-);
 const OrdersOmsPage = lazy(() =>
   import("./routes/OrdersOmsPage.tsx").then((m) => ({ default: m.OrdersOmsPage }))
 );
@@ -63,7 +61,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
         <aside className="admin-sidebar" aria-label="Merchant Backoffice Navigation">
           <div className="brand-lockup">
             <span className="brand-title">Super Ecommerce</span>
-            <span className="brand-subtitle">v0.6.0 React 19 + TanStack</span>
+            <span className="brand-subtitle">v0.6.1 React 19 + TanStack</span>
           </div>
           <nav aria-label="Primary sections">
             <ul className="nav-list">
@@ -331,6 +329,9 @@ export function buildAdminRouter(options: {
     routeTree,
     basepath: options.basepath ?? "/admin-spa",
     history,
+    defaultNotFoundComponent: function AdminNotFoundFallback() {
+      return <OverviewPage rpc={options.rpc} />;
+    },
     context: {
       rpc: options.rpc,
       queryClient: options.queryClient,

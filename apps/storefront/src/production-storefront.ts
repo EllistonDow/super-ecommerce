@@ -628,11 +628,27 @@ function renderProductCardHtml(
     ? `<span class="badge-pill badge-green" data-stock-badge>In Stock (${firstVariant.availableQuantity})</span>`
     : `<span class="badge-pill badge-warn" data-stock-badge>Out of Stock</span>`;
 
+  const HIDDEN_CARD_ATTRS = new Set([
+    "saleor_variant_id",
+    "saleor_product_id",
+    "source_container",
+    "variant_id",
+    "product_id",
+    "external_id",
+    "sync_id",
+    "pim_export_id",
+  ]);
+  const formatAttrChipValues = (values: readonly unknown[]): string => {
+    const list = values.map(String).filter(Boolean);
+    if (list.length <= 2) return list.join(", ");
+    return `${list.slice(0, 2).join(", ")} +${list.length - 2}`;
+  };
   const attrChips = Object.entries(projection.mergedAttributes)
+    .filter(([key]) => !HIDDEN_CARD_ATTRS.has(key.toLowerCase()))
     .slice(0, 4)
     .map(
       ([key, values]) =>
-        `<span class="attr-chip mono-meta">${escapeHtml(key)}: ${escapeHtml(values.map(String).join(", "))}</span>`
+        `<span class="attr-chip mono-meta">${escapeHtml(key)}: ${escapeHtml(formatAttrChipValues(values))}</span>`
     )
     .join("");
 
@@ -1368,6 +1384,47 @@ export function renderProductionStorefrontHtml(
       return created;
     }
 
+    var HIDDEN_ATTRS = {
+      saleor_variant_id: true,
+      saleor_product_id: true,
+      source_container: true,
+      variant_id: true,
+      product_id: true,
+      external_id: true,
+      sync_id: true,
+      pim_export_id: true
+    };
+    function formatChipValues(values) {
+      var list = Array.isArray(values) ? values.map(String).filter(Boolean) : [String(values)];
+      if (list.length <= 2) return list.join(", ");
+      return list.slice(0, 2).join(", ") + " +" + (list.length - 2);
+    }
+    function resolveSubtotalMinor(pricing) {
+      if (!pricing) return "0";
+      if (pricing.subtotalNetAmount !== undefined && pricing.subtotalNetAmount !== null) {
+        return pricing.subtotalNetAmount;
+      }
+      if (pricing.merchandiseGrossAmount !== undefined && pricing.merchandiseGrossAmount !== null) {
+        return pricing.merchandiseGrossAmount;
+      }
+      var totalNet = toBigIntSafe(pricing.totalNetAmount || "0");
+      var shipNet = toBigIntSafe(pricing.shippingNetAmount || "0");
+      return (totalNet >= shipNet ? totalNet - shipNet : totalNet).toString();
+    }
+    function resolveDiscountMinor(pricing) {
+      if (!pricing) return "0";
+      if (pricing.totalDiscountAmount !== undefined && pricing.totalDiscountAmount !== null) {
+        return pricing.totalDiscountAmount;
+      }
+      var disc = toBigIntSafe(pricing.shippingDiscountAmount || "0");
+      var lines = Array.isArray(pricing.lines) ? pricing.lines : [];
+      for (var i = 0; i < lines.length; i++) {
+        disc += toBigIntSafe(lines[i].lineDiscountAmount || "0");
+        disc += toBigIntSafe(lines[i].allocatedOrderDiscountAmount || "0");
+      }
+      return disc.toString();
+    }
+
     var catalogById = {};
     INITIAL_PROJECTIONS.forEach(function (p) { catalogById[p.productId] = p; });
 
@@ -1398,9 +1455,12 @@ export function renderProductionStorefrontHtml(
           ? '<span class="badge-pill badge-green" data-stock-badge>In Stock (' + Number(first.availableQuantity) + ")</span>"
           : '<span class="badge-pill badge-warn" data-stock-badge>Out of Stock</span>';
 
-        var attrsHtml = Object.entries(p.mergedAttributes || {}).slice(0, 4).map(function (entry) {
-          return '<span class="attr-chip mono-meta">' + escapeHtml(entry[0]) + ": " + escapeHtml((entry[1] || []).join(", ")) + "</span>";
-        }).join("");
+        var attrsHtml = Object.entries(p.mergedAttributes || {})
+          .filter(function (entry) { return !HIDDEN_ATTRS[String(entry[0]).toLowerCase()]; })
+          .slice(0, 4)
+          .map(function (entry) {
+            return '<span class="attr-chip mono-meta">' + escapeHtml(entry[0]) + ": " + escapeHtml(formatChipValues(entry[1] || [])) + "</span>";
+          }).join("");
 
         var optionsHtml = variants.map(function (v) {
           var vInStock = Boolean(v.isInStock) && Number(v.availableQuantity) > 0;
@@ -1513,8 +1573,8 @@ export function renderProductionStorefrontHtml(
       }
 
       var pricing = cart.pricing || {};
-      var subVal = pricing.subtotalNetAmount !== undefined ? pricing.subtotalNetAmount : pricing.merchandiseGrossAmount || "0";
-      var discVal = pricing.totalDiscountAmount || "0";
+      var subVal = resolveSubtotalMinor(pricing);
+      var discVal = resolveDiscountMinor(pricing);
       var taxVal = pricing.totalTaxAmount || "0";
       var totalVal = pricing.totalGrossAmount || "0";
 
@@ -1673,10 +1733,11 @@ export function renderProductionStorefrontHtml(
       document.getElementById("pdp-modal-slug").textContent = "Slug: " + prod.productSlug + " | Channel: " + prod.channelSlug;
       var attrsEl = document.getElementById("pdp-modal-attrs");
       var attrs = prod.mergedAttributes || {};
-      attrsEl.innerHTML = Object.keys(attrs).map(function (key) {
-        var vals = Array.isArray(attrs[key]) ? attrs[key].join(", ") : String(attrs[key]);
-        return '<span class="attr-chip mono-meta">' + escapeHtml(key) + ": " + escapeHtml(vals) + "</span>";
-      }).join("");
+      attrsEl.innerHTML = Object.keys(attrs)
+        .filter(function (key) { return !HIDDEN_ATTRS[String(key).toLowerCase()]; })
+        .map(function (key) {
+          return '<span class="attr-chip mono-meta">' + escapeHtml(key) + ": " + escapeHtml(formatChipValues(attrs[key])) + "</span>";
+        }).join("");
       var variants = Array.isArray(prod.variantsSnapshot) ? prod.variantsSnapshot : [];
       var variantsEl = document.getElementById("pdp-modal-variants");
       if (variants.length === 0) {
@@ -1750,8 +1811,8 @@ export function renderProductionStorefrontHtml(
         var defaultMaxQty = pricingLines[0] ? Math.max(1, Number(pricingLines[0].quantity || 1)) : 1;
         bodyEl.innerHTML =
           '<div class="quote-box">' +
-            '<div class="row-between"><span>Subtotal</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.subtotalNetAmount || "0", currency)) + "</span></div>" +
-            '<div class="row-between"><span>Discounts</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.totalDiscountAmount || "0", currency)) + "</span></div>" +
+            '<div class="row-between"><span>Subtotal</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(resolveSubtotalMinor(pricing), currency)) + "</span></div>" +
+            '<div class="row-between"><span>Discounts</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(resolveDiscountMinor(pricing), currency)) + "</span></div>" +
             '<div class="row-between"><span>Tax</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.totalTaxAmount || "0", currency)) + "</span></div>" +
             '<div class="row-between"><span>Shipping</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(pricing.shippingGrossAmount || pricing.shippingNetAmount || "0", currency)) + "</span></div>" +
             '<div class="row-between" style="font-weight:700;"><span>Total Captured</span><span class="mono-meta">' + escapeHtml(formatMinorBigInt(order.paymentCapturedAmount || pricing.totalGrossAmount || "0", currency)) + "</span></div>" +
@@ -1845,8 +1906,8 @@ export function renderProductionStorefrontHtml(
       document.getElementById("quote-currency-badge").textContent = currency;
       document.getElementById("quote-checkout-id").textContent = quote.checkoutId;
       document.getElementById("quote-intent-id").textContent = quote.paymentIntentId;
-      document.getElementById("quote-subtotal").textContent = formatMinorBigInt(pricing.subtotalNetAmount || "0", currency);
-      document.getElementById("quote-discount").textContent = formatMinorBigInt(pricing.totalDiscountAmount || "0", currency);
+      document.getElementById("quote-subtotal").textContent = formatMinorBigInt(resolveSubtotalMinor(pricing), currency);
+      document.getElementById("quote-discount").textContent = formatMinorBigInt(resolveDiscountMinor(pricing), currency);
       document.getElementById("quote-tax").textContent = formatMinorBigInt(pricing.totalTaxAmount || "0", currency);
       document.getElementById("quote-shipping").textContent = formatMinorBigInt(pricing.shippingGrossAmount || pricing.shippingNetAmount || "0", currency);
       document.getElementById("quote-total").textContent = formatMinorBigInt(quote.amount || pricing.totalGrossAmount || "0", currency);

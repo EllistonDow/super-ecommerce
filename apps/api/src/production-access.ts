@@ -373,19 +373,41 @@ function demoAdmin(email: string, id?: string): boolean {
 }
 
 function loginPage(status = 200): Response {
-  const message = status === 401 ? '<p role="alert">Email or password is incorrect.</p>' : "";
+  const message = status === 401 ? '<p role="alert" class="alert">Email or password is incorrect.</p>' : "";
   return new Response(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · Admin Studio</title></head><body><main><h1>Sign in to Admin Studio</h1>${message}
+<title>Sign in · Admin Studio</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #f8fafc; color: #090d16; }
+  main { width: min(400px, 100%); background: #fff; border: 1px solid #e2e8f0;
+    border-radius: 12px; padding: 28px 24px; box-shadow: 0 10px 30px rgba(9, 13, 22, 0.06); }
+  h1 { margin: 0 0 6px; font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; }
+  .sub { margin: 0 0 20px; font-size: 0.85rem; color: #64748b; }
+  .alert { margin: 0 0 14px; padding: 10px 12px; border-radius: 8px; font-size: 0.84rem;
+    background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; }
+  label { display: block; font-size: 0.8rem; font-weight: 600; color: #334155; margin-bottom: 6px; }
+  input { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px;
+    font-size: 0.92rem; color: #090d16; background: #fff; }
+  input:focus { outline: 2px solid #2563eb; outline-offset: 1px; border-color: #2563eb; }
+  .field { margin-bottom: 14px; }
+  button { width: 100%; padding: 10px 14px; border: 0; border-radius: 8px; cursor: pointer;
+    font-size: 0.92rem; font-weight: 600; background: #090d16; color: #fff; }
+  button:hover { background: #2563eb; }
+</style></head><body><main>
+<h1>Sign in to Admin Studio</h1>
+<p class="sub">Super Ecommerce merchant backoffice</p>${message}
 <form method="post" action="${ADMIN_LOGIN_PATH}">
-<p><label>Email <input type="email" name="email" autocomplete="username" required></label></p>
-<p><label>Password <input type="password" name="password" autocomplete="current-password" required></label></p>
+<div class="field"><label for="email">Email</label><input id="email" type="email" name="email" autocomplete="username" required></div>
+<div class="field"><label for="password">Password</label><input id="password" type="password" name="password" autocomplete="current-password" required></div>
 <button type="submit">Sign in</button></form></main></body></html>`, {
     status,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
-      "content-security-policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     },
   });
 }
@@ -671,7 +693,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
     }
     const headers = new Headers({ "set-cookie": cookie(result.sessionToken, 8 * 3600), "cache-control": "no-store" });
     if (form) {
-      headers.set("location", "/admin-spa");
+      headers.set("location", "/admin-spa/");
       return new Response(null, { status: 303, headers });
     }
     return Response.json({ ok: true, data: { sessionToken: result.sessionToken, principal: result.principal } }, { headers });
@@ -721,6 +743,13 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         return admin.status === 401 ? new Response(null, {
           status: 303, headers: { location: ADMIN_LOGIN_PATH, "cache-control": "no-store" },
         }) : admin;
+      }
+      if (pathname === "/admin-spa") {
+        const search = new URL(request.url).search;
+        return new Response(null, {
+          status: 303,
+          headers: { location: `/admin-spa/${search}`, "cache-control": "no-store" },
+        });
       }
       return noStore(await core.fetch(request));
     }

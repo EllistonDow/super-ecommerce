@@ -53,7 +53,7 @@ export function evaluateProductionEnvReadiness(
       severity: "CRITICAL",
       status: "FAIL",
       summary: "PostgreSQL wire protocol or password is not configured for production",
-      remediation: "Set SUPER_PG_USE_WIRE=1, SUPER_PG_HOST, SUPER_PG_DATABASE, SUPER_PG_USER, and a strong SUPER_PG_PASSWORD (>= 8 chars).",
+      remediation: "Set SUPER_PG_USE_WIRE=1, SUPER_PG_HOST, SUPER_PG_DB, SUPER_PG_USER, and a strong SUPER_PG_PASSWORD (>= 8 chars).",
     });
   }
 

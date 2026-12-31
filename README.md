@@ -118,7 +118,7 @@ flowchart TB
 
 ```text
 super-ecommerce/
-├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.6.0)
+├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.6.1)
 ├── package.json / tsconfig.base.json    # Node 22 npm workspaces root
 ├── Dockerfile / docker-compose.yml      # Multi-stage Rust + SPA + Node runtime & Compose stack
 ├── dev.sh                               # Apple Container PG + bootstrap + API local launcher
@@ -355,7 +355,7 @@ npm run mcp
 
 ## Verification & Test Status
 
-Verified locally in `v0.6.0` (including live PostgreSQL via Apple Container `super-postgres` and full Rust/TypeScript/SPA suites):
+Verified locally in `v0.6.1` (including live PostgreSQL via Apple Container `super-postgres`, full Rust/TypeScript/SPA suites, and live Chromium E2E):
 
 - **SPA Build (`npm run build:spa`)**: `tsc --noEmit && vite build` passed (`187 modules transformed`).
 - **Rust Workspace (`npm run test:rust`)**: **`17 / 17` Passed** (`commerce_kernel`: 16, `kernel_wasm`: 1).
