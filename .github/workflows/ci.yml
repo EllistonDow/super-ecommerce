@@ -91,6 +91,22 @@ jobs:
       - name: Run configurator diff smoke test
         run: npm run configurator diff
 
+      - name: Run production env-doctor smoke test
+        env:
+          SUPER_PG_USE_WIRE: "1"
+          SUPER_PG_HOST: 127.0.0.1
+          SUPER_PG_DB: super_ecommerce
+          SUPER_PG_USER: super
+          SUPER_PG_PASSWORD: ci-strong-password-placeholder
+          SUPER_ADMIN_SESSION_SECRET: ci-admin-session-secret-minimum-32-bytes-ok
+          SUPER_CUSTOMER_SESSION_SECRET: ci-customer-session-secret-minimum-32-bytes-ok
+          STRIPE_SECRET_KEY: sk_test_ci_placeholder
+          STRIPE_WEBHOOK_SECRET: whsec_ci_placeholder_secret
+          SUPER_CHECKOUT_CHANNEL: us-retail
+          SUPER_CHECKOUT_TAX_RATE_BPS: "825"
+          SUPER_CHECKOUT_SHIPPING_MINOR: "0"
+        run: npm run doctor
+
   postgres-integration:
     name: PostgreSQL 17 Live Integration Tests
     runs-on: ubuntu-latest
@@ -197,6 +213,11 @@ jobs:
               cat /tmp/healthz.json
               grep -q '"database":"postgres"' /tmp/healthz.json
               grep -q '"pgVersion":"17\.' /tmp/healthz.json
+              curl -fsS http://127.0.0.1:4100/robots.txt | grep -q 'Sitemap:'
+              curl -fsS http://127.0.0.1:4100/sitemap.xml | grep -q '<urlset'
+              test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/products/%E0%A4%A)" = "400"
+              test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/admin-spa)" = "303"
+              test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4100/graphql -H 'content-type: application/json' -d '{"query":"mutation { foo }"}')" = "400"
               exit 0
             fi
             sleep 1

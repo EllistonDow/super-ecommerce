@@ -118,7 +118,7 @@ flowchart TB
 
 ```text
 super-ecommerce/
-├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.7.1)
+├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.7.2)
 ├── package.json / tsconfig.base.json    # Node 22 npm workspaces root
 ├── Dockerfile / docker-compose.yml      # Multi-stage Rust + SPA + Node runtime & Compose stack
 ├── dev.sh                               # Apple Container PG + bootstrap + API local launcher
@@ -243,7 +243,7 @@ Visit the running surfaces:
   7. `Discounts` (persisted vouchers & promotions CRUD)
   8. `PIM Integration` (channel publication status & ingestion audit trail)
   9. `MCP Copilot` (interactive `/mcp` JSON-RPC 2.0 tool runner)
-- **Legacy SSR Admin Backoffice**: [http://localhost:4100/admin](http://localhost:4100/admin)
+- **Legacy SSR Admin Backoffice (deprecated, frozen)**: [http://localhost:4100/admin](http://localhost:4100/admin) — use `/admin-spa/` for all active operations
 - **API & Telemetry**: `/healthz`, `/openapi.json`, `/metrics`, `/api/admin/events`, `/mcp`, `/graphql`
 
 ---
@@ -355,7 +355,7 @@ npm run mcp
 
 ## Verification & Test Status
 
-Verified locally in `v0.7.1` (including live PostgreSQL via Apple Container `super-postgres`, full Rust/TypeScript/SPA suites, and live Chromium E2E):
+Verified locally in `v0.7.2` (including live PostgreSQL via Apple Container `super-postgres`, full Rust/TypeScript/SPA suites, and live Chromium E2E):
 
 - **SPA Build (`npm run build:spa`)**: `tsc --noEmit && vite build` passed (`187 modules transformed`).
 - **Rust Workspace (`npm run test:rust`)**: **`17 / 17` Passed** (`commerce_kernel`: 16, `kernel_wasm`: 1).

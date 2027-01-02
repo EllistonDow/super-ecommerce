@@ -104,7 +104,7 @@ The repository uses **npm workspaces** (`Node.js >= 22.0.0` with `--experimental
 | **API & Worker** | `apps/api` | Hono HTTP gateway (`index.ts`), `dev-server.ts`, `prod-server.ts`, `production-access.ts`, `production-checkout.ts`, `provision-admin.ts`, `telemetry.ts`, and `worker.ts`. |
 | **Storefront** | `apps/storefront` | Production zero-demo storefront (`production-storefront.ts`) mounted at `GET /` plus SSR PDP/checkout/RMA routes (`pdp-checkout-rma.ts`). |
 | **Admin Studio SPA** | `apps/admin-spa` | React 19 + TanStack Router/Query/Table backoffice served at `/admin-spa` with zero-float `BigInt` formatting (`src/lib/money.ts`) and typed `AdminRpcClient`. |
-| **Legacy Admin** | `apps/admin` | Multi-route SSR backoffice mounted at `/admin`. |
+| **Legacy Admin** | `apps/admin` | **Deprecated / frozen** multi-route SSR backoffice mounted at `/admin`; retained temporarily for compatibility while all new operations live in `apps/admin-spa`. |
 
 ---
 

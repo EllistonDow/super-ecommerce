@@ -203,49 +203,56 @@ describe("Full-Stack HTTP Server against Real PostgreSQL 17", () => {
     const adminHeaders = { "content-type": "application/json", authorization: `Bearer ${adminToken}` };
 
     const channelSlug = `pg17-ch-${suffix}`;
-    const chRes = await gateway.fetch(
-      new Request("http://localhost/rpc/channels.upsert", {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({
-          slug: channelSlug,
-          name: "PG17 Live Channel",
-          currencyCode: "USD",
-          defaultCountry: "US",
-        }),
-      })
-    );
-    assert.equal(chRes.status, 200);
-
     const voucherCode = `PG17_${suffix.toUpperCase()}`;
-    const vRes = await gateway.fetch(
-      new Request("http://localhost/rpc/discounts.upsertVoucher", {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({
-          code: voucherCode,
-          discountType: "PERCENTAGE",
-          discountValue: "1000",
-          channelSlug,
-          usageLimit: 2,
-          isActive: true,
-        }),
-      })
-    );
-    assert.equal(vRes.status, 200);
+    try {
+      const chRes = await gateway.fetch(
+        new Request("http://localhost/rpc/channels.upsert", {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            slug: channelSlug,
+            name: "PG17 Live Channel",
+            currencyCode: "USD",
+            defaultCountry: "US",
+          }),
+        })
+      );
+      assert.equal(chRes.status, 200);
 
-    const metricsRes = await gateway.fetch(
-      new Request("http://localhost/metrics", { headers: { authorization: `Bearer ${adminToken}` } })
-    );
-    assert.equal(metricsRes.status, 200);
-    assert.match(await metricsRes.text(), /super_commerce_http_requests_total/);
+      const vRes = await gateway.fetch(
+        new Request("http://localhost/rpc/discounts.upsertVoucher", {
+          method: "POST",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            code: voucherCode,
+            discountType: "PERCENTAGE",
+            discountValue: "1000",
+            channelSlug,
+            usageLimit: 2,
+            isActive: true,
+          }),
+        })
+      );
+      assert.equal(vRes.status, 200);
 
-    // Verify migration 0007 + 0008 columns exist in real PostgreSQL 17 information_schema
-    const colRes = await pool.query<{ column_name: string }>(
-      `SELECT column_name FROM information_schema.columns
-       WHERE table_name = 'production_checkouts'
-         AND column_name IN ('checkout_id', 'voucher_code', 'voucher_consumed')`
-    );
-    assert.equal(colRes.rows.length, 3);
+      const metricsRes = await gateway.fetch(
+        new Request("http://localhost/metrics", { headers: { authorization: `Bearer ${adminToken}` } })
+      );
+      assert.equal(metricsRes.status, 200);
+      assert.match(await metricsRes.text(), /super_commerce_http_requests_total/);
+
+      // Verify migration 0007 + 0008 columns exist in real PostgreSQL 17 information_schema
+      const colRes = await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_name = 'production_checkouts'
+           AND column_name IN ('checkout_id', 'voucher_code', 'voucher_consumed')`
+      );
+      assert.equal(colRes.rows.length, 3);
+    } finally {
+      // Remove ephemeral test fixtures so repeated pg-live runs never clutter the storefront switcher.
+      await pool.query(`DELETE FROM vouchers WHERE code = $1`, [voucherCode]).catch(() => {});
+      await pool.query(`DELETE FROM channels WHERE slug = $1`, [channelSlug]).catch(() => {});
+      await pool.query(`DELETE FROM admin_users WHERE email = $1`, [adminUser.email]).catch(() => {});
+    }
   });
 });
