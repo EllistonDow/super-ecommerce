@@ -1817,7 +1817,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.6.1",
+        version: "0.7.0",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1833,7 +1833,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.6.1",
+          version: "0.7.0",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -3690,6 +3690,42 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             );
           }
         }
+        case "reviews.listAll": {
+          const statusFilter =
+            typeof body["status"] === "string" &&
+            ["PENDING", "PUBLISHED", "REJECTED"].includes(body["status"])
+              ? body["status"]
+              : undefined;
+          const limit = Math.min(200, Math.max(1, Number(body["limit"] ?? 100)));
+          const res = statusFilter
+            ? await pgPool.query<Record<string, unknown>>(
+                `SELECT id, product_id, order_id, customer_id, author_name, rating, title, body, is_verified_purchase, status, created_at
+                 FROM product_reviews WHERE status = $1 ORDER BY created_at DESC LIMIT $2`,
+                [statusFilter, limit]
+              )
+            : await pgPool.query<Record<string, unknown>>(
+                `SELECT id, product_id, order_id, customer_id, author_name, rating, title, body, is_verified_purchase, status, created_at
+                 FROM product_reviews ORDER BY created_at DESC LIMIT $1`,
+                [limit]
+              );
+          const rows = res.rows.map((r) => ({
+            reviewId: String(r["id"]),
+            productId: String(r["product_id"]),
+            orderId: r["order_id"] ? String(r["order_id"]) : undefined,
+            customerId: String(r["customer_id"]),
+            authorName: String(r["author_name"]),
+            rating: Number(r["rating"]),
+            title: String(r["title"]),
+            body: String(r["body"]),
+            isVerifiedPurchase:
+              r["is_verified_purchase"] === true ||
+              r["is_verified_purchase"] === "true" ||
+              r["is_verified_purchase"] === "t",
+            status: String(r["status"]),
+            createdAt: String(r["created_at"]),
+          }));
+          return jsonResponse({ ok: true, data: rows });
+        }
         case "reviews.moderate": {
           try {
             const review = await rpcClient.reviews.moderate({
@@ -3706,6 +3742,27 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
               500
             );
           }
+        }
+        case "wishlist.getTopProducts": {
+          const limit = Math.min(100, Math.max(1, Number(body["limit"] ?? 20)));
+          const res = await pgPool.query<{ product_id: string; channel_slug: string }>(
+            `SELECT product_id, channel_slug FROM customer_wishlists ORDER BY created_at DESC LIMIT 1000`
+          );
+          const counts = new Map<string, { productId: string; channelSlug: string; saveCount: number }>();
+          for (const row of res.rows) {
+            const key = `${row.product_id}::${row.channel_slug}`;
+            const cur = counts.get(key) ?? {
+              productId: String(row.product_id),
+              channelSlug: String(row.channel_slug),
+              saveCount: 0,
+            };
+            cur.saveCount++;
+            counts.set(key, cur);
+          }
+          const top = [...counts.values()]
+            .sort((a, b) => b.saveCount - a.saveCount)
+            .slice(0, limit);
+          return jsonResponse({ ok: true, data: top });
         }
         case "wishlist.list": {
           const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
@@ -3837,6 +3894,24 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
               500
             );
           }
+        }
+        case "loyalty.listAccounts": {
+          const limit = Math.min(200, Math.max(1, Number(body["limit"] ?? 100)));
+          const res = await pgPool.query<Record<string, unknown>>(
+            `SELECT customer_id, points_balance, lifetime_points_earned, tier, updated_at
+             FROM loyalty_accounts
+             ORDER BY lifetime_points_earned DESC
+             LIMIT $1`,
+            [limit]
+          );
+          const accounts = res.rows.map((r) => ({
+            customerId: String(r["customer_id"]),
+            pointsBalance: String(r["points_balance"] ?? "0"),
+            lifetimePointsEarned: String(r["lifetime_points_earned"] ?? "0"),
+            tier: String(r["tier"] ?? "BRONZE"),
+            updatedAt: String(r["updated_at"]),
+          }));
+          return jsonResponse({ ok: true, data: accounts });
         }
         case "loyalty.getAccount": {
           const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";

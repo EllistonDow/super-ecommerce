@@ -185,7 +185,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       <section className="kpi-grid" aria-label="Key Financial and Engine Indicators" style={{ marginTop: "1.25rem" }}>
         <div className="card">
           <div className="kpi-label">Engine & Storage</div>
-          <div className="kpi-value">{healthQuery.data?.version ?? "0.6.1"}</div>
+          <div className="kpi-value">{healthQuery.data?.version ?? "0.7.0"}</div>
           <div className="kpi-meta">
             DB: {healthQuery.data?.database ?? "loading"} ({healthQuery.data?.pgVersion ?? "Offline AST / PG17"})
           </div>
@@ -233,6 +233,73 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </div>
         </div>
       </section>
+
+      {skuRows.length > 0 ? (() => {
+        const topSkus = skuRows.slice(0, 6);
+        const maxGross = topSkus.reduce((max, row) => {
+          const val = BigInt(row.totalGrossAmount || "0");
+          return val > max ? val : max;
+        }, 1n);
+        return (
+          <section className="card chart-card" aria-label="SKU Revenue Distribution Chart">
+            <div className="chart-header">
+              <h2>Top SKU Gross Revenue ({currencyCode})</h2>
+              <span className="kpi-meta">Zero-float BigInt proportional bars</span>
+            </div>
+            <svg
+              className="chart-svg"
+              viewBox="0 0 600 180"
+              role="img"
+              aria-label="Bar chart showing top SKU gross revenue"
+            >
+              {topSkus.map((row, idx) => {
+                const val = BigInt(row.totalGrossAmount || "0");
+                const ratioBp = Number((val * 1000n) / (maxGross > 0n ? maxGross : 1n));
+                const barHeight = Math.max(6, Math.round((ratioBp / 1000) * 116));
+                const slotW = 600 / topSkus.length;
+                const barW = Math.min(64, slotW * 0.62);
+                const x = idx * slotW + (slotW - barW) / 2;
+                const y = 138 - barHeight;
+                const label =
+                  row.variantId.length > 14 ? `${row.variantId.slice(0, 12)}…` : row.variantId;
+                return (
+                  <g key={`${row.variantId}:${row.channelSlug}`}>
+                    <rect
+                      x={x}
+                      y={y}
+                      width={barW}
+                      height={barHeight}
+                      rx={6}
+                      fill="var(--brand)"
+                      opacity={0.9}
+                    />
+                    <text
+                      x={x + barW / 2}
+                      y={156}
+                      textAnchor="middle"
+                      fontSize="10"
+                      fill="var(--text-muted)"
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {label}
+                    </text>
+                    <text
+                      x={x + barW / 2}
+                      y={Math.max(12, y - 6)}
+                      textAnchor="middle"
+                      fontSize="10"
+                      fill="var(--text-primary)"
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {formatMinorUnits(row.totalGrossAmount, row.currencyCode)}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </section>
+        );
+      })() : null}
 
       <div style={{ marginTop: "1.5rem" }} className="table-wrapper" tabIndex={0} role="region" aria-labelledby={ledgerCaptionId}>
         <table

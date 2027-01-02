@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useState } from "react";
 import {
   createBrowserHistory,
   createMemoryHistory,
@@ -12,7 +12,15 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient } from "./api/rpc-client.ts";
 import { ValidationAriaSync } from "./components/ValidationSync.tsx";
+import { ToastProvider } from "./components/Toast.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
 import { OverviewPage } from "./routes/OverviewPage.tsx";
+
+const GrowthEngagementPage = lazy(() =>
+  import("./routes/GrowthEngagementPage.tsx").then((m) => ({
+    default: m.GrowthEngagementPage,
+  }))
+);
 
 const OrdersOmsPage = lazy(() =>
   import("./routes/OrdersOmsPage.tsx").then((m) => ({ default: m.OrdersOmsPage }))
@@ -55,15 +63,42 @@ export interface AdminRouterContext {
 
 const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
   component: function AdminRootLayout() {
+    const [mobileNavOpen, setMobileNavOpen] = useState(false);
+    const closeMobileNav = () => setMobileNavOpen(false);
     return (
-      <div className="admin-shell">
-        <ValidationAriaSync />
-        <aside className="admin-sidebar" aria-label="Merchant Backoffice Navigation">
-          <div className="brand-lockup">
-            <span className="brand-title">Super Ecommerce</span>
-            <span className="brand-subtitle">v0.6.1 React 19 + TanStack</span>
-          </div>
-          <nav aria-label="Primary sections">
+      <ToastProvider>
+        <div className="mobile-topbar">
+          <button
+            type="button"
+            className="btn"
+            aria-label="Toggle navigation menu"
+            aria-expanded={mobileNavOpen}
+            onClick={() => setMobileNavOpen((prev) => !prev)}
+          >
+            ☰ Menu
+          </button>
+          <span className="brand-title">Super Ecommerce</span>
+          <span className="mono" style={{ fontSize: "0.75rem" }}>
+            v0.7.0
+          </span>
+        </div>
+        <div
+          className={mobileNavOpen ? "mobile-nav-backdrop open" : "mobile-nav-backdrop"}
+          aria-hidden="true"
+          onClick={closeMobileNav}
+        />
+        <div className="admin-shell">
+          <ValidationAriaSync />
+          <aside
+            className={mobileNavOpen ? "admin-sidebar mobile-open" : "admin-sidebar"}
+            aria-label="Merchant Backoffice Navigation"
+          >
+            <div className="brand-lockup">
+              <span className="brand-title">Super Ecommerce</span>
+              <span className="brand-subtitle">v0.7.0 React 19 + TanStack</span>
+            </div>
+            <CommandPalette />
+            <nav aria-label="Primary sections" onClick={closeMobileNav}>
             <ul className="nav-list">
               <li>
                 <Link
@@ -100,6 +135,15 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   activeProps={{ "aria-current": "page" }}
                 >
                   <span>MSI &amp; Saga Outbox</span>
+                </Link>
+              </li>
+              <li>
+                <Link
+                  to="/growth"
+                  className="nav-link"
+                  activeProps={{ "aria-current": "page" }}
+                >
+                  <span>Reviews &amp; Loyalty</span>
                 </Link>
               </li>
               <li>
@@ -187,7 +231,8 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
             <Outlet />
           </Suspense>
         </main>
-      </div>
+        </div>
+      </ToastProvider>
     );
   },
 });
@@ -300,11 +345,21 @@ const settingsRoute = createRoute({
   },
 });
 
+const growthRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/growth",
+  component: function GrowthRouteComponent() {
+    const { rpc } = growthRoute.useRouteContext();
+    return <GrowthEngagementPage rpc={rpc} />;
+  },
+});
+
 const routeTree = rootRoute.addChildren([
   overviewRoute,
   ordersRoute,
   cartsPaymentsRoute,
   inventoryRoute,
+  growthRoute,
   mcpRoute,
   pimRoute,
   b2bRoute,

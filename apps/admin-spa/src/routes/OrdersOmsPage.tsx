@@ -11,14 +11,19 @@ import {
 import type { AdminRpcClient, OrderSummaryDto } from "../api/rpc-client.ts";
 import { formatMinorUnits, parseBigIntMinor, parseDecimalToMinorUnits } from "../lib/money.ts";
 import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
+import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
+import { useToast } from "../components/Toast.tsx";
 
 const columnHelper = createColumnHelper<OrderSummaryDto>();
 
 export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   const queryClient = useQueryClient();
+  const toast = useToast();
   const ordersCaptionId = useId();
   const editsCaptionId = useId();
   const rmaQueueCaptionId = useId();
+  const [confirmRejectRmaId, setConfirmRejectRmaId] = useState<string | null>(null);
+  const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState("");
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -549,14 +554,9 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                           </button>
                           <button
                             type="button"
-                            className="btn"
+                            className="btn btn-danger"
                             disabled={executeRmaMutation.isPending || decideRmaMutation.isPending}
-                            onClick={() =>
-                              decideRmaMutation.mutate({
-                                requestId: req.requestId,
-                                decision: "REJECTED",
-                              })
-                            }
+                            onClick={() => setConfirmRejectRmaId(req.requestId)}
                           >
                             Reject
                           </button>
@@ -578,14 +578,9 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                           </button>
                           <button
                             type="button"
-                            className="btn"
+                            className="btn btn-danger"
                             disabled={decideRmaMutation.isPending}
-                            onClick={() =>
-                              decideRmaMutation.mutate({
-                                requestId: req.requestId,
-                                decision: "REJECTED",
-                              })
-                            }
+                            onClick={() => setConfirmRejectRmaId(req.requestId)}
                           >
                             Reject
                           </button>
@@ -831,9 +826,9 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                   {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
                     <button
                       type="button"
-                      className="btn"
+                      className="btn btn-danger"
                       disabled={cancelMutation.isPending}
-                      onClick={() => cancelMutation.mutate(selectedOrderQuery.data!.orderId)}
+                      onClick={() => setConfirmCancelOrderId(selectedOrderQuery.data!.orderId)}
                     >
                       {cancelMutation.isPending ? "Cancelling..." : "Cancel Order"}
                     </button>
@@ -974,6 +969,43 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </div>
         </form>
       </LightDismissDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmRejectRmaId)}
+        title="Reject customer request?"
+        description="This closes the self-service request without issuing a refund or cancelling the order."
+        confirmLabel="Reject Request"
+        destructive
+        pending={decideRmaMutation.isPending}
+        onCancel={() => setConfirmRejectRmaId(null)}
+        onConfirm={() => {
+          if (confirmRejectRmaId) {
+            decideRmaMutation.mutate({
+              requestId: confirmRejectRmaId,
+              decision: "REJECTED",
+            });
+            toast.info(`Rejecting request ${confirmRejectRmaId}...`);
+            setConfirmRejectRmaId(null);
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmCancelOrderId)}
+        title="Cancel this order?"
+        description="This executes the cancellation Saga, releases unfulfilled stock allocations, and voids/refunds captured payment."
+        confirmLabel="Confirm Cancellation"
+        destructive
+        pending={cancelMutation.isPending}
+        onCancel={() => setConfirmCancelOrderId(null)}
+        onConfirm={() => {
+          if (confirmCancelOrderId) {
+            cancelMutation.mutate(confirmCancelOrderId);
+            toast.info(`Submitting cancellation for ${confirmCancelOrderId}...`);
+            setConfirmCancelOrderId(null);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.6.1");
+    assert.equal(health.version, "0.7.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -323,6 +323,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       const { OverviewPage } = await vite.ssrLoadModule("/src/routes/OverviewPage.tsx");
       const { OrdersOmsPage } = await vite.ssrLoadModule("/src/routes/OrdersOmsPage.tsx");
       const { McpCopilotPage } = await vite.ssrLoadModule("/src/routes/McpCopilotPage.tsx");
+    const { GrowthEngagementPage } = await vite.ssrLoadModule("/src/routes/GrowthEngagementPage.tsx");
       const { B2bPage } = await vite.ssrLoadModule("/src/routes/B2bPage.tsx");
       const { CustomersRbacPage } = await vite.ssrLoadModule("/src/routes/CustomersRbacPage.tsx");
       const { DiscountsPage } = await vite.ssrLoadModule("/src/routes/DiscountsPage.tsx");
@@ -448,6 +449,43 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
           createdAt: "2026-12-10T00:00:00.000Z",
         },
       ]);
+
+      queryClient.setQueryData(["reviews", "listAll", ""], [
+        {
+          reviewId: "rev_test_1",
+          productId: "prod_1",
+          customerId: "cust_1",
+          authorName: "Alice Buyer",
+          rating: 5,
+          title: "Machined perfection",
+          body: "Zero deck flex and crisp acoustics.",
+          isVerifiedPurchase: true,
+          status: "PUBLISHED",
+          createdAt: "2027-01-01T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["loyalty", "listAccounts"], [
+        {
+          customerId: "cust_1",
+          pointsBalance: "1200",
+          lifetimePointsEarned: "2400",
+          tier: "GOLD",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        },
+      ]);
+      queryClient.setQueryData(["wishlist", "topProducts"], [
+        { productId: "prod_1", channelSlug: "us-retail", saveCount: 9 },
+      ]);
+      const growthHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(GrowthEngagementPage, { rpc: dummyRpc })
+        )
+      );
+      assert.match(growthHtml, /Reviews, Loyalty &amp; Wishlist/);
+      assert.match(growthHtml, /Machined perfection/);
+      assert.match(growthHtml, /Verified Buyer/);
 
       const b2bHtml = renderToStaticMarkup(
         createElement(

@@ -1190,6 +1190,59 @@ export function createAdminRpcClient(options?: {
           orderIds: readonly string[];
         }>("subscriptions.runRenewalsNow", { limit }),
     },
+    reviews: {
+      listAll: (status?: "PENDING" | "PUBLISHED" | "REJECTED", limit = 100) =>
+        callRpc<
+          readonly {
+            readonly reviewId: string;
+            readonly productId: string;
+            readonly orderId?: string;
+            readonly customerId: string;
+            readonly authorName: string;
+            readonly rating: number;
+            readonly title: string;
+            readonly body: string;
+            readonly isVerifiedPurchase: boolean;
+            readonly status: "PENDING" | "PUBLISHED" | "REJECTED";
+            readonly createdAt: string;
+          }[]
+        >("reviews.listAll", status ? { status, limit } : { limit }),
+      moderate: (params: { reviewId: string; status: "PENDING" | "PUBLISHED" | "REJECTED" }) =>
+        callRpc<{ readonly reviewId?: string; readonly status?: string }>(
+          "reviews.moderate",
+          params
+        ),
+    },
+    loyalty: {
+      listAccounts: (limit = 100) =>
+        callRpc<
+          readonly {
+            readonly customerId: string;
+            readonly pointsBalance: string;
+            readonly lifetimePointsEarned: string;
+            readonly tier: string;
+            readonly updatedAt: string;
+          }[]
+        >("loyalty.listAccounts", { limit }),
+      earnPoints: (params: {
+        customerId: string;
+        basePoints: string;
+        applyTierMultiplier?: boolean;
+        entryType?: "EARN_ORDER" | "EARN_BONUS" | "ADJUSTMENT";
+        reason: string;
+        idempotencyKey: string;
+      }) => callRpc<unknown>("loyalty.earnPoints", params),
+    },
+    wishlist: {
+      getTopProducts: (limit = 20) =>
+        callRpc<
+          readonly {
+            readonly productId: string;
+            readonly channelSlug: string;
+            readonly saveCount: number;
+          }[]
+        >("wishlist.getTopProducts", { limit }),
+    },
   };
 }
 
