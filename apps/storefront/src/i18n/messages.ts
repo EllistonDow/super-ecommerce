@@ -43,6 +43,9 @@ export interface StorefrontMessages {
   readonly subscriptionsTitle: string;
   readonly redeemPointsBtn: string;
   readonly trackingTimelineTitle: string;
+  readonly invoicesTitle: string;
+  readonly loadInvoicesBtn: string;
+  readonly printInvoiceBtn: string;
   readonly giftCardLabel: string;
   readonly checkGiftCardBtn: string;
   readonly currencyLabel: string;
@@ -91,6 +94,9 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     subscriptionsTitle: "Auto-Replenishment Subscriptions",
     redeemPointsBtn: "Redeem Points to Store Credit",
     trackingTimelineTitle: "Live Parcel Tracking Timeline",
+    invoicesTitle: "Invoices & Credit Notes",
+    loadInvoicesBtn: "Load My Invoices",
+    printInvoiceBtn: "Print / PDF",
     giftCardLabel: "Gift Card Code",
     checkGiftCardBtn: "Check Balance",
     currencyLabel: "Currency",
@@ -137,6 +143,9 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     subscriptionsTitle: "周期自动补货订阅",
     redeemPointsBtn: "积分兑换储值余额",
     trackingTimelineTitle: "实时物流包裹轨迹",
+    invoicesTitle: "发票与贷项通知单",
+    loadInvoicesBtn: "加载我的发票",
+    printInvoiceBtn: "打印 / 导出 PDF",
     giftCardLabel: "礼品卡码",
     checkGiftCardBtn: "查询余额",
     currencyLabel: "显示币种",
@@ -183,6 +192,9 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     subscriptionsTitle: "Regelmaessige Abonnements",
     redeemPointsBtn: "Punkte in Guthaben einloesen",
     trackingTimelineTitle: "Live-Sendungsverfolgung",
+    invoicesTitle: "Rechnungen & Gutschriften",
+    loadInvoicesBtn: "Rechnungen laden",
+    printInvoiceBtn: "Drucken / PDF",
     giftCardLabel: "Geschenkkartencode",
     checkGiftCardBtn: "Guthaben pruefen",
     currencyLabel: "Waehrung",
@@ -229,6 +241,9 @@ const MESSAGES: Readonly<Record<StorefrontLocaleKey, StorefrontMessages>> = {
     subscriptionsTitle: "定期購入・自動お届けプラン",
     redeemPointsBtn: "ストアクレジットへ交換",
     trackingTimelineTitle: "リアルタイム配送タイムライン",
+    invoicesTitle: "請求書・クレジットノート",
+    loadInvoicesBtn: "請求書を読み込む",
+    printInvoiceBtn: "印刷 / PDF",
     giftCardLabel: "ギフトカードコード",
     checkGiftCardBtn: "残高照会",
     currencyLabel: "表示通貨",

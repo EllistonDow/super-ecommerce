@@ -872,7 +872,7 @@ export function renderProductionStorefrontHtml(
         <span>In stock only</span>
       </label>
       <div>
-        <label className="field-label" for="catalog-max-price">Max Price</label>
+        <label class="field-label" for="catalog-max-price">Max Price</label>
         <input id="catalog-max-price"
                class="field-input"
                type="text"

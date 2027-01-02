@@ -405,6 +405,9 @@ describe("production-storefront", () => {
     assert.match(accountHtml, /\/rpc\/customers\.listOrderTracking/);
     assert.match(accountHtml, /\/rpc\/subscriptions\.listMine/);
     assert.match(accountHtml, /id="subscriptions-card"/);
+    assert.match(accountHtml, /\/rpc\/invoices\.listMine/);
+    assert.match(accountHtml, /\/api\/customer\/invoices\//);
+    assert.match(accountHtml, /id="invoices-card"/);
     assert.match(lookupHtml, /\/rpc\/orders\.lookupGuest/);
     assert.match(lookupHtml, /\/rpc\/customers\.claimGuestOrder/);
     assert.match(accountHtml, /\/rpc\/wishlist\.list/);

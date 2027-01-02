@@ -591,6 +591,13 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
         <div id="acc-subs-list" style="display:flex;flex-direction:column;gap:8px;"></div>
       </section>
 
+      <section class="sf-card" id="invoices-card">
+        <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.invoicesTitle)}</h2>
+        <button id="acc-load-invoices" type="button" class="btn-secondary">${escapeHtml(t.loadInvoicesBtn)}</button>
+        <div id="acc-invoices-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div id="acc-invoices-status" class="sf-status" role="status" style="display:none;"></div>
+      </section>
+
       <section class="sf-card">
         <h2 style="font-size:1.05rem;margin:0;">${escapeHtml(t.wishlistTitle)}</h2>
         <button id="acc-load-wishlist" type="button" class="btn-secondary">Load Wishlist &amp; Orders</button>
@@ -737,6 +744,88 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
     });
   }
   document.getElementById("acc-load-subs").addEventListener("click", loadSubscriptions);
+  function formatInvoiceMoney(minorRaw, currency) {
+    var code = String(currency || activeCurrency).toUpperCase();
+    var zeroDec = code === "JPY" || code === "KRW" || code === "VND" || code === "CLP";
+    var threeDec = code === "KWD" || code === "BHD" || code === "OMR" || code === "JOD" || code === "TND";
+    var decimals = zeroDec ? 0 : (threeDec ? 3 : 2);
+    var s = String(minorRaw || "0");
+    var neg = s.charAt(0) === "-";
+    if (neg) s = s.slice(1);
+    s = s.replace(/[^0-9]/g, "") || "0";
+    if (decimals === 0) return (neg ? "-" : "") + code + " " + s;
+    while (s.length <= decimals) s = "0" + s;
+    return (neg ? "-" : "") + code + " " + s.slice(0, s.length - decimals) + "." + s.slice(s.length - decimals);
+  }
+  async function openInvoicePrint(invoiceId) {
+    var st = document.getElementById("acc-invoices-status");
+    st.style.display = "none";
+    try {
+      var res = await fetch("/api/customer/invoices/" + encodeURIComponent(invoiceId) + "/print", {
+        method: "GET",
+        headers: authHeaders()
+      });
+      if (!res.ok) {
+        st.style.display = "block";
+        st.textContent = "Unable to open printable invoice (" + res.status + ").";
+        return;
+      }
+      var html = await res.text();
+      var blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var win = window.open(url, "_blank", "noopener");
+      if (!win) {
+        st.style.display = "block";
+        st.textContent = "Pop-up blocked. Please allow pop-ups to print this invoice.";
+      }
+      setTimeout(function() { URL.revokeObjectURL(url); }, 60000);
+    } catch (err) {
+      st.style.display = "block";
+      st.textContent = "Failed to load printable invoice.";
+    }
+  }
+  async function loadInvoices() {
+    var st = document.getElementById("acc-invoices-status");
+    st.style.display = "none";
+    var res = await fetch("/rpc/invoices.listMine", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ limit: 50 })
+    });
+    var json = await res.json();
+    var host = document.getElementById("acc-invoices-list");
+    host.textContent = "";
+    if (!json.ok || !Array.isArray(json.data)) {
+      host.textContent = json.error || "Sign in to view your invoices and credit notes.";
+      return;
+    }
+    if (!json.data.length) {
+      host.textContent = "No invoices issued yet.";
+      return;
+    }
+    json.data.forEach(function(inv) {
+      var card = document.createElement("div");
+      card.className = "sf-status";
+      var line = document.createElement("div");
+      line.className = "mono-meta";
+      var issuedDate = String(inv.issuedAt || "").slice(0, 10);
+      line.textContent = "[" + inv.docType + " | " + inv.status + "] " + inv.invoiceNumber + " | " + formatInvoiceMoney(inv.totalGrossAmount, inv.currencyCode) + (issuedDate ? " | " + issuedDate : "");
+      card.appendChild(line);
+      var bar = document.createElement("div");
+      bar.style.display = "flex";
+      bar.style.gap = "6px";
+      bar.style.marginTop = "6px";
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-secondary";
+      btn.textContent = ${JSON.stringify(t.printInvoiceBtn)};
+      btn.addEventListener("click", function() { openInvoicePrint(inv.invoiceId); });
+      bar.appendChild(btn);
+      card.appendChild(bar);
+      host.appendChild(card);
+    });
+  }
+  document.getElementById("acc-load-invoices").addEventListener("click", loadInvoices);
   document.getElementById("acc-load-wishlist").addEventListener("click", async function() {
     var wlRes = await fetch("/rpc/wishlist.list", { method: "POST", headers: authHeaders(), body: "{}" });
     var ordRes = await fetch("/rpc/customers.listOrders", { method: "POST", headers: authHeaders(), body: "{}" });

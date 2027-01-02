@@ -422,7 +422,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
               </span>
               <div className="brand-copy">
                 <span className="brand-title">Super Ecommerce</span>
-                <span className="brand-subtitle">v0.17.0 Studio</span>
+                <span className="brand-subtitle">v0.18.0 Studio</span>
               </div>
             </div>
             <CommandPalette />
@@ -474,6 +474,8 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                                 to={item.to}
                                 search={item.tab ? { tab: item.tab } : {}}
                                 className="nav-child-link"
+                                activeOptions={{ exact: true, includeSearch: true }}
+                                activeProps={{}}
                                 aria-current={active ? "page" : undefined}
                               >
                                 {item.label}
@@ -495,7 +497,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   </span>
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
                     <div style={{ fontWeight: 600 }}>Admin Studio</div>
-                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.17.0</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.18.0</div>
                   </div>
                 </div>
                 <button
