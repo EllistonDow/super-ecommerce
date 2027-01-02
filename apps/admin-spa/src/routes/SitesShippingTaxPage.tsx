@@ -4,13 +4,23 @@ import type { AdminRpcClient } from "../api/rpc-client.ts";
 import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
 import { formatMinorUnits, parseDecimalToMinorUnits } from "../lib/money.ts";
 
-export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+type SettingsTab = "sites" | "shipping" | "tax" | "fx" | "email";
+
+export function SitesShippingTaxPage({
+  rpc,
+  initialTab = "sites",
+}: {
+  readonly rpc: AdminRpcClient;
+  readonly initialTab?: SettingsTab;
+}) {
   const queryClient = useQueryClient();
   const sitesCaptionId = useId();
   const shippingCaptionId = useId();
   const taxCaptionId = useId();
   const fxCaptionId = useId();
   const notifyCaptionId = useId();
+
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [shipDialogOpen, setShipDialogOpen] = useState(false);
@@ -241,6 +251,55 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
         </div>
       ) : null}
 
+      <div className="tab-bar" role="tablist" aria-label="Global sites and policy sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "sites"}
+          className={activeTab === "sites" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("sites")}
+        >
+          Global Sites ({channels.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "shipping"}
+          className={activeTab === "shipping" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("shipping")}
+        >
+          Shipping ({shippingMethods.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "tax"}
+          className={activeTab === "tax" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("tax")}
+        >
+          Tax Rules ({taxRates.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "fx"}
+          className={activeTab === "fx" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("fx")}
+        >
+          FX Rates ({fxRates.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "email"}
+          className={activeTab === "email" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("email")}
+        >
+          Email &amp; Logs ({deliveries.length})
+        </button>
+      </div>
+
+      {activeTab === "sites" ? (
       <div
         style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
@@ -295,9 +354,11 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "shipping" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -349,9 +410,11 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "tax" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -398,9 +461,11 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "fx" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -441,8 +506,10 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </tbody>
         </table>
       </div>
+      ) : null}
 
-      <section className="card" style={{ marginTop: "1.5rem" }}>
+      {activeTab === "email" ? (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
         <h2>Transactional Email Channel Test &amp; Delivery Audit</h2>
         <div className="form-grid" style={{ marginTop: "0.75rem" }}>
           <div className="field">
@@ -534,6 +601,7 @@ export function SitesShippingTaxPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </table>
         </div>
       </section>
+      ) : null}
 
       <LightDismissDialog
         open={Boolean(siteDialogSlug)}

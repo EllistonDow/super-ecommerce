@@ -118,7 +118,7 @@ flowchart TB
 
 ```text
 super-ecommerce/
-├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.8.0)
+├── Cargo.toml / Cargo.lock              # Rust workspace configuration (v0.9.0)
 ├── package.json / tsconfig.base.json    # Node 22 npm workspaces root
 ├── Dockerfile / docker-compose.yml      # Multi-stage Rust + SPA + Node runtime & Compose stack
 ├── dev.sh                               # Apple Container PG + bootstrap + API local launcher
@@ -355,13 +355,13 @@ npm run mcp
 
 ## Verification & Test Status
 
-Verified locally in `v0.8.0` (including live PostgreSQL via Apple Container `super-postgres`, full Rust/TypeScript/SPA suites, `scripts/smoke-e2e.mjs`, and live Chromium E2E):
+Verified locally in `v0.9.0` (including live PostgreSQL via Apple Container `super-postgres`, full Rust/TypeScript/SPA suites, `scripts/smoke-e2e.mjs`, and live Chromium E2E):
 
-- **SPA Build (`npm run build:spa`)**: `tsc --noEmit && vite build` passed (`187 modules transformed`).
+- **SPA Build (`npm run build:spa`)**: `tsc --noEmit && vite build` passed (`195 modules transformed`).
 - **Rust Workspace (`npm run test:rust`)**: **`17 / 17` Passed** (`commerce_kernel`: 16, `kernel_wasm`: 1).
-- **TypeScript Full-Stack (`npm run test:ts`)**: **`152 / 152` Passed** across 18 suites (`0` failed, `0` skipped).
-- **Live PostgreSQL Integration (`npm run test:pg-live`)**: **`9 / 9` Passed** across 2 suites (`0` failed, `0` skipped).
-- **Total Verified Automated Tests**: **`178 / 178` Passed**.
+- **TypeScript Full-Stack (`npm run test:ts`)**: **`179 / 179` Passed** across 18 suites (`0` failed, `0` skipped).
+- **Live PostgreSQL Integration (`npm run test:pg-live`)**: **`10 / 10` Passed** across 2 suites (`0` failed, `0` skipped).
+- **Total Verified Automated Tests**: **`206 / 206` Passed**.
 
 ---
 

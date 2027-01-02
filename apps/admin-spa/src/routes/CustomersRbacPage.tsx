@@ -321,14 +321,25 @@ export function CustomersRbacPage({
                       {c.customerId}
                     </div>
                   </th>
-                  <td>{c.email}</td>
+                  <td
+                    title={c.email}
+                    style={{
+                      maxInlineSize: "200px",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {c.email}
+                  </td>
                   <td>{c.defaultChannelSlug}</td>
                   <td className="mono">{formatMinorUnits(c.storeCreditBalance, c.currencyCode)}</td>
                   <td>
-                    <div className="btn-row">
+                    <div className="btn-row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
                       <button
                         type="button"
                         className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.78rem" }}
                         onClick={() => {
                           setCreditError(null);
                           setCreditTarget(c);
@@ -339,6 +350,7 @@ export function CustomersRbacPage({
                       <button
                         type="button"
                         className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.78rem" }}
                         disabled={exportGdprMutation.isPending}
                         onClick={() => exportGdprMutation.mutate(c.customerId)}
                       >
@@ -347,6 +359,7 @@ export function CustomersRbacPage({
                       <button
                         type="button"
                         className="btn btn-danger"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.78rem" }}
                         disabled={anonymizeGdprMutation.isPending}
                         onClick={() => setGdprAnonymizeTarget(c)}
                       >

@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.8.0");
+    assert.equal(health.version, "0.9.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -408,6 +408,27 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(ordersHtml, /ord_chk_spa_1/);
       assert.match(ordersHtml, /class="sort-btn"/);
       assert.match(ordersHtml, /closedby="any"/);
+      assert.match(ordersHtml, /Orders Ledger \(1\)/);
+      assert.match(ordersHtml, /RMA &amp; Cancel Queue \(0\)/);
+      assert.match(ordersHtml, /Edit Audit Trail \(0\)/);
+
+      const ordersRmaHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(OrdersOmsPage, { rpc: dummyRpc, initialTab: "rma" })
+        )
+      );
+      assert.match(ordersRmaHtml, /Self-Service Cancel &amp; RMA Request Queue/);
+
+      const ordersEditsHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(OrdersOmsPage, { rpc: dummyRpc, initialTab: "edits" })
+        )
+      );
+      assert.match(ordersEditsHtml, /OMS Pre-Fulfillment Order Edit Audit Trail/);
 
       const mcpHtml = renderToStaticMarkup(
         createElement(
@@ -775,9 +796,28 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       );
       assert.match(settingsHtml, /Global Sites, Shipping, Tax &amp; Email Channels/);
       assert.match(settingsHtml, /us\.brand\.test/);
-      assert.match(settingsHtml, /Multi-Currency FX Exchange Rates/);
-      assert.match(settingsHtml, /USD \/ EUR/);
-      assert.match(settingsHtml, /Send Test Email/);
+      assert.match(settingsHtml, /Global Sites \(1\)/);
+      assert.match(settingsHtml, /FX Rates \(1\)/);
+      assert.match(settingsHtml, /Email &amp; Logs \(0\)/);
+
+      const settingsFxHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(SitesShippingTaxPage, { rpc: dummyRpc, initialTab: "fx" })
+        )
+      );
+      assert.match(settingsFxHtml, /Multi-Currency FX Exchange Rates/);
+      assert.match(settingsFxHtml, /USD \/ EUR/);
+
+      const settingsEmailHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(SitesShippingTaxPage, { rpc: dummyRpc, initialTab: "email" })
+        )
+      );
+      assert.match(settingsEmailHtml, /Send Test Email/);
     } finally {
       await vite.close();
     }

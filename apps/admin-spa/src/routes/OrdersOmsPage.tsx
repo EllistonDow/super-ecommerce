@@ -16,12 +16,21 @@ import { useToast } from "../components/Toast.tsx";
 
 const columnHelper = createColumnHelper<OrderSummaryDto>();
 
-export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+type OrdersTab = "orders" | "rma" | "edits";
+
+export function OrdersOmsPage({
+  rpc,
+  initialTab = "orders",
+}: {
+  readonly rpc: AdminRpcClient;
+  readonly initialTab?: OrdersTab;
+}) {
   const queryClient = useQueryClient();
   const toast = useToast();
   const ordersCaptionId = useId();
   const editsCaptionId = useId();
   const rmaQueueCaptionId = useId();
+  const [activeTab, setActiveTab] = useState<OrdersTab>(initialTab);
   const [confirmRejectRmaId, setConfirmRejectRmaId] = useState<string | null>(null);
   const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState("");
@@ -360,41 +369,43 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
             and multi-wave RMA triggers.
           </p>
         </div>
-        <div className="btn-row">
-          <input
-            type="search"
-            placeholder="Filter order ID or customer..."
-            aria-label="Filter orders by ID or customer"
-            value={searchText}
-            onChange={(e) => {
-              setCursor(undefined);
-              setSearchText(e.target.value);
-            }}
-            style={{
-              minBlockSize: "36px",
-              minInlineSize: "240px",
-              padding: "0.4rem 0.7rem",
-              borderRadius: "0.45rem",
-              border: "1px solid var(--border-subtle)",
-              background: "var(--surface-card)",
-              color: "var(--text-primary)",
-            }}
-          />
-          {ordersQuery.data?.nextCursor ? (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setCursor(ordersQuery.data?.nextCursor ?? undefined)}
-            >
-              Next Cursor Page
-            </button>
-          ) : null}
-          {cursor ? (
-            <button type="button" className="btn" onClick={() => setCursor(undefined)}>
-              Reset First Page
-            </button>
-          ) : null}
-        </div>
+        {activeTab === "orders" ? (
+          <div className="btn-row">
+            <input
+              type="search"
+              placeholder="Filter order ID or customer..."
+              aria-label="Filter orders by ID or customer"
+              value={searchText}
+              onChange={(e) => {
+                setCursor(undefined);
+                setSearchText(e.target.value);
+              }}
+              style={{
+                minBlockSize: "36px",
+                minInlineSize: "240px",
+                padding: "0.4rem 0.7rem",
+                borderRadius: "0.45rem",
+                border: "1px solid var(--border-subtle)",
+                background: "var(--surface-card)",
+                color: "var(--text-primary)",
+              }}
+            />
+            {ordersQuery.data?.nextCursor ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setCursor(ordersQuery.data?.nextCursor ?? undefined)}
+              >
+                Next Cursor Page
+              </button>
+            ) : null}
+            {cursor ? (
+              <button type="button" className="btn" onClick={() => setCursor(undefined)}>
+                Reset First Page
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </header>
 
       {mutationBanner ? (
@@ -403,11 +414,42 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         </div>
       ) : null}
 
+      <div className="tab-bar" role="tablist" aria-label="Orders and OMS sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "orders"}
+          className={activeTab === "orders" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("orders")}
+        >
+          Orders Ledger ({ordersData.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "rma"}
+          className={activeTab === "rma" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("rma")}
+        >
+          RMA &amp; Cancel Queue ({(rmaRequestsQuery.data ?? []).length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "edits"}
+          className={activeTab === "edits" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("edits")}
+        >
+          Edit Audit Trail ({(editsQuery.data ?? []).length})
+        </button>
+      </div>
+
       {/* Single polite status region for sort announcements (`sortable-table`) */}
       <div role="status" className="visually-hidden">
         {sortStatusMessage}
       </div>
 
+      {activeTab === "orders" ? (
       <div
         style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
@@ -498,9 +540,11 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "rma" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -631,9 +675,11 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "edits" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -691,6 +737,7 @@ export function OrdersOmsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
       <LightDismissDialog
         open={Boolean(editingOrderId)}

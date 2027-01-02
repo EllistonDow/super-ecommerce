@@ -1,6 +1,6 @@
 {
   "name": "super-ecommerce",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Next-generation full-stack headless commerce engine powered by TypeScript, Rust commerce-kernel, PostgreSQL 17, and React 19 + TanStack Admin SPA",
   "type": "module",
