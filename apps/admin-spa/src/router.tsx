@@ -424,7 +424,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
               </span>
               <div className="brand-copy">
                 <span className="brand-title">Super Ecommerce</span>
-                <span className="brand-subtitle">v0.19.0 Studio</span>
+                <span className="brand-subtitle">v0.20.0 Studio</span>
               </div>
             </div>
             <CommandPalette />
@@ -499,7 +499,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   </span>
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
                     <div style={{ fontWeight: 600 }}>Admin Studio</div>
-                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.19.0</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.20.0</div>
                   </div>
                 </div>
                 <button

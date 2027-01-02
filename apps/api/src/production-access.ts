@@ -182,6 +182,7 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["discounts.upsertVoucher", "msi:route_and_sync"],
   ["discounts.toggleVoucher", "msi:route_and_sync"],
   ["discounts.upsertPromotion", "msi:route_and_sync"],
+  ["discounts.togglePromotion", "msi:route_and_sync"],
   ["taxonomy.upsertCategory", "configurator:deploy_dag"],
   ["taxonomy.assignProductCategories", "configurator:deploy_dag"],
   ["taxonomy.upsertCollection", "configurator:deploy_dag"],

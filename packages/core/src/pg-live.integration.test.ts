@@ -1088,7 +1088,7 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
       discountValue: 1_000n,
       channelSlugs: ["us-retail"],
       eligibleGroupSlugs: ["vip-gold"],
-      exclusivityGroup: "vip-tier-discount",
+      exclusivityGroup: "pg-live-vip-tier-discount",
       priority: 10,
       isActive: true,
     });
@@ -1100,7 +1100,7 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
       discountValue: 3_000n,
       channelSlugs: ["us-retail"],
       eligibleGroupSlugs: ["vip-diamond"],
-      exclusivityGroup: "vip-tier-discount",
+      exclusivityGroup: "pg-live-vip-tier-discount",
       priority: 10,
       isActive: true,
     });
@@ -1111,7 +1111,7 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
       { customerGroupSlugs: [] }
     );
     assert.equal(
-      guestPromos.some((p) => p.exclusivityGroup === "vip-tier-discount"),
+      guestPromos.some((p) => p.exclusivityGroup === "pg-live-vip-tier-discount"),
       false
     );
     const memberPromos = await discounts.listActivePromotionsForChannel(
@@ -1120,7 +1120,7 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
       undefined,
       { customerGroupSlugs: effSlugs }
     );
-    const vipWinners = memberPromos.filter((p) => p.exclusivityGroup === "vip-tier-discount");
+    const vipWinners = memberPromos.filter((p) => p.exclusivityGroup === "pg-live-vip-tier-discount");
     assert.equal(vipWinners.length, 1, "Exclusivity group must prevent Gold 10% + Diamond 30% stacking");
     assert.equal(vipWinners[0]!.id, "promo_live_vip_diamond_30");
 

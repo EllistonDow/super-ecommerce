@@ -526,4 +526,63 @@ export class PgCustomerSegmentsService {
 
     return [...slugs].sort();
   }
+
+  /**
+   * Batch-resolves effective segment slugs for all listed customers without N+1 queries.
+   * Used by Admin `customers.list` to render segment pills per row.
+   */
+  async listEffectiveSegmentsByCustomer(
+    customerIds: readonly string[],
+    tx?: PgTxClient
+  ): Promise<Map<string, readonly string[]>> {
+    const out = new Map<string, readonly string[]>();
+    const ids = [...new Set(customerIds.map((id) => id.trim()).filter(Boolean))];
+    if (ids.length === 0) return out;
+    const idSet = new Set(ids);
+
+    const db = this.q(tx);
+    const [manualRes, dynRes, factsMap] = await Promise.all([
+      db.query<{ customer_id: string; slug: string }>(
+        `SELECT m.customer_id, g.slug
+         FROM customer_group_members m
+         JOIN customer_groups g ON g.group_id = m.group_id
+         WHERE g.is_active = true AND g.kind = 'MANUAL'`
+      ),
+      db.query<{ slug: string; rule_json: unknown }>(
+        `SELECT slug, rule_json FROM customer_groups WHERE is_active = true AND kind = 'DYNAMIC'`
+      ),
+      this.loadDynamicFactsMap(tx),
+    ]);
+
+    const manualByCust = new Map<string, Set<string>>();
+    for (const r of manualRes.rows) {
+      const cid = String(r.customer_id);
+      if (!idSet.has(cid)) continue;
+      let set = manualByCust.get(cid);
+      if (!set) {
+        set = new Set<string>();
+        manualByCust.set(cid, set);
+      }
+      set.add(String(r.slug));
+    }
+
+    const parsedDyn = dynRes.rows.map((d) => ({
+      slug: String(d.slug),
+      rule: parseRuleJson(d.rule_json),
+    }));
+
+    for (const cid of ids) {
+      const slugs = new Set<string>(manualByCust.get(cid) ?? []);
+      const facts = factsMap.get(cid);
+      if (facts) {
+        for (const d of parsedDyn) {
+          if (matchesDynamicRule(d.rule, facts)) {
+            slugs.add(d.slug);
+          }
+        }
+      }
+      out.set(cid, [...slugs].sort());
+    }
+    return out;
+  }
 }

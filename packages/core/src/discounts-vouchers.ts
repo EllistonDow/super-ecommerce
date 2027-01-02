@@ -1156,4 +1156,30 @@ export class PgDiscountsAndVouchersService {
       return mapPromotionRow(res.rows[0]!);
     });
   }
+
+  async togglePromotion(id: string, tx?: PgTxClient): Promise<PromotionRecord> {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      throw new DiscountsVouchersValidationError("Promotion id must not be empty");
+    }
+    const nowIso = new Date().toISOString();
+    return await this.runInTx(tx, async (q) => {
+      const res = await q.query<PgPromotionRow>(
+        `UPDATE promotions
+         SET is_active = NOT is_active,
+             updated_at = $2::timestamptz
+         WHERE id = $1
+         RETURNING id, name, type, discount_type, discount_value,
+                   channel_slugs, eligible_group_slugs, exclusivity_group, priority,
+                   min_subtotal_amount, is_active,
+                   starts_at, ends_at, created_at, updated_at`,
+        [cleanId, nowIso]
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new DiscountsVouchersValidationError(`Promotion '${cleanId}' not found`);
+      }
+      return mapPromotionRow(row);
+    });
+  }
 }

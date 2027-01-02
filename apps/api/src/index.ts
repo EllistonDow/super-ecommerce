@@ -1896,7 +1896,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.19.0",
+        version: "0.20.0",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1912,7 +1912,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.19.0",
+          version: "0.20.0",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -2838,7 +2838,14 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           const customers = await rpcClient.customers.list(
             typeof body["limit"] === "number" ? body["limit"] : 50
           );
-          return jsonResponse({ ok: true, data: customers });
+          const segMap = await customerSegmentsService.listEffectiveSegmentsByCustomer(
+            customers.map((c) => c.customerId)
+          );
+          const enriched = customers.map((c) => ({
+            ...c,
+            segmentSlugs: segMap.get(c.customerId) ?? [],
+          }));
+          return jsonResponse({ ok: true, data: enriched });
         }
         case "customers.addStoreCredit": {
           const raw = body as Record<string, unknown>;
@@ -4488,6 +4495,18 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           }
           const slugs = await customerSegmentsService.resolveEffectiveSegmentSlugs(customerId);
           return jsonResponse({ ok: true, data: { customerId, segmentSlugs: slugs } });
+        }
+        case "discounts.togglePromotion": {
+          try {
+            await ensureReady();
+            const promo = await discountsService.togglePromotion(String(body["id"] ?? ""));
+            return jsonResponse({ ok: true, data: promo });
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              404
+            );
+          }
         }
         case "discounts.upsertPromotion": {
           try {

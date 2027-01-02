@@ -328,6 +328,7 @@ export interface CustomerSummaryDto {
   readonly defaultChannelSlug: string;
   readonly currencyCode: string;
   readonly storeCreditBalance: string;
+  readonly segmentSlugs?: readonly string[];
   readonly createdAt: string;
 }
 
@@ -1065,6 +1066,8 @@ export function createAdminRpcClient(options?: {
         minSubtotalAmount?: string;
         isActive?: boolean;
       }) => callRpc<PromotionDto>("discounts.upsertPromotion", params),
+      togglePromotion: (id: string) =>
+        callRpc<PromotionDto>("discounts.togglePromotion", { id }),
     },
     catalogAdmin: {
       listProducts: (params?: { q?: string; limit?: number }) =>

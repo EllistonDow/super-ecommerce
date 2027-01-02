@@ -198,6 +198,53 @@ export function DiscountsPage({
     },
   });
 
+  const togglePromoMutation = useMutation({
+    mutationFn: (id: string) => rpc.discounts.togglePromotion(id),
+    onSuccess: (p) => {
+      setStatusMessage(`Promotion ${p.id} is now ${p.isActive ? "ACTIVE" : "PAUSED"}`);
+      void queryClient.invalidateQueries({ queryKey: ["discounts"] });
+    },
+    onError: (err) => {
+      setStatusMessage(`Promotion toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  function openEditVoucher(v: (typeof vouchers)[number]) {
+    setCode(v.code);
+    setDiscountType(v.discountType);
+    setValueInput(
+      v.discountType === "PERCENTAGE"
+        ? String(v.discountValue)
+        : (Number(v.discountValue) / 100).toFixed(2)
+    );
+    setChannelSlug(v.channelSlug ?? "");
+    setMinOrderMajor((Number(v.minOrderAmount) / 100).toFixed(2));
+    setUsageLimit(v.usageLimit !== null ? String(v.usageLimit) : "");
+    setPerCustomerLimit(v.perCustomerLimit ? String(v.perCustomerLimit) : "");
+    setVoucherStartsAt(v.startsAt ?? "");
+    setVoucherEndsAt(v.endsAt ?? "");
+    setApplicableCategories((v.applicableCategorySlugs ?? []).join(", "));
+    setVoucherGroupSlugs((v.eligibleGroupSlugs ?? []).join(", "));
+    setVoucherDialogOpen(true);
+  }
+
+  function openEditPromotion(p: (typeof promotions)[number]) {
+    setPromoId(p.id);
+    setPromoName(p.name);
+    setPromoType(p.type);
+    setPromoDiscountType(p.discountType);
+    setPromoValueInput(
+      p.discountType === "PERCENTAGE"
+        ? String(p.discountValue)
+        : (Number(p.discountValue) / 100).toFixed(2)
+    );
+    setPromoChannels(p.channelSlugs.join(", "));
+    setPromoGroupSlugs((p.eligibleGroupSlugs ?? []).join(", "));
+    setPromoExclusivityGroup(p.exclusivityGroup ?? "");
+    setPromoPriority(String(p.priority ?? 0));
+    setPromoDialogOpen(true);
+  }
+
   function handlePromoSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     upsertPromoMutation.mutate();
@@ -352,6 +399,13 @@ export function DiscountsPage({
                       <button
                         type="button"
                         className="btn"
+                        onClick={() => openEditVoucher(v)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
                         disabled={toggleMutation.isPending}
                         onClick={() => toggleMutation.mutate(v.code)}
                       >
@@ -442,9 +496,28 @@ export function DiscountsPage({
                   </td>
                   <td className="mono">{p.channelSlugs.join(", ") || "ALL"}</td>
                   <td>
-                    <span className={`badge ${p.isActive ? "badge-ok" : "badge-warn"}`}>
-                      {p.isActive ? "ACTIVE" : "PAUSED"}
-                    </span>
+                    <div className="btn-row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                      <span className={`badge ${p.isActive ? "badge-ok" : "badge-warn"}`}>
+                        {p.isActive ? "ACTIVE" : "PAUSED"}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.78rem" }}
+                        onClick={() => openEditPromotion(p)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.78rem" }}
+                        disabled={togglePromoMutation.isPending}
+                        onClick={() => togglePromoMutation.mutate(p.id)}
+                      >
+                        {p.isActive ? "Pause" : "Activate"}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))

@@ -523,6 +523,15 @@ export function CustomersRbacPage({
                     <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75 }}>
                       {c.customerId}
                     </div>
+                    {(c.segmentSlugs ?? []).length > 0 ? (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "0.25rem", marginTop: "0.25rem" }}>
+                        {(c.segmentSlugs ?? []).map((slug) => (
+                          <span key={slug} className="badge" style={{ fontSize: "0.68rem", padding: "0.1rem 0.4rem" }}>
+                            {slug}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </th>
                   <td
                     title={c.email}
