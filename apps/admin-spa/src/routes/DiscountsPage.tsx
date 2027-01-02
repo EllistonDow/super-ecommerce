@@ -37,6 +37,7 @@ export function DiscountsPage({
   const [voucherStartsAt, setVoucherStartsAt] = useState("");
   const [voucherEndsAt, setVoucherEndsAt] = useState("");
   const [applicableCategories, setApplicableCategories] = useState("");
+  const [voucherGroupSlugs, setVoucherGroupSlugs] = useState("");
   const [promoDialogOpen, setPromoDialogOpen] = useState(false);
   const [promoId, setPromoId] = useState("promo_holiday_10");
   const [promoName, setPromoName] = useState("Holiday 10% Off");
@@ -46,6 +47,9 @@ export function DiscountsPage({
   );
   const [promoValueInput, setPromoValueInput] = useState("1000");
   const [promoChannels, setPromoChannels] = useState("us-retail, eu-flagship");
+  const [promoGroupSlugs, setPromoGroupSlugs] = useState("");
+  const [promoExclusivityGroup, setPromoExclusivityGroup] = useState("");
+  const [promoPriority, setPromoPriority] = useState("0");
 
   const vouchersQuery = useQuery({
     queryKey: ["discounts", "listVouchers"],
@@ -123,6 +127,10 @@ export function DiscountsPage({
           .split(",")
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean),
+        eligibleGroupSlugs: voucherGroupSlugs
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
         isActive: true,
       });
     },
@@ -168,6 +176,12 @@ export function DiscountsPage({
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
+        eligibleGroupSlugs: promoGroupSlugs
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+        exclusivityGroup: promoExclusivityGroup.trim() || null,
+        priority: Number.parseInt(promoPriority, 10) || 0,
         minSubtotalAmount: "0",
         isActive: true,
       });
@@ -378,6 +392,7 @@ export function DiscountsPage({
               <th scope="col">Promotion</th>
               <th scope="col">Scope</th>
               <th scope="col">Discount Rule</th>
+              <th scope="col">Segments &amp; Exclusivity</th>
               <th scope="col">Channels</th>
               <th scope="col">Status</th>
             </tr>
@@ -388,7 +403,7 @@ export function DiscountsPage({
                 <th scope="row" className="mono">
                   NO_PROMOTIONS
                 </th>
-                <td colSpan={4}>No promotions configured yet.</td>
+                <td colSpan={5}>No promotions configured yet.</td>
               </tr>
             ) : (
               promotions.map((p) => (
@@ -406,6 +421,24 @@ export function DiscountsPage({
                     {p.discountType === "PERCENTAGE"
                       ? `${Number(p.discountValue) / 100}%`
                       : formatMinorUnits(p.discountValue, "USD")}
+                  </td>
+                  <td>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.25rem" }}>
+                      {(p.eligibleGroupSlugs ?? []).length > 0 ? (
+                        (p.eligibleGroupSlugs ?? []).map((g) => (
+                          <span key={g} className="badge">
+                            {g}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="kpi-meta">All shoppers</span>
+                      )}
+                      {p.exclusivityGroup ? (
+                        <span className="badge badge-warn">
+                          excl:{p.exclusivityGroup} (p{p.priority ?? 0})
+                        </span>
+                      ) : null}
+                    </div>
                   </td>
                   <td className="mono">{p.channelSlugs.join(", ") || "ALL"}</td>
                   <td>
@@ -590,6 +623,15 @@ export function DiscountsPage({
               placeholder="mechanical-keyboards, accessories"
             />
           </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label htmlFor="v-groups">Eligible Customer Segments (comma-separated, optional)</label>
+            <input
+              id="v-groups"
+              value={voucherGroupSlugs}
+              onChange={(e) => setVoucherGroupSlugs(e.target.value)}
+              placeholder="loyalty-gold, vip-diamond"
+            />
+          </div>
           <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
             <button
               type="submit"
@@ -672,6 +714,33 @@ export function DiscountsPage({
               id="p-channels"
               value={promoChannels}
               onChange={(e) => setPromoChannels(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="p-groups">Eligible Segment Slugs (comma-separated)</label>
+            <input
+              id="p-groups"
+              value={promoGroupSlugs}
+              onChange={(e) => setPromoGroupSlugs(e.target.value)}
+              placeholder="loyalty-gold, vip-diamond (blank = all)"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="p-excl">Exclusivity Group (prevents stacking)</label>
+            <input
+              id="p-excl"
+              value={promoExclusivityGroup}
+              onChange={(e) => setPromoExclusivityGroup(e.target.value)}
+              placeholder="vip-tier-discount"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="p-prio">Priority (higher wins in group)</label>
+            <input
+              id="p-prio"
+              type="number"
+              value={promoPriority}
+              onChange={(e) => setPromoPriority(e.target.value)}
             />
           </div>
           <div className="btn-row" style={{ gridColumn: "1 / -1" }}>

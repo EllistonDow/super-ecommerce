@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.18.0");
+    assert.equal(health.version, "0.19.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -590,6 +590,44 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(customersHtml, /Customers, Store Credit &amp; Dynamic RBAC/);
       assert.match(customersHtml, /Alice Buyer/);
       assert.match(customersHtml, /USD 45\.00/);
+
+      queryClient.setQueryData(["segments", "list"], [
+        {
+          groupId: "grp_sys_loyalty_gold",
+          slug: "loyalty-gold",
+          name: "VIP Gold Tier (Auto)",
+          description: "Auto-matches GOLD loyalty tier",
+          kind: "DYNAMIC",
+          rule: { loyaltyTierIn: ["GOLD"] },
+          isActive: true,
+          memberCount: 3,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        },
+        {
+          groupId: "grp_vip_diamond",
+          slug: "vip-diamond",
+          name: "VIP Diamond",
+          description: "Curated manual VIP group",
+          kind: "MANUAL",
+          rule: {},
+          isActive: true,
+          memberCount: 1,
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        },
+      ]);
+      const segmentsTabHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(CustomersRbacPage, { rpc: dummyRpc, initialTab: "segments" })
+        )
+      );
+      assert.match(segmentsTabHtml, /Unified Customer Segments/);
+      assert.match(segmentsTabHtml, /VIP Gold Tier \(Auto\)/);
+      assert.match(segmentsTabHtml, /loyalty-gold/);
+      assert.match(segmentsTabHtml, /VIP Diamond/);
       assert.match(customersHtml, /Export GDPR/);
       assert.match(customersHtml, /Anonymize/);
       assert.match(customersHtml, /Customers &amp; GDPR \(1\)/);

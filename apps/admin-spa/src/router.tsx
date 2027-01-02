@@ -68,6 +68,7 @@ type NavTabValue =
   | "edits"
   | "invoices"
   | "customers"
+  | "segments"
   | "subscriptions"
   | "rbac"
   | "products"
@@ -123,6 +124,7 @@ const NAV_TREE: readonly NavParentGroup[] = [
     defaultExpanded: false,
     items: [
       { to: "/customers", label: "Customers & GDPR" },
+      { to: "/customers", tab: "segments", label: "Groups & Segments" },
       { to: "/customers", tab: "subscriptions", label: "Subscriptions" },
       { to: "/customers", tab: "rbac", label: "RBAC & Audit Logs" },
       { to: "/b2b", label: "B2B & PO Approvals" },
@@ -422,7 +424,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
               </span>
               <div className="brand-copy">
                 <span className="brand-title">Super Ecommerce</span>
-                <span className="brand-subtitle">v0.18.0 Studio</span>
+                <span className="brand-subtitle">v0.19.0 Studio</span>
               </div>
             </div>
             <CommandPalette />
@@ -497,7 +499,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   </span>
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
                     <div style={{ fontWeight: 600 }}>Admin Studio</div>
-                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.18.0</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.19.0</div>
                   </div>
                 </div>
                 <button
@@ -630,7 +632,7 @@ const customersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/customers",
   validateSearch: (search: Record<string, unknown>) => ({
-    tab: parseTabParam(search, ["customers", "subscriptions", "rbac"] as const, "customers"),
+    tab: parseTabParam(search, ["customers", "segments", "subscriptions", "rbac"] as const, "customers"),
   }),
   component: function CustomersRouteComponent() {
     const { rpc } = customersRoute.useRouteContext();

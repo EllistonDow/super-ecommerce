@@ -25,6 +25,7 @@ import {
   PgCatalogTaxonomyI18nService,
   PgCustomerAuthAndCartService,
   PgCustomersService,
+  PgCustomerSegmentsService,
   PgDiscountsAndVouchersService,
   PgDoubleEntryLedgerService,
   PgFxRateService,
@@ -1051,6 +1052,106 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
       `SELECT id FROM orders WHERE customer_id = $1 ORDER BY created_at ASC LIMIT 1`,
       [reg.customer.customerId]
     );
+    // Customer Segments + Exclusivity-Group Promotion Targeting (v0.19.0)
+    const segSvc = new PgCustomerSegmentsService(pool);
+    const diamondSeg = await segSvc.upsertSegment({
+      slug: "vip-diamond",
+      name: "VIP Diamond",
+      description: "Curated Diamond tier for non-stacking 30% promotions",
+      kind: "MANUAL",
+    });
+    const goldSeg = await segSvc.upsertSegment({
+      slug: "vip-gold",
+      name: "VIP Gold",
+      kind: "MANUAL",
+    });
+    await segSvc.addMembers({
+      groupId: diamondSeg.groupId,
+      customerIds: [reg.customer.customerId],
+      addedBy: "pg-live@local.test",
+    });
+    await segSvc.addMembers({
+      groupId: goldSeg.groupId,
+      customerIds: [reg.customer.customerId],
+      addedBy: "pg-live@local.test",
+    });
+    const effSlugs = await segSvc.resolveEffectiveSegmentSlugs(reg.customer.customerId);
+    assert.ok(effSlugs.includes("vip-diamond"));
+    assert.ok(effSlugs.includes("vip-gold"));
+    assert.ok(effSlugs.includes("loyalty-silver"));
+
+    await discounts.upsertPromotion({
+      id: "promo_live_vip_gold_10",
+      name: "Gold 10% Off",
+      type: "ORDER",
+      discountType: "PERCENTAGE",
+      discountValue: 1_000n,
+      channelSlugs: ["us-retail"],
+      eligibleGroupSlugs: ["vip-gold"],
+      exclusivityGroup: "vip-tier-discount",
+      priority: 10,
+      isActive: true,
+    });
+    await discounts.upsertPromotion({
+      id: "promo_live_vip_diamond_30",
+      name: "Diamond 30% Off",
+      type: "ORDER",
+      discountType: "PERCENTAGE",
+      discountValue: 3_000n,
+      channelSlugs: ["us-retail"],
+      eligibleGroupSlugs: ["vip-diamond"],
+      exclusivityGroup: "vip-tier-discount",
+      priority: 10,
+      isActive: true,
+    });
+    const guestPromos = await discounts.listActivePromotionsForChannel(
+      "us-retail",
+      new Date().toISOString(),
+      undefined,
+      { customerGroupSlugs: [] }
+    );
+    assert.equal(
+      guestPromos.some((p) => p.exclusivityGroup === "vip-tier-discount"),
+      false
+    );
+    const memberPromos = await discounts.listActivePromotionsForChannel(
+      "us-retail",
+      new Date().toISOString(),
+      undefined,
+      { customerGroupSlugs: effSlugs }
+    );
+    const vipWinners = memberPromos.filter((p) => p.exclusivityGroup === "vip-tier-discount");
+    assert.equal(vipWinners.length, 1, "Exclusivity group must prevent Gold 10% + Diamond 30% stacking");
+    assert.equal(vipWinners[0]!.id, "promo_live_vip_diamond_30");
+
+    await discounts.upsertVoucher({
+      code: "DIAMONDONLY",
+      discountType: "FIXED",
+      discountValue: 500n,
+      eligibleGroupSlugs: ["vip-diamond"],
+      isActive: true,
+    });
+    const deniedVoucher = await discounts.resolveActiveVoucherForCart({
+      code: "DIAMONDONLY",
+      channelSlug: "us-retail",
+      subtotalNetAmount: 10_000n,
+      customerGroupSlugs: ["vip-gold"],
+    });
+    assert.equal(deniedVoucher.valid, false);
+    assert.equal(deniedVoucher.reason, "CUSTOMER_GROUP_NOT_ELIGIBLE");
+    const allowedVoucher = await discounts.resolveActiveVoucherForCart({
+      code: "DIAMONDONLY",
+      channelSlug: "us-retail",
+      subtotalNetAmount: 10_000n,
+      customerGroupSlugs: effSlugs,
+    });
+    assert.equal(allowedVoucher.valid, true);
+
+    await pool.query(`DELETE FROM customer_group_members WHERE group_id IN ($1, $2)`, [diamondSeg.groupId, goldSeg.groupId]).catch(() => {});
+    await pool.query(`DELETE FROM customer_groups WHERE group_id IN ($1, $2)`, [diamondSeg.groupId, goldSeg.groupId]).catch(() => {});
+    await pool.query(`DELETE FROM promotions WHERE id IN ('promo_live_vip_gold_10', 'promo_live_vip_diamond_30')`).catch(() => {});
+    await pool.query(`DELETE FROM vouchers WHERE code = 'DIAMONDONLY'`).catch(() => {});
+
     const issuedInv = await invoicesSvc.issueInvoice({
       orderId: invOrdRes.rows[0]!.id,
       issuedBy: "pg-live@local.test",

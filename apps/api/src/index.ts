@@ -62,6 +62,9 @@ import {
   PgCustomerAuthAndCartService,
   PgCustomerSelfService,
   PgCustomersService,
+  PgCustomerSegmentsService,
+  CustomerSegmentError,
+  type DynamicSegmentRule,
   type CustomerRmaRequestStatus,
   type CustomerRmaRequestType,
   type TranslatableEntityType,
@@ -380,6 +383,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
   const subledger = new PgDoubleEntryLedgerService(pgPool);
   const adminRbacService = new PgAdminAuthRbacService(pgPool);
   const customersService = new PgCustomersService(pgPool);
+  const customerSegmentsService = new PgCustomerSegmentsService(pgPool);
   const discountsService = new PgDiscountsAndVouchersService(pgPool);
   const telemetry = new CommerceTelemetryRegistry();
   const adminSseBus = new AdminSseEventBus();
@@ -1892,7 +1896,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.18.0",
+        version: "0.19.0",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1908,7 +1912,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.18.0",
+          version: "0.19.0",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -3596,6 +3600,9 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
               excludedProductSlugs: Array.isArray(raw["excludedProductSlugs"])
                 ? raw["excludedProductSlugs"].map(String)
                 : undefined,
+              eligibleGroupSlugs: Array.isArray(raw["eligibleGroupSlugs"])
+                ? raw["eligibleGroupSlugs"].map(String)
+                : undefined,
               isActive: typeof raw["isActive"] === "boolean" ? raw["isActive"] : true,
             });
             return jsonResponse({ ok: true, data: voucher });
@@ -4373,6 +4380,115 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           );
           return jsonResponse({ ok: true, data: promotions });
         }
+        case "segments.list": {
+          await ensureReady();
+          const segments = await customerSegmentsService.listSegments();
+          return jsonResponse({ ok: true, data: segments });
+        }
+        case "segments.upsert": {
+          try {
+            await ensureReady();
+            const raw = body as Record<string, unknown>;
+            const saved = await customerSegmentsService.upsertSegment({
+              groupId: typeof raw["groupId"] === "string" ? raw["groupId"] : undefined,
+              slug: String(raw["slug"] ?? ""),
+              name: String(raw["name"] ?? ""),
+              description:
+                typeof raw["description"] === "string" ? raw["description"] : null,
+              kind: raw["kind"] === "DYNAMIC" ? "DYNAMIC" : "MANUAL",
+              rule:
+                raw["rule"] && typeof raw["rule"] === "object" && !Array.isArray(raw["rule"])
+                  ? (raw["rule"] as DynamicSegmentRule)
+                  : undefined,
+              isActive: typeof raw["isActive"] === "boolean" ? raw["isActive"] : true,
+            });
+            return jsonResponse({ ok: true, data: saved });
+          } catch (err) {
+            const status = err instanceof CustomerSegmentError ? err.status : 400;
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              status
+            );
+          }
+        }
+        case "segments.delete": {
+          try {
+            await ensureReady();
+            const deleted = await customerSegmentsService.deleteSegment(
+              String(body["groupId"] ?? "")
+            );
+            return jsonResponse({ ok: true, data: { deleted } });
+          } catch (err) {
+            const status = err instanceof CustomerSegmentError ? err.status : 400;
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              status
+            );
+          }
+        }
+        case "segments.getMembers": {
+          try {
+            await ensureReady();
+            const members = await customerSegmentsService.listMembers(
+              String(body["groupId"] ?? "")
+            );
+            return jsonResponse({ ok: true, data: members });
+          } catch (err) {
+            const status = err instanceof CustomerSegmentError ? err.status : 400;
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              status
+            );
+          }
+        }
+        case "segments.addMembers": {
+          try {
+            await ensureReady();
+            const result = await customerSegmentsService.addMembers({
+              groupId: String(body["groupId"] ?? ""),
+              customerIds: Array.isArray(body["customerIds"])
+                ? body["customerIds"].map(String)
+                : [],
+              addedBy:
+                typeof body["addedBy"] === "string" && body["addedBy"].trim()
+                  ? body["addedBy"].trim()
+                  : "admin",
+            });
+            return jsonResponse({ ok: true, data: result });
+          } catch (err) {
+            const status = err instanceof CustomerSegmentError ? err.status : 400;
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              status
+            );
+          }
+        }
+        case "segments.removeMember": {
+          try {
+            await ensureReady();
+            const removed = await customerSegmentsService.removeMember({
+              groupId: String(body["groupId"] ?? ""),
+              customerId: String(body["customerId"] ?? ""),
+            });
+            return jsonResponse({ ok: true, data: { removed } });
+          } catch (err) {
+            const status = err instanceof CustomerSegmentError ? err.status : 400;
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              status
+            );
+          }
+        }
+        case "customers.getSegments":
+        case "customers.listMySegments": {
+          await ensureReady();
+          const customerId = String(body["customerId"] ?? "").trim();
+          if (!customerId) {
+            return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          }
+          const slugs = await customerSegmentsService.resolveEffectiveSegmentSlugs(customerId);
+          return jsonResponse({ ok: true, data: { customerId, segmentSlugs: slugs } });
+        }
         case "discounts.upsertPromotion": {
           try {
             const raw = body as Record<string, unknown>;
@@ -4385,6 +4501,17 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
               channelSlugs: Array.isArray(raw["channelSlugs"])
                 ? raw["channelSlugs"].map(String)
                 : [],
+              eligibleGroupSlugs: Array.isArray(raw["eligibleGroupSlugs"])
+                ? raw["eligibleGroupSlugs"].map(String)
+                : [],
+              exclusivityGroup:
+                typeof raw["exclusivityGroup"] === "string" && raw["exclusivityGroup"].trim()
+                  ? raw["exclusivityGroup"].trim()
+                  : null,
+              priority:
+                typeof raw["priority"] === "number" && Number.isFinite(raw["priority"])
+                  ? Math.trunc(raw["priority"])
+                  : 0,
               minSubtotalAmount:
                 raw["minSubtotalAmount"] !== undefined
                   ? toBigIntMinor(raw["minSubtotalAmount"])
@@ -4621,6 +4748,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     adminSseBus,
     customerCartService,
     customersService,
+    customerSegmentsService,
     customerSelfService,
     taxonomyService,
     catalogAdminService,

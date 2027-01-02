@@ -117,6 +117,7 @@ const CUSTOMER_RPC = new Set([
   "subscriptions.resume", "subscriptions.skipNext", "subscriptions.cancel",
   "subscriptions.listCycles",
   "invoices.listMine",
+  "customers.listMySegments",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
@@ -148,7 +149,14 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["carts.listRecent", "cockpit:read"],
   ["payments.listRecent", "cockpit:read"],
   ["customers.list", "cockpit:read"],
+  ["customers.getSegments", "cockpit:read"],
   ["customers.addStoreCredit", "configurator:deploy_dag"],
+  ["segments.list", "cockpit:read"],
+  ["segments.getMembers", "cockpit:read"],
+  ["segments.upsert", "msi:route_and_sync"],
+  ["segments.delete", "msi:route_and_sync"],
+  ["segments.addMembers", "msi:route_and_sync"],
+  ["segments.removeMember", "msi:route_and_sync"],
   ["customers.adminExportGdpr", "finance:audit_webhooks"],
   ["customers.adminAnonymizeGdpr", "configurator:deploy_dag"],
   ["pim.getSyncStatus", "cockpit:read"],
@@ -444,6 +452,7 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         pool: core.pgPool, payments: core.paymentIntentService, inventory: core.inventoryService,
         orders: core.ordersRepo, ledger: core.subledger, outbox: core.outboxService,
         discounts: core.discountsService, customers: core.customersService,
+        customerSegments: core.customerSegmentsService,
         giftCards: core.giftCardService, loyalty: core.loyaltyService,
         shippingTaxService: core.shippingTaxService,
         taxCalculator: access.taxCalculator, shippingRatePort: access.shippingRatePort,
@@ -833,6 +842,11 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
         if (procedure === "invoices.void") {
           const body = (await readJsonObject(request)) ?? {};
           body.voidedBy = admin.email || admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        if (procedure === "segments.addMembers") {
+          const body = (await readJsonObject(request)) ?? {};
+          body.addedBy = admin.email || admin.userId;
           return noStore(await core.fetch(withJsonBody(request, body)));
         }
         if (procedure === "orders.fulfill") {

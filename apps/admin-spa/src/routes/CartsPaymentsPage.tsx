@@ -98,7 +98,7 @@ export function CartsPaymentsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
             type="search"
             className="list-card-search"
             aria-label="Filter carts and payment intents"
-            placeholder="Search cart ID, channel, owner, PaymentIntent, or status..."
+            placeholder="Search cart ID, channel, intent, or status..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />

@@ -1,12 +1,16 @@
 import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AdminRpcClient, CustomerSummaryDto } from "../api/rpc-client.ts";
+import type {
+  AdminRpcClient,
+  CustomerSegmentDto,
+  CustomerSummaryDto,
+} from "../api/rpc-client.ts";
 import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { useToast } from "../components/Toast.tsx";
 import { formatMinorUnits, parseDecimalToMinorUnits } from "../lib/money.ts";
 
-type CustomersTab = "customers" | "subscriptions" | "rbac";
+type CustomersTab = "customers" | "segments" | "subscriptions" | "rbac";
 
 const ALL_ADMIN_PERMISSIONS = [
   "cockpit:read",
@@ -28,6 +32,7 @@ export function CustomersRbacPage({
   const queryClient = useQueryClient();
   const toast = useToast();
   const customersCaptionId = useId();
+  const segmentsCaptionId = useId();
   const subsCaptionId = useId();
   const rolesCaptionId = useId();
   const auditCaptionId = useId();
@@ -44,6 +49,18 @@ export function CustomersRbacPage({
     readonly json: string;
   } | null>(null);
   const [gdprAnonymizeTarget, setGdprAnonymizeTarget] = useState<CustomerSummaryDto | null>(null);
+
+  const [segmentDialogOpen, setSegmentDialogOpen] = useState(false);
+  const [segSlug, setSegSlug] = useState("vip-diamond");
+  const [segName, setSegName] = useState("VIP Diamond");
+  const [segDesc, setSegDesc] = useState("Curated VIP tier targeted by exclusive Promotions.");
+  const [segKind, setSegKind] = useState<"MANUAL" | "DYNAMIC">("MANUAL");
+  const [segTiers, setSegTiers] = useState<string[]>([]);
+  const [segMinPoints, setSegMinPoints] = useState("");
+  const [segB2bOnly, setSegB2bOnly] = useState(false);
+  const [membersTarget, setMembersTarget] = useState<CustomerSegmentDto | null>(null);
+  const [addMemberCustomerId, setAddMemberCustomerId] = useState("");
+  const [deleteSegmentTarget, setDeleteSegmentTarget] = useState<CustomerSegmentDto | null>(null);
 
   const [roleDialogOpen, setRoleDialogOpen] = useState(false);
   const [roleSlug, setRoleSlug] = useState("CATALOG_EDITOR");
@@ -77,6 +94,85 @@ export function CustomersRbacPage({
   const subsQuery = useQuery({
     queryKey: ["subscriptions", "listAll"],
     queryFn: () => rpc.subscriptions.listAll(50),
+  });
+
+  const segmentsQuery = useQuery({
+    queryKey: ["segments", "list"],
+    queryFn: () => rpc.segments.list(),
+  });
+
+  const membersQuery = useQuery({
+    queryKey: ["segments", "members", membersTarget?.groupId ?? ""],
+    queryFn: () =>
+      membersTarget ? rpc.segments.getMembers(membersTarget.groupId) : Promise.resolve([]),
+    enabled: Boolean(membersTarget),
+  });
+
+  const upsertSegmentMutation = useMutation({
+    mutationFn: () =>
+      rpc.segments.upsert({
+        slug: segSlug.trim().toLowerCase(),
+        name: segName.trim(),
+        description: segDesc.trim() || null,
+        kind: segKind,
+        rule:
+          segKind === "DYNAMIC"
+            ? {
+                loyaltyTierIn:
+                  segTiers.length > 0
+                    ? (segTiers as ("BRONZE" | "SILVER" | "GOLD" | "PLATINUM")[])
+                    : undefined,
+                minLifetimePoints: segMinPoints.trim() || undefined,
+                isB2bMember: segB2bOnly ? true : undefined,
+              }
+            : undefined,
+        isActive: true,
+      }),
+    onSuccess: (seg) => {
+      toast.success(`Saved segment ${seg.slug} (${seg.kind})`);
+      setSegmentDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ["segments"] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const deleteSegmentMutation = useMutation({
+    mutationFn: (groupId: string) => rpc.segments.remove(groupId),
+    onSuccess: () => {
+      toast.success("Segment deleted");
+      setDeleteSegmentTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ["segments"] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const addMemberMutation = useMutation({
+    mutationFn: ({ groupId, customerId }: { groupId: string; customerId: string }) =>
+      rpc.segments.addMembers({ groupId, customerIds: [customerId] }),
+    onSuccess: (res) => {
+      toast.success(`Added ${res.addedCount} customer(s) to segment`);
+      setAddMemberCustomerId("");
+      void queryClient.invalidateQueries({ queryKey: ["segments"] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const removeMemberMutation = useMutation({
+    mutationFn: ({ groupId, customerId }: { groupId: string; customerId: string }) =>
+      rpc.segments.removeMember({ groupId, customerId }),
+    onSuccess: () => {
+      toast.success("Member removed from segment");
+      void queryClient.invalidateQueries({ queryKey: ["segments"] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
   });
 
   const runRenewalsMutation = useMutation({
@@ -183,6 +279,7 @@ export function CustomersRbacPage({
   }
 
   const customers = customersQuery.data ?? [];
+  const segments = segmentsQuery.data ?? [];
   const subscriptions = subsQuery.data ?? [];
   const roles = rolesQuery.data ?? [];
   const users = usersQuery.data ?? [];
@@ -201,6 +298,13 @@ export function CustomersRbacPage({
         <div className="btn-row">
           <button
             type="button"
+            className="btn"
+            onClick={() => setSegmentDialogOpen(true)}
+          >
+            + New Segment
+          </button>
+          <button
+            type="button"
             className="btn btn-primary"
             onClick={() => setRoleDialogOpen(true)}
           >
@@ -211,6 +315,7 @@ export function CustomersRbacPage({
             className="btn"
             onClick={() => {
               void customersQuery.refetch();
+              void segmentsQuery.refetch();
               void rolesQuery.refetch();
               void usersQuery.refetch();
               void auditQuery.refetch();
@@ -259,6 +364,15 @@ export function CustomersRbacPage({
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "segments"}
+          className={activeTab === "segments" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("segments")}
+        >
+          Groups &amp; Segments ({segments.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "subscriptions"}
           className={activeTab === "subscriptions" ? "tab-pill active" : "tab-pill"}
           onClick={() => setActiveTab("subscriptions")}
@@ -275,6 +389,94 @@ export function CustomersRbacPage({
           RBAC &amp; Audit Logs ({roles.length})
         </button>
       </div>
+
+      {activeTab === "segments" ? (
+      <div
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={segmentsCaptionId}
+      >
+        <table className="data-table">
+          <caption id={segmentsCaptionId}>
+            Unified Customer Segments (Manual Groups + Auto Loyalty/B2B Cohorts)
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Segment</th>
+              <th scope="col">Kind</th>
+              <th scope="col">Rule / Curation</th>
+              <th scope="col">Members</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {segments.length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">NO_SEGMENTS</th>
+                <td colSpan={4}>No customer segments configured yet.</td>
+              </tr>
+            ) : (
+              segments.map((seg) => (
+                <tr key={seg.groupId}>
+                  <th scope="row">
+                    <div>{seg.name}</div>
+                    <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75 }}>
+                      {seg.slug}
+                    </div>
+                  </th>
+                  <td>
+                    <span className={`badge ${seg.kind === "DYNAMIC" ? "badge-ok" : ""}`}>
+                      {seg.kind}
+                    </span>
+                  </td>
+                  <td style={{ fontSize: "0.8rem" }}>
+                    {seg.kind === "DYNAMIC" ? (
+                      <span className="mono">
+                        {[
+                          seg.rule.loyaltyTierIn?.length
+                            ? `tier:${seg.rule.loyaltyTierIn.join("|")}`
+                            : null,
+                          seg.rule.minLifetimePoints
+                            ? `pts>=${seg.rule.minLifetimePoints}`
+                            : null,
+                          seg.rule.isB2bMember ? "b2b:member" : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" & ")}
+                      </span>
+                    ) : (
+                      <span className="kpi-meta">{seg.description ?? "Manual membership list"}</span>
+                    )}
+                  </td>
+                  <td className="mono">{seg.memberCount}</td>
+                  <td>
+                    <div className="btn-row">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setMembersTarget(seg)}
+                      >
+                        {seg.kind === "DYNAMIC" ? "Preview" : "Members"}
+                      </button>
+                      {!seg.groupId.startsWith("grp_sys_") ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setDeleteSegmentTarget(seg)}
+                        >
+                          Delete
+                        </button>
+                      ) : null}
+                    </div>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+      ) : null}
 
       {activeTab === "customers" ? (
       <div
@@ -781,6 +983,224 @@ export function CustomersRbacPage({
           </div>
         </form>
       </LightDismissDialog>
+
+      <LightDismissDialog
+        open={segmentDialogOpen}
+        title="Create or Update Customer Segment"
+        onClose={() => setSegmentDialogOpen(false)}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            upsertSegmentMutation.mutate();
+          }}
+          className="form-grid"
+        >
+          <div className="field">
+            <label htmlFor="seg-slug">Slug (used in Promotion rules)</label>
+            <input
+              id="seg-slug"
+              value={segSlug}
+              onChange={(e) => setSegSlug(e.target.value.toLowerCase())}
+              required
+              pattern="[a-z0-9][a-z0-9:_\-]{1,62}"
+              placeholder="vip-diamond"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="seg-name">Display Name</label>
+            <input
+              id="seg-name"
+              value={segName}
+              onChange={(e) => setSegName(e.target.value)}
+              required
+              minLength={2}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="seg-kind">Segment Kind</label>
+            <select
+              id="seg-kind"
+              value={segKind}
+              onChange={(e) =>
+                setSegKind(e.target.value === "DYNAMIC" ? "DYNAMIC" : "MANUAL")
+              }
+            >
+              <option value="MANUAL">MANUAL (Curated Group)</option>
+              <option value="DYNAMIC">DYNAMIC (Rule-Based Cohort)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="seg-desc">Description</label>
+            <input
+              id="seg-desc"
+              value={segDesc}
+              onChange={(e) => setSegDesc(e.target.value)}
+            />
+          </div>
+          {segKind === "DYNAMIC" ? (
+            <fieldset style={{ gridColumn: "1 / -1", border: "1px solid var(--border-subtle)", borderRadius: "0.5rem", padding: "0.75rem" }}>
+              <legend style={{ fontSize: "0.82rem", fontWeight: 600 }}>Dynamic Cohort Rules</legend>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", marginBottom: "0.65rem" }}>
+                {(["BRONZE", "SILVER", "GOLD", "PLATINUM"] as const).map((tier) => (
+                  <label key={tier} style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", fontSize: "0.84rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={segTiers.includes(tier)}
+                      onChange={() =>
+                        setSegTiers((prev) =>
+                          prev.includes(tier) ? prev.filter((t) => t !== tier) : [...prev, tier]
+                        )
+                      }
+                    />
+                    <span>{tier}</span>
+                  </label>
+                ))}
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", fontSize: "0.84rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={segB2bOnly}
+                    onChange={(e) => setSegB2bOnly(e.target.checked)}
+                  />
+                  <span>B2B Member</span>
+                </label>
+              </div>
+              <div className="field">
+                <label htmlFor="seg-min-pts">Min Lifetime Loyalty Points (optional)</label>
+                <input
+                  id="seg-min-pts"
+                  type="number"
+                  min={0}
+                  value={segMinPoints}
+                  onChange={(e) => setSegMinPoints(e.target.value)}
+                  placeholder="10000"
+                />
+              </div>
+            </fieldset>
+          ) : null}
+          <div className="btn-row" style={{ gridColumn: "1 / -1" }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={upsertSegmentMutation.isPending}
+            >
+              Save Segment
+            </button>
+          </div>
+        </form>
+      </LightDismissDialog>
+
+      <LightDismissDialog
+        open={membersTarget !== null}
+        title={
+          membersTarget
+            ? `${membersTarget.kind === "DYNAMIC" ? "Matching Members" : "Manage Members"} · ${membersTarget.name} (${membersTarget.slug})`
+            : "Segment Members"
+        }
+        onClose={() => setMembersTarget(null)}
+      >
+        {membersTarget ? (
+          <div>
+            {membersTarget.kind === "MANUAL" ? (
+              <form
+                className="btn-row"
+                style={{ marginBottom: "0.85rem" }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cid = addMemberCustomerId.trim();
+                  if (!cid) return;
+                  addMemberMutation.mutate({ groupId: membersTarget.groupId, customerId: cid });
+                }}
+              >
+                <select
+                  aria-label="Select customer to add"
+                  value={addMemberCustomerId}
+                  onChange={(e) => setAddMemberCustomerId(e.target.value)}
+                  style={{ flex: 1, minInlineSize: "200px" }}
+                >
+                  <option value="">Select customer...</option>
+                  {customers.map((c) => (
+                    <option key={c.customerId} value={c.customerId}>
+                      {c.fullName} ({c.email})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={!addMemberCustomerId || addMemberMutation.isPending}
+                >
+                  Add Member
+                </button>
+              </form>
+            ) : null}
+            <div className="table-wrapper">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Customer</th>
+                    <th scope="col">Email</th>
+                    <th scope="col">Source</th>
+                    {membersTarget.kind === "MANUAL" ? <th scope="col">Action</th> : null}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(membersQuery.data ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={membersTarget.kind === "MANUAL" ? 4 : 3}>
+                        No customers currently in this segment.
+                      </td>
+                    </tr>
+                  ) : (
+                    (membersQuery.data ?? []).map((m) => (
+                      <tr key={m.customerId}>
+                        <th scope="row">{m.fullName || m.customerId}</th>
+                        <td className="mono">{m.email}</td>
+                        <td>
+                          <span className="badge">{m.source}</span>
+                        </td>
+                        {membersTarget.kind === "MANUAL" ? (
+                          <td>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() =>
+                                removeMemberMutation.mutate({
+                                  groupId: membersTarget.groupId,
+                                  customerId: m.customerId,
+                                })
+                              }
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        ) : null}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+      </LightDismissDialog>
+
+      <ConfirmDialog
+        open={deleteSegmentTarget !== null}
+        title="Delete customer segment?"
+        description={
+          deleteSegmentTarget
+            ? `Delete segment '${deleteSegmentTarget.name}' (${deleteSegmentTarget.slug}) and remove its memberships? Existing promotions referencing it will stop matching until updated.`
+            : ""
+        }
+        confirmLabel="Delete Segment"
+        destructive
+        pending={deleteSegmentMutation.isPending}
+        onCancel={() => setDeleteSegmentTarget(null)}
+        onConfirm={() => {
+          if (deleteSegmentTarget) deleteSegmentMutation.mutate(deleteSegmentTarget.groupId);
+        }}
+      />
     </div>
   );
 }

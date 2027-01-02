@@ -18,6 +18,7 @@ import {
   type OrderAddressSnapshot,
   type OrderRecord,
   type PgCustomersService,
+  type PgCustomerSegmentsService,
   type PgDiscountsAndVouchersService,
   type PgDoubleEntryLedgerService,
   type PgGiftCardService,
@@ -230,6 +231,7 @@ export class ProductionCheckoutService {
     outbox: PgTransactionalOutboxService;
     discounts?: PgDiscountsAndVouchersService;
     customers?: PgCustomersService;
+    customerSegments?: PgCustomerSegmentsService;
     giftCards?: PgGiftCardService;
     loyalty?: PgLoyaltyProgramService;
     shippingTaxService?: PgShippingAndTaxService;
@@ -425,10 +427,20 @@ export class ProductionCheckoutService {
       const effectiveMinMarginBps =
         policy.minMarginBps ?? Number(channel.min_margin_bps ?? 0);
 
-      // Resolve active channel promotions (catalogue line discounts + order promotions)
+      // Resolve active customer segments (manual groups + dynamic loyalty/B2B cohorts)
+      // and active channel promotions with exclusivity-group winner selection.
       const nowIso = new Date().toISOString();
+      const customerGroupSlugs =
+        owner.kind === "CUSTOMER" && this.deps.customerSegments
+          ? await this.deps.customerSegments.resolveEffectiveSegmentSlugs(owner.customerId, tx)
+          : [];
       const activePromos = this.deps.discounts
-        ? await this.deps.discounts.listActivePromotionsForChannel(cart.channel_slug, nowIso, tx)
+        ? await this.deps.discounts.listActivePromotionsForChannel(
+            cart.channel_slug,
+            nowIso,
+            tx,
+            { customerGroupSlugs }
+          )
         : [];
       const lineLevelPromoBundle = this.deps.discounts
         ? this.deps.discounts.buildKernelDiscountsFromPromotions(activePromos, 0n)
@@ -630,6 +642,7 @@ export class ProductionCheckoutService {
           guestEmail: normalizedGuestEmail ?? null,
           cartProductSlugs: cartProductSlugs.length > 0 ? cartProductSlugs : undefined,
           cartCategorySlugs,
+          customerGroupSlugs,
           nowIso,
         }, tx);
         if (!resolved.valid || !resolved.voucher || !resolved.discountRecord) {

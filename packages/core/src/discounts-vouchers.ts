@@ -63,6 +63,7 @@ export interface VoucherRecord {
   readonly endsAt: string | null;
   readonly applicableCategorySlugs: readonly string[];
   readonly excludedProductSlugs: readonly string[];
+  readonly eligibleGroupSlugs: readonly string[];
   readonly isActive: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -80,6 +81,7 @@ export interface UpsertVoucherInput {
   readonly endsAt?: string | Date | null;
   readonly applicableCategorySlugs?: readonly string[];
   readonly excludedProductSlugs?: readonly string[];
+  readonly eligibleGroupSlugs?: readonly string[];
   readonly isActive?: boolean;
 }
 
@@ -104,6 +106,7 @@ export interface ResolveVoucherForCartInput {
   readonly guestEmail?: string | null;
   readonly cartCategorySlugs?: readonly string[];
   readonly cartProductSlugs?: readonly string[];
+  readonly customerGroupSlugs?: readonly string[];
   readonly nowIso?: string;
 }
 
@@ -115,6 +118,7 @@ export type VoucherRejectionReason =
   | "EXPIRED"
   | "CHANNEL_MISMATCH"
   | "CATEGORY_NOT_ELIGIBLE"
+  | "CUSTOMER_GROUP_NOT_ELIGIBLE"
   | "MIN_ORDER_NOT_MET"
   | "USAGE_LIMIT_REACHED"
   | "PER_CUSTOMER_LIMIT_REACHED";
@@ -152,6 +156,9 @@ export interface PromotionRecord {
   readonly discountType: DiscountType;
   readonly discountValue: MinorUnits;
   readonly channelSlugs: readonly string[];
+  readonly eligibleGroupSlugs: readonly string[];
+  readonly exclusivityGroup: string | null;
+  readonly priority: number;
   readonly minSubtotalAmount: MinorUnits;
   readonly isActive: boolean;
   readonly startsAt: string | null;
@@ -167,6 +174,9 @@ export interface UpsertPromotionInput {
   readonly discountType: DiscountType;
   readonly discountValue: MinorUnits | number;
   readonly channelSlugs?: readonly string[];
+  readonly eligibleGroupSlugs?: readonly string[];
+  readonly exclusivityGroup?: string | null;
+  readonly priority?: number;
   readonly minSubtotalAmount?: MinorUnits | number;
   readonly isActive?: boolean;
   readonly startsAt?: string | Date | null;
@@ -186,6 +196,7 @@ interface PgVoucherRow {
   ends_at?: string | null;
   applicable_category_slugs_json?: string | readonly string[] | null;
   excluded_product_slugs_json?: string | readonly string[] | null;
+  eligible_group_slugs?: string | readonly string[] | null;
   is_active: boolean | string;
   created_at: string;
   updated_at: string;
@@ -198,6 +209,9 @@ interface PgPromotionRow {
   discount_type: string;
   discount_value: string;
   channel_slugs: string | readonly string[];
+  eligible_group_slugs?: string | readonly string[] | null;
+  exclusivity_group?: string | null;
+  priority?: number | string | null;
   min_subtotal_amount: string;
   is_active: boolean | string;
   starts_at: string | null;
@@ -339,6 +353,7 @@ function mapVoucherRow(row: PgVoucherRow): VoucherRecord {
     endsAt: normalizeNullableIso(row.ends_at),
     applicableCategorySlugs: parseChannelSlugsJson(row.applicable_category_slugs_json),
     excludedProductSlugs: parseChannelSlugsJson(row.excluded_product_slugs_json),
+    eligibleGroupSlugs: parseChannelSlugsJson(row.eligible_group_slugs).map((s) => s.toLowerCase()),
     isActive: parsePgBool(row.is_active),
     createdAt: normalizeIso(row.created_at),
     updatedAt: normalizeIso(row.updated_at),
@@ -353,6 +368,12 @@ function mapPromotionRow(row: PgPromotionRow): PromotionRecord {
     discountType: validateDiscountType(row.discount_type),
     discountValue: BigInt(row.discount_value),
     channelSlugs: parseChannelSlugsJson(row.channel_slugs),
+    eligibleGroupSlugs: parseChannelSlugsJson(row.eligible_group_slugs).map((s) => s.toLowerCase()),
+    exclusivityGroup: row.exclusivity_group ? String(row.exclusivity_group).trim() || null : null,
+    priority:
+      row.priority === null || row.priority === undefined
+        ? 0
+        : Number(row.priority),
     minSubtotalAmount: BigInt(row.min_subtotal_amount),
     isActive: parsePgBool(row.is_active),
     startsAt: normalizeNullableIso(row.starts_at),
@@ -393,7 +414,7 @@ export class PgDiscountsAndVouchersService {
               min_order_amount, usage_limit, used_count,
               per_customer_limit, starts_at, ends_at,
               applicable_category_slugs_json, excluded_product_slugs_json,
-              is_active, created_at, updated_at
+              eligible_group_slugs, is_active, created_at, updated_at
        FROM vouchers
        ORDER BY created_at DESC, code ASC
        LIMIT $1`,
@@ -417,7 +438,7 @@ export class PgDiscountsAndVouchersService {
               min_order_amount, usage_limit, used_count,
               per_customer_limit, starts_at, ends_at,
               applicable_category_slugs_json, excluded_product_slugs_json,
-              is_active, created_at, updated_at
+              eligible_group_slugs, is_active, created_at, updated_at
        FROM vouchers
        WHERE code = $1`,
       [normalized]
@@ -503,6 +524,14 @@ export class PgDiscountsAndVouchersService {
       throw new DiscountsVouchersValidationError("isActive must be a boolean");
     }
 
+    const eligibleGroupSlugs = [
+      ...new Set(
+        (input.eligibleGroupSlugs ?? [])
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      ),
+    ];
+
     const nowIso = new Date().toISOString();
 
     return await this.runInTx(tx, async (q) => {
@@ -512,13 +541,13 @@ export class PgDiscountsAndVouchersService {
           min_order_amount, usage_limit, used_count,
           per_customer_limit, starts_at, ends_at,
           applicable_category_slugs_json, excluded_product_slugs_json,
-          is_active, created_at, updated_at
+          eligible_group_slugs, is_active, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4,
           $5, $6, 0,
           $7, $8::timestamptz, $9::timestamptz,
           $10::jsonb, $11::jsonb,
-          $12, $13::timestamptz, $13::timestamptz
+          $12::jsonb, $13, $14::timestamptz, $14::timestamptz
         )
         ON CONFLICT (code) DO UPDATE
         SET discount_type = EXCLUDED.discount_type,
@@ -531,13 +560,14 @@ export class PgDiscountsAndVouchersService {
             ends_at = EXCLUDED.ends_at,
             applicable_category_slugs_json = EXCLUDED.applicable_category_slugs_json,
             excluded_product_slugs_json = EXCLUDED.excluded_product_slugs_json,
+            eligible_group_slugs = EXCLUDED.eligible_group_slugs,
             is_active = EXCLUDED.is_active,
             updated_at = EXCLUDED.updated_at
         RETURNING code, discount_type, discount_value, channel_slug,
                   min_order_amount, usage_limit, used_count,
                   per_customer_limit, starts_at, ends_at,
                   applicable_category_slugs_json, excluded_product_slugs_json,
-                  is_active, created_at, updated_at`,
+                  eligible_group_slugs, is_active, created_at, updated_at`,
         [
           code,
           discountType,
@@ -550,6 +580,7 @@ export class PgDiscountsAndVouchersService {
           endsAt,
           JSON.stringify(applicableCategorySlugs),
           JSON.stringify(excludedProductSlugs),
+          JSON.stringify(eligibleGroupSlugs),
           isActive,
           nowIso,
         ]
@@ -572,7 +603,7 @@ export class PgDiscountsAndVouchersService {
                    min_order_amount, usage_limit, used_count,
                    per_customer_limit, starts_at, ends_at,
                    applicable_category_slugs_json, excluded_product_slugs_json,
-                   is_active, created_at, updated_at`,
+                   eligible_group_slugs, is_active, created_at, updated_at`,
         [normalized, nowIso]
       );
       const row = res.rows[0];
@@ -614,6 +645,16 @@ export class PgDiscountsAndVouchersService {
 
     if (voucher.channelSlug && voucher.channelSlug !== input.channelSlug) {
       return { valid: false, reason: "CHANNEL_MISMATCH", voucher };
+    }
+
+    if (voucher.eligibleGroupSlugs.length > 0) {
+      const custGroups = new Set(
+        (input.customerGroupSlugs ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+      );
+      const matched = voucher.eligibleGroupSlugs.some((slug) => custGroups.has(slug));
+      if (!matched) {
+        return { valid: false, reason: "CUSTOMER_GROUP_NOT_ELIGIBLE", voucher };
+      }
     }
 
     if (
@@ -876,10 +917,11 @@ export class PgDiscountsAndVouchersService {
     const safeLimit = clampLimit(limit);
     const res = await q.query<PgPromotionRow>(
       `SELECT id, name, type, discount_type, discount_value,
-              channel_slugs, min_subtotal_amount, is_active,
+              channel_slugs, eligible_group_slugs, exclusivity_group, priority,
+              min_subtotal_amount, is_active,
               starts_at, ends_at, created_at, updated_at
        FROM promotions
-       ORDER BY created_at DESC, id ASC
+       ORDER BY priority DESC, created_at DESC, id ASC
        LIMIT $1`,
       [safeLimit]
     );
@@ -893,20 +935,62 @@ export class PgDiscountsAndVouchersService {
   async listActivePromotionsForChannel(
     channelSlug: string,
     nowIso = new Date().toISOString(),
-    tx?: PgTxClient
+    tx?: PgTxClient,
+    options?: { readonly customerGroupSlugs?: readonly string[] }
   ): Promise<PromotionRecord[]> {
     const all = await this.listPromotions(200, tx);
     const nowMs = Date.parse(nowIso);
     const normalizedChannel = channelSlug.trim();
-    return all.filter((promo) => {
+    const customerGroups = new Set(
+      (options?.customerGroupSlugs ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+    );
+    const eligible = all.filter((promo) => {
       if (!promo.isActive) return false;
       if (promo.startsAt && Date.parse(promo.startsAt) > nowMs) return false;
       if (promo.endsAt && Date.parse(promo.endsAt) < nowMs) return false;
       if (promo.channelSlugs.length > 0 && !promo.channelSlugs.includes(normalizedChannel)) {
         return false;
       }
+      if (promo.eligibleGroupSlugs.length > 0) {
+        const groupMatched = promo.eligibleGroupSlugs.some((slug) =>
+          customerGroups.has(slug.toLowerCase())
+        );
+        if (!groupMatched) return false;
+      }
       return true;
     });
+
+    // Resolve exclusivity groups so promotions sharing the same `exclusivityGroup`
+    // (e.g., `vip-tier-discount` with Gold 10% vs Diamond 30%) NEVER stack.
+    // Winner is chosen deterministically: highest `priority`, then highest `discountValue`,
+    // then lexicographic `id`.
+    const winners = new Map<string, PromotionRecord>();
+    const standalone: PromotionRecord[] = [];
+    for (const promo of eligible) {
+      if (!promo.exclusivityGroup) {
+        standalone.push(promo);
+        continue;
+      }
+      const key = `${promo.type}:${promo.exclusivityGroup}`;
+      const existing = winners.get(key);
+      if (!existing) {
+        winners.set(key, promo);
+        continue;
+      }
+      const better =
+        promo.priority > existing.priority ||
+        (promo.priority === existing.priority &&
+          promo.discountType === existing.discountType &&
+          promo.discountValue > existing.discountValue) ||
+        (promo.priority === existing.priority &&
+          promo.discountType === existing.discountType &&
+          promo.discountValue === existing.discountValue &&
+          promo.id.localeCompare(existing.id) < 0);
+      if (better) {
+        winners.set(key, promo);
+      }
+    }
+    return [...standalone, ...winners.values()];
   }
 
   /**
@@ -989,6 +1073,19 @@ export class PgDiscountsAndVouchersService {
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const eligibleGroupSlugs = [
+      ...new Set(
+        (input.eligibleGroupSlugs ?? [])
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      ),
+    ];
+    const exclusivityGroup = input.exclusivityGroup?.trim() || null;
+    const priority =
+      input.priority === undefined || !Number.isFinite(input.priority)
+        ? 0
+        : Math.trunc(input.priority);
+
     const minSubtotalAmount =
       input.minSubtotalAmount === undefined
         ? 0n
@@ -1017,22 +1114,27 @@ export class PgDiscountsAndVouchersService {
       const res = await q.query<PgPromotionRow>(
         `INSERT INTO promotions (
           id, name, type, discount_type, discount_value,
-          channel_slugs, min_subtotal_amount, is_active,
+          channel_slugs, eligible_group_slugs, exclusivity_group, priority,
+          min_subtotal_amount, is_active,
           starts_at, ends_at, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::timestamptz, $10::timestamptz, $11::timestamptz, $11::timestamptz)
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12::timestamptz, $13::timestamptz, $14::timestamptz, $14::timestamptz)
         ON CONFLICT (id) DO UPDATE
         SET name = EXCLUDED.name,
             type = EXCLUDED.type,
             discount_type = EXCLUDED.discount_type,
             discount_value = EXCLUDED.discount_value,
             channel_slugs = EXCLUDED.channel_slugs,
+            eligible_group_slugs = EXCLUDED.eligible_group_slugs,
+            exclusivity_group = EXCLUDED.exclusivity_group,
+            priority = EXCLUDED.priority,
             min_subtotal_amount = EXCLUDED.min_subtotal_amount,
             is_active = EXCLUDED.is_active,
             starts_at = EXCLUDED.starts_at,
             ends_at = EXCLUDED.ends_at,
             updated_at = EXCLUDED.updated_at
         RETURNING id, name, type, discount_type, discount_value,
-                  channel_slugs, min_subtotal_amount, is_active,
+                  channel_slugs, eligible_group_slugs, exclusivity_group, priority,
+                  min_subtotal_amount, is_active,
                   starts_at, ends_at, created_at, updated_at`,
         [
           id,
@@ -1041,6 +1143,9 @@ export class PgDiscountsAndVouchersService {
           discountType,
           discountValue.toString(),
           JSON.stringify(channelSlugs),
+          JSON.stringify(eligibleGroupSlugs),
+          exclusivityGroup,
+          priority,
           minSubtotalAmount.toString(),
           isActive,
           startsAt,

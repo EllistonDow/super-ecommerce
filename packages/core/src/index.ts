@@ -28,5 +28,6 @@ export * from "./fx-carrier-loyalty.ts";
 export * from "./gift-cards.ts";
 export * from "./subscriptions.ts";
 export * from "./invoices.ts";
+export * from "./customer-segments.ts";
 export * from "./ports.ts";
 

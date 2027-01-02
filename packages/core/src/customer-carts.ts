@@ -41,6 +41,7 @@ import {
 } from "./admin-auth-rbac.ts";
 import type { OrderRecord } from "./complete-checkout-workflow.ts";
 import { PgCustomersService, type CustomerRecord } from "./customers-ledger.ts";
+import { PgCustomerSegmentsService } from "./customer-segments.ts";
 import { PgDiscountsAndVouchersService } from "./discounts-vouchers.ts";
 
 export class GuestOrderClaimError extends Error {
@@ -162,6 +163,7 @@ function getDummyCustomerScrypt(): string {
 export class PgCustomerAuthAndCartService {
   private readonly pool: PgPoolLike;
   private readonly customersService: PgCustomersService;
+  private readonly customerSegmentsService: PgCustomerSegmentsService;
   private readonly discountsService: PgDiscountsAndVouchersService;
   private readonly signingSecret: string;
   private readonly sessionTtlSeconds: number;
@@ -172,6 +174,7 @@ export class PgCustomerAuthAndCartService {
   ) {
     this.pool = pool;
     this.customersService = new PgCustomersService(pool);
+    this.customerSegmentsService = new PgCustomerSegmentsService(pool);
     this.discountsService = new PgDiscountsAndVouchersService(pool);
     this.signingSecret =
       options?.signingSecret ??
@@ -888,10 +891,15 @@ export class PgCustomerAuthAndCartService {
             const title = productName
               ? `${productName} — ${variant.name}`
               : variant.name;
+            const customerGroupSlugs = await this.customerSegmentsService.resolveEffectiveSegmentSlugs(
+              cartRow.customer_id,
+              q
+            );
             const activePromos = await this.discountsService.listActivePromotionsForChannel(
               cartRow.channel_slug,
               new Date().toISOString(),
-              q
+              q,
+              { customerGroupSlugs }
             );
             const { candidateLineDiscounts } =
               this.discountsService.buildKernelDiscountsFromPromotions(activePromos, 0n);
@@ -1334,10 +1342,15 @@ export class PgCustomerAuthAndCartService {
     }
     if (lines.length > 0) {
       const preOrderPricing = calculateCart(baseCalcInput);
+      const customerGroupSlugs = await this.customerSegmentsService.resolveEffectiveSegmentSlugs(
+        c.customer_id,
+        q as PgTxClient
+      );
       const activePromos = await this.discountsService.listActivePromotionsForChannel(
         c.channel_slug,
         new Date().toISOString(),
-        q as PgTxClient
+        q as PgTxClient,
+        { customerGroupSlugs }
       );
       const preOrderSubtotalNet =
         preOrderPricing.totalNetAmount - preOrderPricing.shippingNetAmount;

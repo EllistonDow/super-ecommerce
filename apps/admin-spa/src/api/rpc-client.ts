@@ -389,6 +389,7 @@ export interface VoucherDto {
   readonly endsAt?: string | null;
   readonly applicableCategorySlugs?: readonly string[];
   readonly excludedProductSlugs?: readonly string[];
+  readonly eligibleGroupSlugs?: readonly string[];
   readonly isActive: boolean;
   readonly updatedAt: string;
 }
@@ -559,6 +560,32 @@ export interface OrderFulfillmentDto {
   }[];
 }
 
+export interface CustomerSegmentDto {
+  readonly groupId: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly kind: "MANUAL" | "DYNAMIC";
+  readonly rule: {
+    readonly loyaltyTierIn?: readonly ("BRONZE" | "SILVER" | "GOLD" | "PLATINUM")[];
+    readonly minLifetimePoints?: string;
+    readonly isB2bMember?: boolean;
+  };
+  readonly isActive: boolean;
+  readonly memberCount: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CustomerSegmentMemberDto {
+  readonly customerId: string;
+  readonly email: string;
+  readonly fullName: string;
+  readonly addedBy: string;
+  readonly addedAt: string;
+  readonly source: "MANUAL" | "DYNAMIC";
+}
+
 export interface PromotionDto {
   readonly id: string;
   readonly name: string;
@@ -566,6 +593,9 @@ export interface PromotionDto {
   readonly discountType: "PERCENTAGE" | "FIXED";
   readonly discountValue: string;
   readonly channelSlugs: readonly string[];
+  readonly eligibleGroupSlugs?: readonly string[];
+  readonly exclusivityGroup?: string | null;
+  readonly priority?: number;
   readonly minSubtotalAmount: string;
   readonly isActive: boolean;
 }
@@ -938,6 +968,35 @@ export function createAdminRpcClient(options?: {
           readonly scrubbedOrdersCount?: number;
           readonly anonymizedEmail?: string;
         }>("customers.adminAnonymizeGdpr", params),
+      getSegments: (customerId: string) =>
+        callRpc<{ customerId: string; segmentSlugs: readonly string[] }>(
+          "customers.getSegments",
+          { customerId }
+        ),
+    },
+    segments: {
+      list: () => callRpc<readonly CustomerSegmentDto[]>("segments.list", {}),
+      upsert: (params: {
+        groupId?: string;
+        slug: string;
+        name: string;
+        description?: string | null;
+        kind: "MANUAL" | "DYNAMIC";
+        rule?: {
+          loyaltyTierIn?: readonly ("BRONZE" | "SILVER" | "GOLD" | "PLATINUM")[];
+          minLifetimePoints?: string;
+          isB2bMember?: boolean;
+        };
+        isActive?: boolean;
+      }) => callRpc<CustomerSegmentDto>("segments.upsert", params),
+      remove: (groupId: string) =>
+        callRpc<{ deleted: boolean }>("segments.delete", { groupId }),
+      getMembers: (groupId: string) =>
+        callRpc<readonly CustomerSegmentMemberDto[]>("segments.getMembers", { groupId }),
+      addMembers: (params: { groupId: string; customerIds: readonly string[] }) =>
+        callRpc<{ addedCount: number }>("segments.addMembers", params),
+      removeMember: (params: { groupId: string; customerId: string }) =>
+        callRpc<{ removed: boolean }>("segments.removeMember", params),
     },
     rbac: {
       listRoles: () => callRpc<readonly AdminRoleDto[]>("rbac.listRoles"),
@@ -986,6 +1045,7 @@ export function createAdminRpcClient(options?: {
         endsAt?: string | null;
         applicableCategorySlugs?: readonly string[];
         excludedProductSlugs?: readonly string[];
+        eligibleGroupSlugs?: readonly string[];
         isActive?: boolean;
       }) => callRpc<VoucherDto>("discounts.upsertVoucher", params),
       toggleVoucher: (code: string) =>
@@ -999,6 +1059,9 @@ export function createAdminRpcClient(options?: {
         discountType: "PERCENTAGE" | "FIXED";
         discountValue: string;
         channelSlugs?: readonly string[];
+        eligibleGroupSlugs?: readonly string[];
+        exclusivityGroup?: string | null;
+        priority?: number;
         minSubtotalAmount?: string;
         isActive?: boolean;
       }) => callRpc<PromotionDto>("discounts.upsertPromotion", params),
