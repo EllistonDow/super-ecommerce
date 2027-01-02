@@ -79,7 +79,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
           </button>
           <span className="brand-title">Super Ecommerce</span>
           <span className="mono" style={{ fontSize: "0.75rem" }}>
-            v0.11.0
+            v0.12.0
           </span>
         </div>
         <div
@@ -95,7 +95,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
           >
             <div className="brand-lockup">
               <span className="brand-title">Super Ecommerce</span>
-              <span className="brand-subtitle">v0.11.0 React 19 + TanStack</span>
+              <span className="brand-subtitle">v0.12.0 React 19 + TanStack</span>
             </div>
             <CommandPalette />
             <nav aria-label="Primary sections" onClick={closeMobileNav}>

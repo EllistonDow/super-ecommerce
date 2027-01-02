@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.11.0");
+    assert.equal(health.version, "0.12.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);

@@ -287,6 +287,7 @@ describe("production-storefront", () => {
     assert.match(html, /Tank build quality/);
     assert.match(html, /Verified Buyer/);
     assert.match(html, /Save to Wishlist/);
+    assert.match(html, /cartErr\.status === 404 \|\| cartErr\.status === 401/);
     assert.equal(html.includes("—"), false);
     assert.equal(html.includes("–"), false);
     const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
@@ -409,5 +410,8 @@ describe("production-storefront", () => {
     assert.match(accountHtml, /\/rpc\/wishlist\.list/);
     assert.match(accountHtml, /\/rpc\/customers\.exportGdprData/);
     assert.match(accountHtml, /\/rpc\/customers\.anonymizeGdprAccount/);
+    assert.match(accountHtml, /super_prod_customer_session/);
+    assert.match(checkoutHtml, /super_prod_cart:/);
+    assert.match(checkoutHtml, /super_prod_customer_session/);
   });
 });

@@ -283,12 +283,29 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
   var currencyCode = ${JSON.stringify(input.activeChannel.currencyCode)};
   var activeQuote = null;
   var selectedShippingCode = "";
+  var CART_KEY = "super_prod_cart:" + channelSlug;
+  var SESSION_KEY = "super_prod_customer_session";
+  function readJson(key) {
+    try { var raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch (_) { return null; }
+  }
+  function readCartState() {
+    var obj = readJson(CART_KEY);
+    if (obj && obj.cartId) return obj;
+    var legacyId = localStorage.getItem("super_cart_id:" + channelSlug);
+    var legacyGuest = localStorage.getItem("super_guest_token:" + channelSlug);
+    return legacyId ? { cartId: legacyId, guestToken: legacyGuest || null } : null;
+  }
+  function readSessionToken() {
+    var obj = readJson(SESSION_KEY);
+    if (obj && obj.sessionToken) return obj.sessionToken;
+    return localStorage.getItem("super_customer_token") || null;
+  }
   function headers() {
     var h = { "content-type": "application/json" };
-    var tok = localStorage.getItem("super_customer_token");
-    var guest = localStorage.getItem("super_guest_token:" + channelSlug);
+    var tok = readSessionToken();
+    var cart = readCartState();
     if (tok) h["authorization"] = "Bearer " + tok;
-    if (guest) h["x-super-guest-token"] = guest;
+    if (!tok && cart && cart.guestToken) h["x-super-guest-token"] = cart.guestToken;
     return h;
   }
   function showStatus(msg) {
@@ -333,7 +350,8 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
     }).join(" | ");
   });
   document.getElementById("co-apply-voucher").addEventListener("click", async function() {
-    var cartId = localStorage.getItem("super_cart_id:" + channelSlug);
+    var cart = readCartState();
+    var cartId = cart && cart.cartId;
     var code = document.getElementById("co-voucher").value.trim();
     if (!cartId || !code) return showStatus("Open storefront to add items to your cart first.");
     var res = await fetch("/rpc/carts.applyVoucher", {
@@ -361,7 +379,8 @@ export function renderStorefrontCheckoutPageHtml(input: StorefrontBasePageInput)
     }
   });
   document.getElementById("co-prepare-btn").addEventListener("click", async function() {
-    var cartId = localStorage.getItem("super_cart_id:" + channelSlug);
+    var cart = readCartState();
+    var cartId = cart && cart.cartId;
     if (!cartId) return showStatus("No active cart found in this browser.");
     var gcCode = document.getElementById("co-giftcard").value.trim();
     var applyCredit = document.getElementById("co-apply-credit").checked;
@@ -510,6 +529,12 @@ export function renderStorefrontOrderLookupPageHtml(
     var status = document.getElementById("gc-status");
     status.style.display = "block";
     if (json.ok && json.data && json.data.sessionToken) {
+      try {
+        localStorage.setItem("super_prod_customer_session", JSON.stringify({
+          sessionToken: json.data.sessionToken,
+          customer: json.data.customer || null
+        }));
+      } catch (_) {}
       localStorage.setItem("super_customer_token", json.data.sessionToken);
       status.textContent = "Claimed " + json.data.claimedOrderCount + " order(s). Signed in as " + json.data.customer.email;
     } else {
@@ -587,7 +612,13 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
 (function() {
   var activeCurrency = ${JSON.stringify(input.activeChannel.currencyCode)};
   function authHeaders() {
-    var tok = localStorage.getItem("super_customer_token");
+    var tok = null;
+    try {
+      var raw = localStorage.getItem("super_prod_customer_session");
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && parsed.sessionToken) tok = parsed.sessionToken;
+    } catch (_) {}
+    if (!tok) tok = localStorage.getItem("super_customer_token");
     return tok ? { "content-type": "application/json", "authorization": "Bearer " + tok } : { "content-type": "application/json" };
   }
   async function loadLoyalty() {
@@ -725,7 +756,10 @@ export function renderStorefrontAccountPageHtml(input: StorefrontBasePageInput):
       body: JSON.stringify({ reason: "Customer self-service GDPR request" })
     });
     var json = await res.json();
-    if (json.ok) localStorage.removeItem("super_customer_token");
+    if (json.ok) {
+      localStorage.removeItem("super_prod_customer_session");
+      localStorage.removeItem("super_customer_token");
+    }
     document.getElementById("gdpr-output").textContent = JSON.stringify(json, null, 2);
   });
 })();`;

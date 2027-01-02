@@ -731,7 +731,9 @@ export function renderStandalonePdpHtml(input: StandalonePdpRenderInput): string
       var res = await fetch(path, { method: "POST", headers: headers, body: JSON.stringify(payload || {}) });
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok || data.ok === false) {
-        throw new Error(data.error || ("Request failed with HTTP " + res.status));
+        var err = new Error(data.error || ("Request failed with HTTP " + res.status));
+        err.status = res.status;
+        throw err;
       }
       return data.data !== undefined ? data.data : data;
     }
@@ -781,11 +783,29 @@ export function renderStandalonePdpHtml(input: StandalonePdpRenderInput): string
           var session = readJson(SESSION_KEY);
           var savedCart = readJson(CART_KEY) || {};
           var isAuth = Boolean(session && session.sessionToken);
-          var cart = await rpcPost("/rpc/carts.createOrGet", {
-            cartId: savedCart.cartId || undefined,
-            channelSlug: BOOT.channelSlug,
-            currencyCode: BOOT.currencyCode
-          }, { useAuth: isAuth, guestToken: !isAuth ? savedCart.guestToken : null });
+          var cart = null;
+          if (savedCart.cartId) {
+            try {
+              cart = await rpcPost("/rpc/carts.createOrGet", {
+                cartId: savedCart.cartId,
+                channelSlug: BOOT.channelSlug,
+                currencyCode: BOOT.currencyCode
+              }, { useAuth: isAuth, guestToken: !isAuth ? savedCart.guestToken : null });
+            } catch (cartErr) {
+              if (cartErr && (cartErr.status === 404 || cartErr.status === 401)) {
+                writeJson(CART_KEY, null);
+                savedCart = {};
+              } else {
+                throw cartErr;
+              }
+            }
+          }
+          if (!cart) {
+            cart = await rpcPost("/rpc/carts.createOrGet", {
+              channelSlug: BOOT.channelSlug,
+              currencyCode: BOOT.currencyCode
+            }, { useAuth: isAuth });
+          }
           var guestToken = cart.guestToken || savedCart.guestToken || null;
           writeJson(CART_KEY, { cartId: cart.cartId, guestToken: guestToken });
           var existingLine = (cart.lines || []).find(function (l) { return l.variantId === opt.value; });
