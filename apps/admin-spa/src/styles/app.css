@@ -229,6 +229,22 @@ body {
   color: var(--text-primary);
 }
 
+.nav-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.nav-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.nav-parent-btn.active .nav-icon,
+.nav-link[aria-current="page"] .nav-icon {
+  color: var(--text-primary);
+}
+
 .nav-tree-group {
   display: flex;
   flex-direction: column;
@@ -503,11 +519,18 @@ textarea:focus-visible {
   gap: 0.85rem;
 }
 
+.list-card-body h2 {
+  margin: 0 0 0.35rem;
+  font-size: 0.96rem;
+  font-weight: 600;
+}
+
 .card {
   background: var(--surface-card);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   padding: 1.05rem 1.2rem;
+  transition: border-color 0.14s ease;
 }
 
 .card-title-row {
@@ -1213,10 +1236,20 @@ dialog.oms-dialog::backdrop {
   font-size: 0.83rem;
 }
 
+.list-card-search:focus {
+  outline: none;
+  border-color: var(--accent-chart);
+  background: var(--surface-card);
+}
+
 .list-card .table-wrapper {
   border: 0;
   border-radius: 0;
   margin-top: 0 !important;
+}
+
+.list-card .table-wrapper + .table-wrapper {
+  border-top: 1px solid var(--border-subtle);
 }
 
 .list-card-body .table-wrapper {

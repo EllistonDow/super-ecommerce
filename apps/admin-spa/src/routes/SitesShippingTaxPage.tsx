@@ -251,6 +251,7 @@ export function SitesShippingTaxPage({
         </div>
       ) : null}
 
+      <section className="list-card" aria-label="Global sites and policy workspace">
       <div className="tab-bar" role="tablist" aria-label="Global sites and policy sections">
         <button
           type="button"
@@ -509,7 +510,7 @@ export function SitesShippingTaxPage({
       ) : null}
 
       {activeTab === "email" ? (
-      <section className="card" style={{ marginTop: "1.25rem" }}>
+      <section className="list-card-body">
         <h2>Transactional Email Channel Test &amp; Delivery Audit</h2>
         <div className="form-grid" style={{ marginTop: "0.75rem" }}>
           <div className="field">
@@ -602,6 +603,7 @@ export function SitesShippingTaxPage({
         </div>
       </section>
       ) : null}
+      </section>
 
       <LightDismissDialog
         open={Boolean(siteDialogSlug)}

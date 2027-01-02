@@ -244,6 +244,7 @@ export function DiscountsPage({
         </div>
       ) : null}
 
+      <section className="list-card" aria-label="Discounts, promotions, and gift cards workspace">
       <div className="tab-bar" role="tablist" aria-label="Discounts and gift card sections">
         <button
           type="button"
@@ -479,6 +480,7 @@ export function DiscountsPage({
         </table>
       </div>
       ) : null}
+      </section>
 
       <LightDismissDialog
         open={voucherDialogOpen}

@@ -108,6 +108,7 @@ export function GrowthEngagementPage({ rpc }: { readonly rpc: AdminRpcClient }) 
         </div>
       </header>
 
+      <section className="list-card" aria-label="Reviews, loyalty, and wishlist workspace">
       <div className="tab-bar" role="tablist" aria-label="Growth and Engagement sections">
         <button
           type="button"
@@ -139,8 +140,8 @@ export function GrowthEngagementPage({ rpc }: { readonly rpc: AdminRpcClient }) 
       </div>
 
       {activeTab === "reviews" ? (
-        <section style={{ marginTop: "1.25rem" }}>
-          <div className="btn-row" style={{ marginBottom: "0.9rem" }}>
+        <section>
+          <div className="list-card-toolbar">
             <label htmlFor="reviews-status-filter" className="visually-hidden">
               Filter review status
             </label>
@@ -151,12 +152,13 @@ export function GrowthEngagementPage({ rpc }: { readonly rpc: AdminRpcClient }) 
                 setStatusFilter(e.target.value as "" | "PENDING" | "PUBLISHED" | "REJECTED")
               }
               style={{
-                minBlockSize: "36px",
-                padding: "0.35rem 0.65rem",
-                borderRadius: "0.45rem",
+                minBlockSize: "34px",
+                padding: "0.3rem 0.65rem",
+                borderRadius: "7px",
                 border: "1px solid var(--border-subtle)",
-                background: "var(--surface-card)",
+                background: "var(--bg-canvas)",
                 color: "var(--text-primary)",
+                fontSize: "0.82rem",
               }}
             >
               <option value="">All Statuses</option>
@@ -164,6 +166,9 @@ export function GrowthEngagementPage({ rpc }: { readonly rpc: AdminRpcClient }) 
               <option value="PUBLISHED">Published</option>
               <option value="REJECTED">Rejected</option>
             </select>
+            <span className="kpi-meta" style={{ margin: 0 }}>
+              {(reviewsQuery.data ?? []).length} review(s)
+            </span>
           </div>
           <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby={reviewsCaptionId}>
             <table className="data-table">
@@ -188,20 +193,24 @@ export function GrowthEngagementPage({ rpc }: { readonly rpc: AdminRpcClient }) 
                 ) : (
                   (reviewsQuery.data ?? []).map((rev) => (
                     <tr key={rev.reviewId}>
-                      <th scope="row">
+                      <th scope="row" style={{ whiteSpace: "normal", maxInlineSize: "280px" }}>
                         <div style={{ fontWeight: 600 }}>{rev.title}</div>
-                        <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                        <div style={{ fontSize: "0.76rem", color: "var(--text-muted)", overflowWrap: "anywhere" }}>
                           {rev.authorName}
                           {rev.isVerifiedPurchase ? " · Verified Buyer" : ""} — {rev.body}
                         </div>
                       </th>
-                      <td className="mono">{rev.productId}</td>
-                      <td className="mono">{"★".repeat(Math.max(1, Math.min(5, rev.rating)))} ({rev.rating}/5)</td>
+                      <td className="mono" style={{ fontSize: "0.74rem", maxInlineSize: "175px", overflow: "hidden", textOverflow: "ellipsis" }} title={rev.productId}>
+                        {rev.productId}
+                      </td>
+                      <td className="mono" style={{ fontSize: "0.78rem" }}>{"★".repeat(Math.max(1, Math.min(5, rev.rating)))} ({rev.rating}/5)</td>
                       <td>
-                        <span className="pill">{rev.status}</span>
+                        <span className={`badge ${rev.status === "PUBLISHED" ? "badge-ok" : rev.status === "REJECTED" ? "badge-danger" : "badge-warn"}`}>
+                          {rev.status}
+                        </span>
                       </td>
                       <td>
-                        <div className="btn-row">
+                        <div className="btn-row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
                           {rev.status !== "PUBLISHED" ? (
                             <button
                               type="button"
@@ -357,6 +366,7 @@ export function GrowthEngagementPage({ rpc }: { readonly rpc: AdminRpcClient }) 
           </div>
         </section>
       ) : null}
+      </section>
 
       <ConfirmDialog
         open={Boolean(pendingRejectId)}

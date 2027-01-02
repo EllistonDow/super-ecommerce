@@ -245,6 +245,7 @@ export function CustomersRbacPage({
         </div>
       ) : null}
 
+      <section className="list-card" aria-label="Customers, subscriptions, and RBAC workspace">
       <div className="tab-bar" role="tablist" aria-label="Customers and RBAC sections">
         <button
           type="button"
@@ -578,11 +579,11 @@ export function CustomersRbacPage({
                 const decision = String(log.details?.["decision"] ?? "RECORDED");
                 return (
                   <tr key={log.id}>
-                    <th scope="row" className="mono">
+                    <th scope="row" className="mono" style={{ fontSize: "0.75rem", maxInlineSize: "190px", overflow: "hidden", textOverflow: "ellipsis" }} title={log.id}>
                       {log.id}
                     </th>
-                    <td>{log.actorEmail}</td>
-                    <td className="mono">{log.action}</td>
+                    <td style={{ maxInlineSize: "170px", overflow: "hidden", textOverflow: "ellipsis" }} title={log.actorEmail}>{log.actorEmail}</td>
+                    <td className="mono" style={{ fontSize: "0.75rem", whiteSpace: "normal", maxInlineSize: "230px", overflowWrap: "anywhere" }}>{log.action}</td>
                     <td>
                       <span
                         className={`badge ${
@@ -596,7 +597,9 @@ export function CustomersRbacPage({
                         {decision}
                       </span>
                     </td>
-                    <td className="mono">{log.createdAt}</td>
+                    <td className="mono" style={{ fontSize: "0.75rem" }} title={log.createdAt}>
+                      {log.createdAt.replace(/\.\d+/, "").slice(0, 19)}
+                    </td>
                   </tr>
                 );
               })
@@ -606,6 +609,7 @@ export function CustomersRbacPage({
       </div>
       </>
       ) : null}
+      </section>
 
       <LightDismissDialog
         open={gdprExportBundle !== null}

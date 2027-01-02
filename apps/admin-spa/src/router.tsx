@@ -214,6 +214,70 @@ function parseTabParam<T extends string>(
   return fallback;
 }
 
+function NavGroupIcon({ id }: { readonly id: string }) {
+  const common = {
+    className: "nav-icon",
+    width: 15,
+    height: 15,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.45,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true as const,
+  };
+  switch (id) {
+    case "home":
+      return (
+        <svg {...common}>
+          <path d="M2.5 7.2L8 2.5l5.5 4.7V13a1 1 0 0 1-1 1h-3v-3.5h-3V14h-3a1 1 0 0 1-1-1V7.2Z" />
+        </svg>
+      );
+    case "catalog":
+      return (
+        <svg {...common}>
+          <path d="M2.5 4.5 8 2l5.5 2.5v7L8 14l-5.5-2.5v-7Z" />
+          <path d="M2.5 4.5 8 7l5.5-2.5M8 7v7" />
+        </svg>
+      );
+    case "orders":
+      return (
+        <svg {...common}>
+          <rect x="3" y="2.2" width="10" height="11.6" rx="1.6" />
+          <path d="M5.5 6h5M5.5 8.8h5M5.5 11.4h3" />
+        </svg>
+      );
+    case "customers":
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="5.5" r="2.5" />
+          <path d="M3 13.5c.6-2.4 2.5-3.8 5-3.8s4.4 1.4 5 3.8" />
+        </svg>
+      );
+    case "discounts":
+      return (
+        <svg {...common}>
+          <path d="M2.2 8.2L7.8 2.6h4.8a1.2 1.2 0 0 1 1.2 1.2v4.8l-5.6 5.6a1.4 1.4 0 0 1-2 0L2.2 10.2a1.4 1.4 0 0 1 0-2Z" />
+          <circle cx="10.8" cy="5.2" r="0.9" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "operations":
+      return (
+        <svg {...common}>
+          <path d="M2.5 8h2.4l1.5-4 2.2 8 1.5-4h3.4" />
+        </svg>
+      );
+    default:
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="2.2" />
+          <path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" />
+        </svg>
+      );
+  }
+}
+
 function ChevronIcon() {
   return (
     <svg
@@ -356,7 +420,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
               </span>
               <div className="brand-copy">
                 <span className="brand-title">Super Ecommerce</span>
-                <span className="brand-subtitle">v0.15.0 Studio</span>
+                <span className="brand-subtitle">v0.16.0 Studio</span>
               </div>
             </div>
             <CommandPalette />
@@ -371,7 +435,10 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                     activeOptions={{ exact: true }}
                     activeProps={{ "aria-current": "page" }}
                   >
-                    <span>Home</span>
+                    <span className="nav-label-wrap">
+                      <NavGroupIcon id="home" />
+                      <span>Home</span>
+                    </span>
                   </Link>
                 </li>
               </ul>
@@ -389,7 +456,10 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                       aria-controls={listId}
                       onClick={() => toggleGroup(group.id)}
                     >
-                      <span>{group.label}</span>
+                      <span className="nav-label-wrap">
+                        <NavGroupIcon id={group.id} />
+                        <span>{group.label}</span>
+                      </span>
                       <ChevronIcon />
                     </button>
                     {isExpanded ? (
@@ -423,7 +493,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   </span>
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
                     <div style={{ fontWeight: 600 }}>Admin Studio</div>
-                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.15.0</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.16.0</div>
                   </div>
                 </div>
                 <button
