@@ -616,6 +616,30 @@ export interface SubscriptionDto {
   readonly maxDunningAttempts: number;
 }
 
+export interface InvoiceDto {
+  readonly invoiceId: string;
+  readonly invoiceNumber: string;
+  readonly docType: "INVOICE" | "CREDIT_NOTE";
+  readonly status: "ISSUED" | "SENT" | "VOIDED";
+  readonly orderId: string;
+  readonly parentInvoiceId: string | null;
+  readonly channelSlug: string;
+  readonly customerId: string | null;
+  readonly recipientEmail: string | null;
+  readonly currencyCode: string;
+  readonly subtotalNetAmount: string;
+  readonly discountTotalAmount: string;
+  readonly taxTotalAmount: string;
+  readonly shippingGrossAmount: string;
+  readonly totalGrossAmount: string;
+  readonly note: string | null;
+  readonly issuedBy: string;
+  readonly issuedAt: string;
+  readonly dueAt: string | null;
+  readonly voidedAt: string | null;
+  readonly voidReason: string | null;
+}
+
 export function createAdminRpcClient(options?: {
   readonly baseUrl?: string;
   readonly fetchImpl?: FetchLike;
@@ -1197,6 +1221,26 @@ export function createAdminRpcClient(options?: {
           cancelledAfterDunningCount: number;
           orderIds: readonly string[];
         }>("subscriptions.runRenewalsNow", { limit }),
+    },
+    invoices: {
+      list: (params?: { orderId?: string; docType?: "INVOICE" | "CREDIT_NOTE"; q?: string; limit?: number }) =>
+        callRpc<readonly InvoiceDto[]>("invoices.list", params ?? {}),
+      get: (invoiceId: string) => callRpc<InvoiceDto>("invoices.get", { invoiceId }),
+      issue: (params: {
+        orderId: string;
+        recipientEmail?: string;
+        dueAtIso?: string;
+        note?: string;
+        buyerTaxId?: string;
+      }) => callRpc<InvoiceDto>("invoices.issue", params),
+      issueCreditNote: (params: {
+        orderId: string;
+        parentInvoiceId?: string;
+        amountGrossMinor?: string;
+        reason: string;
+      }) => callRpc<InvoiceDto>("invoices.issueCreditNote", params),
+      void: (params: { invoiceId: string; reason: string }) =>
+        callRpc<InvoiceDto>("invoices.void", params),
     },
     reviews: {
       listAll: (status?: "PENDING" | "PUBLISHED" | "REJECTED", limit = 100) =>

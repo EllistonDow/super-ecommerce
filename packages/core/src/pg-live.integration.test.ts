@@ -29,7 +29,9 @@ import {
   PgDoubleEntryLedgerService,
   PgFxRateService,
   PgGiftCardService,
+  PgInvoicesService,
   PgLoyaltyProgramService,
+  renderInvoicePrintHtml,
   PgMsiInventoryService,
   PgOrdersRepository,
   PgReservationTtlReaperService,
@@ -62,6 +64,8 @@ async function resetTransactionalTables(pool: PgPool): Promise<void> {
       order_returns,
       order_fulfillment_lines,
       order_fulfillments,
+      order_invoices,
+      invoice_sequences,
       orders,
       transactional_outbox_events,
       inbound_webhook_events,
@@ -1041,6 +1045,52 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     const bi = await growth.getB2cBusinessMetrics({ channelSlug: "us-retail" });
     assert.equal(bi.orderCount, 2);
     assert.equal(bi.gmvGrossMinor, 69_000n);
+
+    const invoicesSvc = new PgInvoicesService({ pool, outbox, defaultSellerName: "Kronos Flagship" });
+    const invOrdRes = await pool.query<{ id: string }>(
+      `SELECT id FROM orders WHERE customer_id = $1 ORDER BY created_at ASC LIMIT 1`,
+      [reg.customer.customerId]
+    );
+    const issuedInv = await invoicesSvc.issueInvoice({
+      orderId: invOrdRes.rows[0]!.id,
+      issuedBy: "pg-live@local.test",
+      note: "Net 30 corporate terms",
+    });
+    assert.match(issuedInv.invoiceNumber, /^INV-US-RETAIL-\d{4}-\d{6}$/);
+    assert.equal(issuedInv.status, "ISSUED");
+    assert.equal(issuedInv.recipientEmail, "pg-live-b2c@example.test");
+    const printHtml = renderInvoicePrintHtml(issuedInv);
+    assert.match(printHtml, /Tax Invoice/);
+    assert.match(printHtml, new RegExp(issuedInv.invoiceNumber));
+    assert.equal(printHtml.includes("—"), false);
+    assert.equal(printHtml.includes("–"), false);
+
+    await assert.rejects(
+      () =>
+        invoicesSvc.issueCreditNote({
+          orderId: issuedInv.orderId,
+          parentInvoiceId: issuedInv.invoiceId,
+          amountGrossMinor: issuedInv.totalGrossAmount + 1n,
+          reason: "Over-credit attempt",
+          issuedBy: "pg-live@local.test",
+        }),
+      /exceed/
+    );
+    const issuedCn = await invoicesSvc.issueCreditNote({
+      orderId: issuedInv.orderId,
+      parentInvoiceId: issuedInv.invoiceId,
+      amountGrossMinor: 1_000n,
+      reason: "Partial goodwill refund",
+      issuedBy: "pg-live@local.test",
+    });
+    assert.match(issuedCn.invoiceNumber, /^CN-US-RETAIL-\d{4}-\d{6}$/);
+    assert.equal(issuedCn.parentInvoiceId, issuedInv.invoiceId);
+    const voidedInv = await invoicesSvc.voidInvoice({
+      invoiceId: issuedInv.invoiceId,
+      reason: "Duplicate draft",
+      voidedBy: "pg-live@local.test",
+    });
+    assert.equal(voidedInv.status, "VOIDED");
 
     const gdprExport = await growth.exportCustomerData(reg.customer.customerId);
     assert.equal(gdprExport.customer.customerId, reg.customer.customerId);

@@ -116,6 +116,7 @@ const CUSTOMER_RPC = new Set([
   "subscriptions.create", "subscriptions.listMine", "subscriptions.pause",
   "subscriptions.resume", "subscriptions.skipNext", "subscriptions.cancel",
   "subscriptions.listCycles",
+  "invoices.listMine",
   "carts.createOrGet", "carts.get", "carts.upsertLine", "carts.setShipping", "carts.applyVoucher", "carts.mergeGuestCart",
   "checkout.complete", "payments.createIntent",
 ]);
@@ -128,6 +129,11 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["orders.edit", "saga:execute_checkout"],
   ["orders.fulfill", "msi:route_and_sync"],
   ["orders.cancel", "saga:execute_checkout"],
+  ["invoices.list", "cockpit:read"],
+  ["invoices.get", "cockpit:read"],
+  ["invoices.issue", "finance:audit_webhooks"],
+  ["invoices.issueCreditNote", "finance:audit_webhooks"],
+  ["invoices.void", "configurator:deploy_dag"],
   ["rma.processReturn", "saga:execute_checkout"],
   ["rma.listRequests", "cockpit:read"],
   ["rma.decideRequest", "saga:execute_checkout"],
@@ -733,6 +739,29 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
       const admin = await requireAdmin(request, "cockpit:read");
       return admin instanceof Response ? admin : await core.fetch(request);
     }
+    if (request.method === "GET" && /^\/api\/admin\/invoices\/[^/]+\/print$/.test(pathname)) {
+      const admin = await requireAdmin(request, "cockpit:read");
+      return admin instanceof Response ? admin : noStore(await core.fetch(request));
+    }
+    const custInvPrintMatch = pathname.match(/^\/api\/customer\/invoices\/([^/]+)\/print$/);
+    if (request.method === "GET" && custInvPrintMatch) {
+      const session = core.customerCartService.verifyCustomerSessionToken(bearer(request));
+      if (!session.valid || !session.claims?.sub) {
+        return deny(401, "Customer session required");
+      }
+      await core.ready();
+      const active = await core.customerCartService.isCustomerSessionActive(
+        session.claims.sub,
+        session.claims.ver
+      );
+      if (!active) return deny(401, "Customer session required");
+      const invoiceId = decodeURIComponent(custInvPrintMatch[1]!);
+      const inv = await core.invoicesService.getInvoice(invoiceId);
+      if (!inv || inv.customerId !== session.claims.sub) {
+        return deny(404, "Invoice not found");
+      }
+      return noStore(await core.fetch(request));
+    }
     if (request.method === "GET" && (["/health", "/healthz", "/openapi.json"].includes(pathname) || pathname.startsWith("/admin-spa/assets/"))) {
       return core.fetch(request);
     }
@@ -794,6 +823,16 @@ export function createProductionHttpAccess(core: Gateway, access: ProductionAcce
             return deny(400, "Order edits cannot reuse a checkout payment intent");
           }
           input.editedBy = admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        if (procedure === "invoices.issue" || procedure === "invoices.issueCreditNote") {
+          const body = (await readJsonObject(request)) ?? {};
+          body.issuedBy = admin.email || admin.userId;
+          return noStore(await core.fetch(withJsonBody(request, body)));
+        }
+        if (procedure === "invoices.void") {
+          const body = (await readJsonObject(request)) ?? {};
+          body.voidedBy = admin.email || admin.userId;
           return noStore(await core.fetch(withJsonBody(request, body)));
         }
         if (procedure === "orders.fulfill") {

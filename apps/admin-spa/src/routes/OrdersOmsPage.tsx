@@ -16,7 +16,7 @@ import { useToast } from "../components/Toast.tsx";
 
 const columnHelper = createColumnHelper<OrderSummaryDto>();
 
-type OrdersTab = "orders" | "rma" | "edits";
+type OrdersTab = "orders" | "rma" | "edits" | "invoices";
 
 export function OrdersOmsPage({
   rpc,
@@ -30,9 +30,12 @@ export function OrdersOmsPage({
   const ordersCaptionId = useId();
   const editsCaptionId = useId();
   const rmaQueueCaptionId = useId();
+  const invoicesCaptionId = useId();
   const [activeTab, setActiveTab] = useState<OrdersTab>(initialTab);
   const [confirmRejectRmaId, setConfirmRejectRmaId] = useState<string | null>(null);
   const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
+  const [confirmVoidInvoiceId, setConfirmVoidInvoiceId] = useState<string | null>(null);
+  const [invoiceSearch, setInvoiceSearch] = useState("");
   const [searchText, setSearchText] = useState("");
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -89,6 +92,66 @@ export function OrdersOmsPage({
   const rmaRequestsQuery = useQuery({
     queryKey: ["rma", "requests"],
     queryFn: () => rpc.rma.listRequests(),
+  });
+
+  const invoicesQuery = useQuery({
+    queryKey: ["invoices", "list", invoiceSearch],
+    queryFn: () => rpc.invoices.list({ q: invoiceSearch.trim() || undefined, limit: 100 }),
+  });
+
+  const selectedOrderInvoicesQuery = useQuery({
+    queryKey: ["invoices", "order", editingOrderId],
+    queryFn: () => rpc.invoices.list({ orderId: editingOrderId!, limit: 25 }),
+    enabled: Boolean(editingOrderId),
+  });
+
+  const issueInvoiceMutation = useMutation({
+    mutationFn: (orderId: string) => rpc.invoices.issue({ orderId }),
+    onSuccess: (inv) => {
+      const msg = `Issued invoice ${inv.invoiceNumber} for ${inv.orderId}`;
+      setMutationBanner(msg);
+      toast.success(msg);
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["outbox"] });
+    },
+    onError: (err) => {
+      const msg = `Invoice issue failed: ${err instanceof Error ? err.message : String(err)}`;
+      setMutationBanner(msg);
+      toast.error(msg);
+    },
+  });
+
+  const issueCreditNoteMutation = useMutation({
+    mutationFn: (params: { orderId: string; parentInvoiceId?: string; reason: string }) =>
+      rpc.invoices.issueCreditNote(params),
+    onSuccess: (cn) => {
+      const msg = `Issued credit note ${cn.invoiceNumber} (${formatMinorUnits(cn.totalGrossAmount, cn.currencyCode)})`;
+      setMutationBanner(msg);
+      toast.success(msg);
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["outbox"] });
+    },
+    onError: (err) => {
+      const msg = `Credit note failed: ${err instanceof Error ? err.message : String(err)}`;
+      setMutationBanner(msg);
+      toast.error(msg);
+    },
+  });
+
+  const voidInvoiceMutation = useMutation({
+    mutationFn: (params: { invoiceId: string; reason: string }) => rpc.invoices.void(params),
+    onSuccess: (inv) => {
+      const msg = `Voided invoice ${inv.invoiceNumber}`;
+      setMutationBanner(msg);
+      toast.success(msg);
+      void queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      void queryClient.invalidateQueries({ queryKey: ["outbox"] });
+    },
+    onError: (err) => {
+      const msg = `Void invoice failed: ${err instanceof Error ? err.message : String(err)}`;
+      setMutationBanner(msg);
+      toast.error(msg);
+    },
   });
 
   const decideRmaMutation = useMutation({
@@ -429,7 +492,32 @@ export function OrdersOmsPage({
           >
             Edit Audit Trail ({(editsQuery.data ?? []).length})
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "invoices"}
+            className={activeTab === "invoices" ? "tab-pill active" : "tab-pill"}
+            onClick={() => setActiveTab("invoices")}
+          >
+            Invoices ({(invoicesQuery.data ?? []).length})
+          </button>
         </div>
+
+        {activeTab === "invoices" ? (
+          <div className="list-card-toolbar">
+            <input
+              type="search"
+              className="list-card-search"
+              placeholder="Filter invoice #, order ID, or email..."
+              aria-label="Filter invoices by number, order ID, or email"
+              value={invoiceSearch}
+              onChange={(e) => setInvoiceSearch(e.target.value)}
+            />
+            <span className="kpi-meta" style={{ margin: 0 }}>
+              {(invoicesQuery.data ?? []).length} document(s)
+            </span>
+          </div>
+        ) : null}
 
         {activeTab === "orders" ? (
           <div className="list-card-toolbar">
@@ -738,6 +826,115 @@ export function OrdersOmsPage({
         </table>
       </div>
       ) : null}
+
+      {activeTab === "invoices" ? (
+      <div
+        className="table-wrapper"
+        tabIndex={0}
+        role="region"
+        aria-labelledby={invoicesCaptionId}
+      >
+        <table
+          className="data-table"
+          style={
+            {
+              "--col-2": '"Order / Type"',
+              "--col-3": '"Status"',
+              "--col-4": '"Total"',
+              "--col-5": '"Actions"',
+            } as CSSProperties
+          }
+        >
+          <caption id={invoicesCaptionId}>Invoices &amp; Credit Notes Registry</caption>
+          <thead>
+            <tr>
+              <th scope="col">Invoice #</th>
+              <th scope="col">Order / Type</th>
+              <th scope="col">Status</th>
+              <th scope="col">Total</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(invoicesQuery.data ?? []).length === 0 ? (
+              <tr>
+                <th scope="row" className="mono">
+                  NO_INVOICES
+                </th>
+                <td colSpan={4}>No invoices issued yet. Open any order to generate an invoice.</td>
+              </tr>
+            ) : (
+              (invoicesQuery.data ?? []).map((inv) => (
+                <tr key={inv.invoiceId}>
+                  <th scope="row">
+                    <div className="mono">{inv.invoiceNumber}</div>
+                    <div className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                      {inv.issuedAt.slice(0, 10)}
+                    </div>
+                  </th>
+                  <td>
+                    <div className="mono" style={{ fontSize: "0.78rem" }}>{inv.orderId}</div>
+                    <span className={`badge ${inv.docType === "CREDIT_NOTE" ? "badge-warn" : ""}`}>
+                      {inv.docType}
+                    </span>
+                  </td>
+                  <td>
+                    <span className={`badge ${inv.status === "VOIDED" ? "badge-danger" : "badge-ok"}`}>
+                      {inv.status}
+                    </span>
+                  </td>
+                  <td className="mono">
+                    {inv.docType === "CREDIT_NOTE" ? "-" : ""}
+                    {formatMinorUnits(inv.totalGrossAmount, inv.currencyCode)}
+                  </td>
+                  <td>
+                    <div className="btn-row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                      <a
+                        href={`/api/admin/invoices/${encodeURIComponent(inv.invoiceId)}/print`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.76rem" }}
+                      >
+                        Print / PDF
+                      </a>
+                      {inv.docType === "INVOICE" && inv.status !== "VOIDED" ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ paddingInline: "0.55rem", fontSize: "0.76rem" }}
+                            disabled={issueCreditNoteMutation.isPending}
+                            onClick={() =>
+                              issueCreditNoteMutation.mutate({
+                                orderId: inv.orderId,
+                                parentInvoiceId: inv.invoiceId,
+                                reason: "Admin credit note",
+                              })
+                            }
+                          >
+                            Credit Note
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            style={{ paddingInline: "0.55rem", fontSize: "0.76rem" }}
+                            disabled={voidInvoiceMutation.isPending}
+                            onClick={() => setConfirmVoidInvoiceId(inv.invoiceId)}
+                          >
+                            Void
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+      ) : null}
       </section>
 
       <LightDismissDialog
@@ -950,6 +1147,67 @@ export function OrdersOmsPage({
                   ) : null}
                 </div>
 
+                <div className="detail-subcard">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
+                    <h3 style={{ margin: 0 }}>Invoices</h3>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ minBlockSize: "28px", padding: "0.2rem 0.6rem", fontSize: "0.76rem" }}
+                      disabled={issueInvoiceMutation.isPending}
+                      onClick={() => issueInvoiceMutation.mutate(selectedOrderQuery.data!.orderId)}
+                    >
+                      {issueInvoiceMutation.isPending ? "Issuing..." : "Generate Invoice"}
+                    </button>
+                  </div>
+                  {(selectedOrderInvoicesQuery.data ?? []).length === 0 ? (
+                    <div className="kpi-meta">No invoices generated for this order yet.</div>
+                  ) : (
+                    <ul className="saleor-list">
+                      {(selectedOrderInvoicesQuery.data ?? []).map((inv) => (
+                        <li className="saleor-list-item" key={inv.invoiceId} style={{ flexWrap: "wrap", gap: "0.35rem" }}>
+                          <div>
+                            <div className="mono" style={{ fontSize: "0.76rem", fontWeight: 600 }}>
+                              {inv.invoiceNumber}
+                            </div>
+                            <span className={`badge ${inv.status === "VOIDED" ? "badge-danger" : inv.docType === "CREDIT_NOTE" ? "badge-warn" : "badge-ok"}`}>
+                              {inv.docType === "CREDIT_NOTE" ? "CN" : inv.status}
+                            </span>
+                          </div>
+                          <div className="btn-row" style={{ gap: "0.3rem" }}>
+                            <a
+                              href={`/api/admin/invoices/${encodeURIComponent(inv.invoiceId)}/print`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="btn"
+                              style={{ minBlockSize: "26px", padding: "0.15rem 0.5rem", fontSize: "0.72rem" }}
+                            >
+                              Print / PDF
+                            </a>
+                            {inv.docType === "INVOICE" && inv.status !== "VOIDED" ? (
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ minBlockSize: "26px", padding: "0.15rem 0.5rem", fontSize: "0.72rem" }}
+                                disabled={issueCreditNoteMutation.isPending}
+                                onClick={() =>
+                                  issueCreditNoteMutation.mutate({
+                                    orderId: inv.orderId,
+                                    parentInvoiceId: inv.invoiceId,
+                                    reason: "Order detail credit note",
+                                  })
+                                }
+                              >
+                                Credit Note
+                              </button>
+                            ) : null}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
                 {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ||
                 selectedOrderQuery.data.fulfillmentStatus === "PARTIALLY_FULFILLED" ? (
                   <div className="detail-subcard">
@@ -1046,6 +1304,24 @@ export function OrdersOmsPage({
             cancelMutation.mutate(confirmCancelOrderId);
             toast.info(`Submitting cancellation for ${confirmCancelOrderId}...`);
             setConfirmCancelOrderId(null);
+          }
+        }}
+      />
+      <ConfirmDialog
+        open={Boolean(confirmVoidInvoiceId)}
+        title="Void this invoice?"
+        description="Voiding preserves the sequential invoice number and audit trail while marking the document VOIDED."
+        confirmLabel="Void Invoice"
+        destructive
+        pending={voidInvoiceMutation.isPending}
+        onCancel={() => setConfirmVoidInvoiceId(null)}
+        onConfirm={() => {
+          if (confirmVoidInvoiceId) {
+            voidInvoiceMutation.mutate({
+              invoiceId: confirmVoidInvoiceId,
+              reason: "Voided by administrator",
+            });
+            setConfirmVoidInvoiceId(null);
           }
         }}
       />

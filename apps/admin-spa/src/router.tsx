@@ -66,6 +66,7 @@ type NavTabValue =
   | "orders"
   | "rma"
   | "edits"
+  | "invoices"
   | "customers"
   | "subscriptions"
   | "rbac"
@@ -112,6 +113,7 @@ const NAV_TREE: readonly NavParentGroup[] = [
       { to: "/orders", label: "Orders" },
       { to: "/orders", tab: "rma", label: "RMA & Cancels" },
       { to: "/orders", tab: "edits", label: "Order Edits" },
+      { to: "/orders", tab: "invoices", label: "Invoices" },
       { to: "/carts-payments", label: "Carts & Payments" },
     ],
   },
@@ -420,7 +422,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
               </span>
               <div className="brand-copy">
                 <span className="brand-title">Super Ecommerce</span>
-                <span className="brand-subtitle">v0.16.0 Studio</span>
+                <span className="brand-subtitle">v0.17.0 Studio</span>
               </div>
             </div>
             <CommandPalette />
@@ -493,7 +495,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   </span>
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
                     <div style={{ fontWeight: 600 }}>Admin Studio</div>
-                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.16.0</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.17.0</div>
                   </div>
                 </div>
                 <button
@@ -568,7 +570,7 @@ const ordersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/orders",
   validateSearch: (search: Record<string, unknown>) => ({
-    tab: parseTabParam(search, ["orders", "rma", "edits"] as const, "orders"),
+    tab: parseTabParam(search, ["orders", "rma", "edits", "invoices"] as const, "orders"),
   }),
   component: function OrdersRouteComponent() {
     const { rpc } = ordersRoute.useRouteContext();

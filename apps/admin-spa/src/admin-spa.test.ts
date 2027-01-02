@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.16.0");
+    assert.equal(health.version, "0.17.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -418,6 +418,16 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(ordersHtml, /Orders Ledger \(1\)/);
       assert.match(ordersHtml, /RMA &amp; Cancel Queue \(0\)/);
       assert.match(ordersHtml, /Edit Audit Trail \(0\)/);
+      assert.match(ordersHtml, /Invoices \(0\)/);
+
+      const ordersInvoicesHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(OrdersOmsPage, { rpc: dummyRpc, initialTab: "invoices" })
+        )
+      );
+      assert.match(ordersInvoicesHtml, /Invoices &amp; Credit Notes Registry/);
 
       const ordersRmaHtml = renderToStaticMarkup(
         createElement(

@@ -69,7 +69,10 @@ import {
   PgDoubleEntryLedgerService,
   PgFxRateService,
   PgGiftCardService,
+  PgInvoicesService,
   PgLoyaltyProgramService,
+  InvoiceError,
+  renderInvoicePrintHtml,
   PgMsiInventoryService,
   PgNotificationDeliveryService,
   PgOrdersRepository,
@@ -409,6 +412,10 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     ordersRepo,
     ledger: subledger,
     loyaltyService,
+    outbox: outboxService,
+  });
+  const invoicesService = new PgInvoicesService({
+    pool: pgPool,
     outbox: outboxService,
   });
 
@@ -1837,6 +1844,36 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       return adminSseBus.createSseResponse({ signal: req.signal });
     }
 
+    const adminInvPrint = url.pathname.match(/^\/api\/admin\/invoices\/([^/]+)\/print$/);
+    if (req.method === "GET" && adminInvPrint) {
+      await ensureReady();
+      const invoiceId = decodeURIComponent(adminInvPrint[1]!);
+      const inv = await invoicesService.getInvoice(invoiceId);
+      if (!inv) return jsonResponse({ ok: false, error: "Invoice not found" }, 404);
+      return new Response(renderInvoicePrintHtml(inv), {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
+    const custInvPrint = url.pathname.match(/^\/api\/customer\/invoices\/([^/]+)\/print$/);
+    if (req.method === "GET" && custInvPrint) {
+      await ensureReady();
+      const invoiceId = decodeURIComponent(custInvPrint[1]!);
+      const inv = await invoicesService.getInvoice(invoiceId);
+      if (!inv) return jsonResponse({ ok: false, error: "Invoice not found" }, 404);
+      return new Response(renderInvoicePrintHtml(inv), {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
     if (req.method === "GET" && (url.pathname === "/admin-spa" || url.pathname.startsWith("/admin-spa/"))) {
       const spaRes = tryServeAdminSpaStatic(url.pathname);
       if (spaRes) return spaRes;
@@ -1855,7 +1892,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.16.0",
+        version: "0.17.0",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1871,7 +1908,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.16.0",
+          version: "0.17.0",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -4228,6 +4265,97 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           });
           return jsonResponse({ ok: true, data: summary });
         }
+        case "invoices.list": {
+          await ensureReady();
+          const list = await invoicesService.listInvoices({
+            orderId: typeof body["orderId"] === "string" ? body["orderId"] : undefined,
+            docType:
+              body["docType"] === "CREDIT_NOTE"
+                ? "CREDIT_NOTE"
+                : body["docType"] === "INVOICE"
+                  ? "INVOICE"
+                  : undefined,
+            q: typeof body["q"] === "string" ? body["q"] : undefined,
+            limit: typeof body["limit"] === "number" ? body["limit"] : undefined,
+          });
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "invoices.listMine": {
+          await ensureReady();
+          const customerId = String(body["customerId"] ?? "").trim();
+          if (!customerId) return jsonResponse({ ok: false, error: "customerId is required" }, 400);
+          const list = await invoicesService.listInvoices({
+            customerId,
+            limit: typeof body["limit"] === "number" ? body["limit"] : 50,
+          });
+          return jsonResponse({ ok: true, data: list });
+        }
+        case "invoices.get": {
+          await ensureReady();
+          const invoiceId = String(body["invoiceId"] ?? "").trim();
+          if (!invoiceId) return jsonResponse({ ok: false, error: "invoiceId is required" }, 400);
+          const inv = await invoicesService.getInvoice(invoiceId);
+          if (!inv) return jsonResponse({ ok: false, error: "Invoice not found" }, 404);
+          return jsonResponse({ ok: true, data: inv });
+        }
+        case "invoices.issue": {
+          await ensureReady();
+          try {
+            const inv = await invoicesService.issueInvoice({
+              orderId: String(body["orderId"] ?? ""),
+              issuedBy: String(body["issuedBy"] ?? "admin"),
+              recipientEmail: typeof body["recipientEmail"] === "string" ? body["recipientEmail"] : undefined,
+              dueAtIso: typeof body["dueAtIso"] === "string" ? body["dueAtIso"] : undefined,
+              note: typeof body["note"] === "string" ? body["note"] : undefined,
+              buyerTaxId: typeof body["buyerTaxId"] === "string" ? body["buyerTaxId"] : undefined,
+              sellerName: typeof body["sellerName"] === "string" ? body["sellerName"] : undefined,
+              sellerTaxId: typeof body["sellerTaxId"] === "string" ? body["sellerTaxId"] : undefined,
+            });
+            return jsonResponse({ ok: true, data: inv });
+          } catch (err) {
+            if (err instanceof InvoiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "invoices.issueCreditNote": {
+          await ensureReady();
+          try {
+            const inv = await invoicesService.issueCreditNote({
+              orderId: String(body["orderId"] ?? ""),
+              parentInvoiceId: typeof body["parentInvoiceId"] === "string" ? body["parentInvoiceId"] : undefined,
+              amountGrossMinor:
+                body["amountGrossMinor"] !== undefined && body["amountGrossMinor"] !== null && body["amountGrossMinor"] !== ""
+                  ? toBigIntMinor(body["amountGrossMinor"])
+                  : undefined,
+              reason: String(body["reason"] ?? ""),
+              issuedBy: String(body["issuedBy"] ?? "admin"),
+            });
+            return jsonResponse({ ok: true, data: inv });
+          } catch (err) {
+            if (err instanceof InvoiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
+        case "invoices.void": {
+          await ensureReady();
+          try {
+            const inv = await invoicesService.voidInvoice({
+              invoiceId: String(body["invoiceId"] ?? ""),
+              reason: String(body["reason"] ?? ""),
+              voidedBy: String(body["voidedBy"] ?? "admin"),
+            });
+            return jsonResponse({ ok: true, data: inv });
+          } catch (err) {
+            if (err instanceof InvoiceError) {
+              return jsonResponse({ ok: false, error: err.message }, err.status);
+            }
+            return jsonResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+          }
+        }
         case "discounts.toggleVoucher": {
           try {
             const voucher = await rpcClient.discounts.toggleVoucher(String(body["code"] ?? ""));
@@ -4504,6 +4632,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
     loyaltyService,
     giftCardService,
     subscriptionService,
+    invoicesService,
     objectStorage,
     paymentIntentService,
     orderEditWorkflow,
