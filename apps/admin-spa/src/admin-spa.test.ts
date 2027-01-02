@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.9.0");
+    assert.equal(health.version, "0.10.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -721,7 +721,19 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(catalogHtml, /Catalog, Multi-Channel Pricing &amp; Media/);
       assert.match(catalogHtml, /KR-PRO75-BLK/);
       assert.match(catalogHtml, /USD 199\.00/);
-      assert.match(catalogHtml, /Generate SigV4 Presigned URL/);
+      assert.match(catalogHtml, /Products \(1\)/);
+      assert.match(catalogHtml, /Media Library \(0\)/);
+
+      const catalogMediaHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(CatalogMediaPage, { rpc: dummyRpc, initialTab: "media" })
+        )
+      );
+      assert.match(catalogMediaHtml, /Generate SigV4 Presigned URL/);
+      assert.match(catalogMediaHtml, /Drag and drop media upload zone/);
+      assert.match(catalogMediaHtml, /Choose File/);
 
       queryClient.setQueryData(["taxonomy", "tree", "en-US"], [
         {

@@ -61,6 +61,24 @@ async function main() {
   assert.equal(homeRes.status, 200);
   const homeHtml = await homeRes.text();
   assert.match(homeHtml, /catalog-sort-select/, "Storefront should include sort selector");
+  assert.match(homeHtml, /catalog-max-price/, "Storefront should include max price filter");
+  assert.match(homeHtml, /catalog-page-size/, "Storefront should include page size selector");
+  assert.match(homeHtml, /catalog-pagination/, "Storefront should include pagination controls");
+
+  const multiRes = await fetch(`${baseUrl}/rpc/catalog.multilingualSearch`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      channelSlug: "us-retail",
+      sortBy: "PRICE_ASC",
+      limit: 2,
+      offset: 0,
+    }),
+  });
+  assert.equal(multiRes.status, 200);
+  const multiJson = await multiRes.json();
+  assert.equal(multiJson.ok, true);
+  assert.equal(typeof multiJson.data?.totalCount, "number");
 
   const slugMatch = sitemapXml.match(/<loc>[^<]*\/products\/([^<]+)<\/loc>/);
   if (slugMatch?.[1]) {

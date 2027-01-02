@@ -2,7 +2,7 @@
  * Production Storefront SSR View (`@super-ecommerce/storefront`):
  *
  * Strictly uses live production RPC endpoints:
- * - `POST /rpc/catalog.hybridSearch`
+ * - `POST /rpc/catalog.multilingualSearch`
  * - `POST /rpc/carts.createOrGet`
  * - `POST /rpc/carts.upsertLine`
  * - `POST /rpc/carts.applyVoucher`
@@ -866,9 +866,27 @@ export function renderProductionStorefrontHtml(
         <span>In stock only</span>
       </label>
       <div>
+        <label className="field-label" for="catalog-max-price">Max Price</label>
+        <input id="catalog-max-price"
+               class="field-input"
+               type="text"
+               inputmode="decimal"
+               placeholder="Any"
+               style="width: 112px;" />
+      </div>
+      <div>
+        <label class="field-label" for="catalog-page-size">Per Page</label>
+        <select id="catalog-page-size" class="field-select" style="min-width: 84px;">
+          <option value="12">12</option>
+          <option value="24" selected>24</option>
+          <option value="48">48</option>
+        </select>
+      </div>
+      <div>
         <label class="field-label" for="catalog-sort-select">Sort</label>
         <select id="catalog-sort-select" class="field-select" style="min-width: 148px;">
           <option value="RELEVANCE">Relevance</option>
+          <option value="NEWEST">Newest</option>
           <option value="PRICE_ASC">Price: Low to High</option>
           <option value="PRICE_DESC">Price: High to Low</option>
         </select>
@@ -884,6 +902,11 @@ export function renderProductionStorefrontHtml(
       <section aria-label="Product Catalog">
         <div id="catalog-products-grid" class="catalog-grid">
           ${productCardsHtml}
+        </div>
+        <div id="catalog-pagination" class="row-between" style="margin-top: 18px; padding: 12px 16px; border: 1px solid var(--border-hairline); border-radius: var(--radius-card); background: var(--bg-elevated);" hidden>
+          <button type="button" id="catalog-prev-page" class="btn-secondary btn-press" disabled>Previous</button>
+          <span id="catalog-page-label" class="muted-note mono-meta">Page 1</span>
+          <button type="button" id="catalog-next-page" class="btn-secondary btn-press" disabled>Next</button>
         </div>
       </section>
 
@@ -2105,44 +2128,75 @@ export function renderProductionStorefrontHtml(
       }
     });
 
-    // Search form
+    // Search & server-side pagination controls
     var searchForm = document.getElementById("catalog-search-form");
     var searchInput = document.getElementById("catalog-search-input");
     var inStockCheck = document.getElementById("catalog-in-stock-only");
+    var maxPriceInput = document.getElementById("catalog-max-price");
+    var pageSizeSelect = document.getElementById("catalog-page-size");
     var sortSelect = document.getElementById("catalog-sort-select");
     var clearSearchBtn = document.getElementById("catalog-search-clear");
+    var paginationBar = document.getElementById("catalog-pagination");
+    var prevPageBtn = document.getElementById("catalog-prev-page");
+    var nextPageBtn = document.getElementById("catalog-next-page");
+    var pageLabelEl = document.getElementById("catalog-page-label");
+    var currentOffset = 0;
 
-    function sortProjections(list) {
-      var mode = sortSelect ? sortSelect.value : "RELEVANCE";
-      if (mode !== "PRICE_ASC" && mode !== "PRICE_DESC") return list;
-      return list.slice().sort(function (a, b) {
-        var pa = toBigIntSafe(a && a.minEffectivePrice);
-        var pb = toBigIntSafe(b && b.minEffectivePrice);
-        if (pa === pb) return 0;
-        return mode === "PRICE_ASC" ? (pa < pb ? -1 : 1) : (pa > pb ? -1 : 1);
-      });
+    function parseMajorToMinorString(raw, currencyCode) {
+      var trimmed = String(raw || "").trim();
+      if (!trimmed) return undefined;
+      if (!/^\\d+(?:\\.\\d+)?$/.test(trimmed)) return undefined;
+      var code = String(currencyCode || "USD").toUpperCase();
+      var exp = code === "JPY" || code === "KRW" || code === "VND" ? 0 : (code === "KWD" || code === "BHD" || code === "OMR" ? 3 : 2);
+      var parts = trimmed.split(".");
+      var whole = parts[0] || "0";
+      var frac = (parts[1] || "").slice(0, exp);
+      while (frac.length < exp) frac += "0";
+      return BigInt(whole + frac).toString();
     }
 
-    async function runHybridSearch() {
+    function updatePaginationUi(totalCount, limit, offset) {
+      if (!paginationBar || !prevPageBtn || !nextPageBtn || !pageLabelEl) return;
+      var total = Number(totalCount || 0);
+      var pageSize = Math.max(1, Number(limit || 24));
+      var totalPages = Math.max(1, Math.ceil(total / pageSize));
+      var currentPage = Math.floor(Math.max(0, offset) / pageSize) + 1;
+      paginationBar.hidden = total <= pageSize;
+      prevPageBtn.disabled = offset <= 0;
+      nextPageBtn.disabled = offset + pageSize >= total;
+      pageLabelEl.textContent = "Page " + currentPage + " of " + totalPages + " (" + total + " total)";
+    }
+
+    async function runHybridSearch(nextOffset) {
       var q = searchInput ? searchInput.value.trim() : "";
       var inStockOnly = Boolean(inStockCheck && inStockCheck.checked);
+      var maxPriceAmount = maxPriceInput ? parseMajorToMinorString(maxPriceInput.value, CHANNEL.currencyCode) : undefined;
+      var limit = pageSizeSelect ? Math.max(1, Number(pageSizeSelect.value) || 24) : 24;
+      var sortBy = sortSelect ? sortSelect.value : "RELEVANCE";
+      var offset = typeof nextOffset === "number" && nextOffset >= 0 ? nextOffset : 0;
+      currentOffset = offset;
       var statusEl = document.getElementById("catalog-search-status");
       if (statusEl) {
         statusEl.className = "muted-note";
         statusEl.textContent = "Searching catalog...";
       }
       try {
-        var report = await rpcPost("/rpc/catalog.hybridSearch", {
+        var report = await rpcPost("/rpc/catalog.multilingualSearch", {
           channelSlug: CHANNEL.slug,
           queryText: q || undefined,
           inStockOnly: inStockOnly,
-          limit: 24
+          maxPriceAmount: maxPriceAmount,
+          sortBy: sortBy,
+          limit: limit,
+          offset: offset
         });
         var hits = Array.isArray(report && report.hits) ? report.hits : [];
-        renderCatalogCards(sortProjections(hits.map(function (h) { return h.projection; })));
+        var total = Number(report && report.totalCount !== undefined ? report.totalCount : hits.length);
+        renderCatalogCards(hits.map(function (h) { return h.projection; }));
+        updatePaginationUi(total, limit, offset);
         if (statusEl) {
           statusEl.className = "muted-note";
-          statusEl.textContent = "Found " + hits.length + " matching product(s) in " + Math.round(Number(report.latencyUs || 0)) + " us.";
+          statusEl.textContent = "Showing " + hits.length + " of " + total + " matching product(s) in " + Math.round(Number(report.latencyUs || 0)) + " us.";
         }
       } catch (err) {
         if (statusEl) {
@@ -2155,20 +2209,41 @@ export function renderProductionStorefrontHtml(
     if (searchForm) {
       searchForm.addEventListener("submit", function (e) {
         e.preventDefault();
-        runHybridSearch();
+        runHybridSearch(0);
       });
     }
     if (sortSelect) {
       sortSelect.addEventListener("change", function () {
-        runHybridSearch();
+        runHybridSearch(0);
+      });
+    }
+    if (pageSizeSelect) {
+      pageSizeSelect.addEventListener("change", function () {
+        runHybridSearch(0);
+      });
+    }
+    if (prevPageBtn) {
+      prevPageBtn.addEventListener("click", function () {
+        var limit = pageSizeSelect ? Math.max(1, Number(pageSizeSelect.value) || 24) : 24;
+        runHybridSearch(Math.max(0, currentOffset - limit));
+      });
+    }
+    if (nextPageBtn) {
+      nextPageBtn.addEventListener("click", function () {
+        var limit = pageSizeSelect ? Math.max(1, Number(pageSizeSelect.value) || 24) : 24;
+        runHybridSearch(currentOffset + limit);
       });
     }
     if (clearSearchBtn) {
       clearSearchBtn.addEventListener("click", function () {
         if (searchInput) searchInput.value = "";
         if (inStockCheck) inStockCheck.checked = false;
+        if (maxPriceInput) maxPriceInput.value = "";
+        if (pageSizeSelect) pageSizeSelect.value = "24";
         if (sortSelect) sortSelect.value = "RELEVANCE";
+        currentOffset = 0;
         renderCatalogCards(INITIAL_PROJECTIONS);
+        if (paginationBar) paginationBar.hidden = true;
         var statusEl = document.getElementById("catalog-search-status");
         if (statusEl) {
           statusEl.className = "muted-note";

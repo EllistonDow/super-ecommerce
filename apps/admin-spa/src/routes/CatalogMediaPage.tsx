@@ -1,19 +1,44 @@
-import { useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useEffect, useId, useState, type CSSProperties, type DragEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient } from "../api/rpc-client.ts";
 import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
 import { formatMinorUnits, parseDecimalToMinorUnits } from "../lib/money.ts";
 
-export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+type CatalogTab = "products" | "media";
+
+export function CatalogMediaPage({
+  rpc,
+  initialTab = "products",
+}: {
+  readonly rpc: AdminRpcClient;
+  readonly initialTab?: CatalogTab;
+}) {
   const queryClient = useQueryClient();
   const productsCaptionId = useId();
   const mediaCaptionId = useId();
+  const fileInputId = useId();
 
+  const [activeTab, setActiveTab] = useState<CatalogTab>(initialTab);
   const [searchText, setSearchText] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [productDialogOpen, setProductDialogOpen] = useState(false);
   const [translationProductId, setTranslationProductId] = useState<string | null>(null);
   const [mediaProductId, setMediaProductId] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  useEffect(() => {
+    if (!selectedFile) {
+      setSelectedPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(selectedFile);
+    setSelectedPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [selectedFile]);
 
   // Product form
   const [slug, setSlug] = useState("kronos-pro-75");
@@ -131,21 +156,37 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
   });
 
   const registerMediaMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!presignPreview) throw new Error("Generate a presigned upload URL first");
-      return rpc.media.registerAsset({
+      let uploadedNote = "";
+      if (selectedFile && presignPreview.providerId !== "local-mock") {
+        const putRes = await fetch(presignPreview.uploadUrl, {
+          method: "PUT",
+          headers: { "content-type": mediaMimeType.trim() || selectedFile.type || "application/octet-stream" },
+          body: selectedFile,
+        });
+        if (!putRes.ok) {
+          throw new Error(`Object storage PUT failed with HTTP ${putRes.status}`);
+        }
+        uploadedNote = " (binary uploaded to object storage)";
+      } else if (selectedFile) {
+        uploadedNote = " (mock presign active; metadata registered locally)";
+      }
+      const asset = await rpc.media.registerAsset({
         storageKey: presignPreview.storageKey,
         publicUrl: presignPreview.publicUrl,
         mimeType: mediaMimeType.trim(),
-        byteSize: "128000",
+        byteSize: String(selectedFile ? selectedFile.size : 128000),
         productId: mediaProductId ?? undefined,
         altText: mediaAltText.trim() || undefined,
-        isPrimary: true,
+        isPrimary: mediaAssets.length === 0,
       });
+      return { asset, uploadedNote };
     },
-    onSuccess: (asset) => {
-      setStatusMessage(`Registered media asset ${asset.assetId} (${asset.storageKey})`);
+    onSuccess: ({ asset, uploadedNote }) => {
+      setStatusMessage(`Registered media asset ${asset.assetId} (${asset.storageKey})${uploadedNote}`);
       setPresignPreview(null);
+      setSelectedFile(null);
       void queryClient.invalidateQueries({ queryKey: ["media"] });
       void queryClient.invalidateQueries({ queryKey: ["catalogAdmin"] });
     },
@@ -153,6 +194,54 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
       setStatusMessage(`Media registration failed: ${err instanceof Error ? err.message : String(err)}`);
     },
   });
+
+  const reorderMediaMutation = useMutation({
+    mutationFn: (params: {
+      orderedAssetIds: readonly string[];
+      primaryAssetId?: string;
+    }) => {
+      if (!mediaProductId) {
+        throw new Error("Select a product first to reorder its gallery");
+      }
+      return rpc.media.reorderAssets({
+        productId: mediaProductId,
+        orderedAssetIds: params.orderedAssetIds,
+        primaryAssetId: params.primaryAssetId,
+      });
+    },
+    onSuccess: () => {
+      setStatusMessage("Updated media gallery order and primary image.");
+      void queryClient.invalidateQueries({ queryKey: ["media"] });
+      void queryClient.invalidateQueries({ queryKey: ["catalogAdmin"] });
+    },
+    onError: (err) => {
+      setStatusMessage(`Reorder failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  function applyDroppedFile(file: File | undefined | null) {
+    if (!file) return;
+    setSelectedFile(file);
+    setMediaFilename(file.name);
+    setMediaMimeType(file.type || "image/webp");
+    setPresignPreview(null);
+    setStatusMessage(`Selected "${file.name}" (${file.size} bytes). Generate a presigned URL to upload.`);
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    applyDroppedFile(e.dataTransfer.files?.[0]);
+  }
+
+  function moveAsset(index: number, delta: -1 | 1) {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= mediaAssets.length) return;
+    const ids = mediaAssets.map((a) => a.assetId);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(nextIdx, 0, moved!);
+    reorderMediaMutation.mutate({ orderedAssetIds: ids });
+  }
 
   function handleProductSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -204,6 +293,29 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         </div>
       ) : null}
 
+      <div className="tab-bar" role="tablist" aria-label="Catalog and media sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "products"}
+          className={activeTab === "products" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("products")}
+        >
+          Products ({products.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "media"}
+          className={activeTab === "media" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("media")}
+        >
+          Media Library ({mediaAssets.length})
+        </button>
+      </div>
+
+      {activeTab === "products" ? (
+      <>
       <div className="card" style={{ marginTop: "1rem" }}>
         <div className="field" style={{ maxInlineSize: "24rem" }}>
           <label htmlFor="cat-search">Filter Products by Name or Slug</label>
@@ -290,7 +402,10 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                       <button
                         type="button"
                         className="btn"
-                        onClick={() => setMediaProductId(p.productId)}
+                        onClick={() => {
+                          setMediaProductId(p.productId);
+                          setActiveTab("media");
+                        }}
                       >
                         Media Gallery
                       </button>
@@ -302,14 +417,81 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      </>
+      ) : null}
 
-      <section className="card" style={{ marginTop: "1.5rem" }}>
-        <h2>Object Storage Media Upload (Zero-Dep AWS SigV4 S3 / Cloudflare R2)</h2>
-        <p style={{ opacity: 0.8 }}>
-          {mediaProductId
-            ? `Attaching uploads to product ${mediaProductId}`
-            : "Select a product above or upload a shared catalog media asset."}
-        </p>
+      {activeTab === "media" ? (
+      <section className="card" style={{ marginTop: "1.25rem" }}>
+        <div className="btn-row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <h2>Object Storage Media Upload (Zero-Dep AWS SigV4 S3 / Cloudflare R2)</h2>
+            <p style={{ opacity: 0.8 }}>
+              {mediaProductId
+                ? `Attaching and ordering gallery assets for product ${mediaProductId}`
+                : "Select a product on the Products tab to scope uploads and enable gallery reordering."}
+            </p>
+          </div>
+          {mediaProductId ? (
+            <button type="button" className="btn" onClick={() => setMediaProductId(null)}>
+              Show All Media
+            </button>
+          ) : null}
+        </div>
+
+        <div
+          role="region"
+          aria-label="Drag and drop media upload zone"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingFile(true);
+          }}
+          onDragLeave={() => setIsDraggingFile(false)}
+          onDrop={handleDrop}
+          style={{
+            marginTop: "0.9rem",
+            padding: "1.25rem",
+            borderRadius: "0.6rem",
+            border: isDraggingFile
+              ? "2px dashed var(--accent, #2563eb)"
+              : "2px dashed var(--border-subtle)",
+            background: isDraggingFile ? "rgba(37, 99, 235, 0.08)" : "transparent",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "1rem",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "0.9rem" }}>
+            {selectedPreviewUrl ? (
+              <img
+                src={selectedPreviewUrl}
+                alt={mediaAltText || "Selected upload preview"}
+                style={{ width: "56px", height: "56px", objectFit: "cover", borderRadius: "0.4rem" }}
+              />
+            ) : null}
+            <div>
+              <strong>
+                {selectedFile
+                  ? `${selectedFile.name} (${selectedFile.size} bytes)`
+                  : "Drop an image file here or browse to upload"}
+              </strong>
+              <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75 }}>
+                Supports WebP, PNG, JPEG, AVIF (max 10 MB)
+              </div>
+            </div>
+          </div>
+          <label htmlFor={fileInputId} className="btn" style={{ cursor: "pointer" }}>
+            Choose File
+            <input
+              id={fileInputId}
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={(e) => applyDroppedFile(e.target.files?.[0])}
+            />
+          </label>
+        </div>
         <div className="form-grid" style={{ marginTop: "0.75rem" }}>
           <div className="field">
             <label htmlFor="m-file">Filename</label>
@@ -377,6 +559,7 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                 <th scope="col">Storage Key</th>
                 <th scope="col">MIME / Size</th>
                 <th scope="col">Primary</th>
+                <th scope="col">Order</th>
               </tr>
             </thead>
             <tbody>
@@ -385,10 +568,10 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                   <th scope="row" className="mono">
                     NO_MEDIA
                   </th>
-                  <td colSpan={3}>No media assets registered yet.</td>
+                  <td colSpan={4}>No media assets registered yet.</td>
                 </tr>
               ) : (
-                mediaAssets.map((a) => (
+                mediaAssets.map((a, idx) => (
                   <tr key={a.assetId}>
                     <th scope="row" className="mono">
                       {a.assetId}
@@ -402,6 +585,47 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                         {a.isPrimary ? "PRIMARY" : `#${a.sortOrder}`}
                       </span>
                     </td>
+                    <td>
+                      {mediaProductId ? (
+                        <div className="btn-row" style={{ gap: "0.3rem" }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={idx === 0 || reorderMediaMutation.isPending}
+                            onClick={() => moveAsset(idx, -1)}
+                          >
+                            Up
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={idx === mediaAssets.length - 1 || reorderMediaMutation.isPending}
+                            onClick={() => moveAsset(idx, 1)}
+                          >
+                            Down
+                          </button>
+                          {!a.isPrimary ? (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={reorderMediaMutation.isPending}
+                              onClick={() =>
+                                reorderMediaMutation.mutate({
+                                  orderedAssetIds: mediaAssets.map((m) => m.assetId),
+                                  primaryAssetId: a.assetId,
+                                })
+                              }
+                            >
+                              Set Primary
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <span className="mono" style={{ fontSize: "0.75rem", opacity: 0.7 }}>
+                          Select product
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))
               )}
@@ -409,6 +633,7 @@ export function CatalogMediaPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </table>
         </div>
       </section>
+      ) : null}
 
       <LightDismissDialog
         open={productDialogOpen}

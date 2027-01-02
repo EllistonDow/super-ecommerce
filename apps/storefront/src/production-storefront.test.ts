@@ -198,7 +198,7 @@ describe("production-storefront", () => {
     });
 
     const requiredEndpoints = [
-      "/rpc/catalog.hybridSearch",
+      "/rpc/catalog.multilingualSearch",
       "/rpc/carts.createOrGet",
       "/rpc/carts.upsertLine",
       "/rpc/carts.applyVoucher",
@@ -220,6 +220,9 @@ describe("production-storefront", () => {
       assert.ok(html.includes(token), `Missing required production RPC/header: ${token}`);
     }
 
+    assert.match(html, /id="catalog-max-price"/);
+    assert.match(html, /id="catalog-page-size"/);
+    assert.match(html, /id="catalog-pagination"/);
     assert.match(html, /id="pdp-detail-modal"/);
     assert.match(html, /id="order-detail-modal"/);
     assert.match(html, /id="customer-address-form"/);
