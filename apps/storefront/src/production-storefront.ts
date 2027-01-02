@@ -672,7 +672,9 @@ function renderProductCardHtml(
     <article class="product-tile" data-product-card data-product-id="${escapeHtml(projection.productId)}" data-product-slug="${escapeHtml(projection.productSlug)}" data-currency="${escapeHtml(projection.currencyCode)}">
       <div class="product-tile-head">
         <div>
-          <h3 class="product-title">${escapeHtml(projection.productName)}</h3>
+          <h3 class="product-title">
+            <a href="/products/${encodeURIComponent(projection.productSlug)}?channel=${encodeURIComponent(projection.channelSlug)}" style="color: inherit; text-decoration: none;">${escapeHtml(projection.productName)}</a>
+          </h3>
           <p class="product-sku" data-variant-sku>SKU: ${escapeHtml(firstVariant.sku)}</p>
         </div>
         <span class="product-price" data-variant-price>${escapeHtml(formattedPrice)}</span>
@@ -863,6 +865,14 @@ export function renderProductionStorefrontHtml(
         <input id="catalog-in-stock-only" type="checkbox" name="inStockOnly" />
         <span>In stock only</span>
       </label>
+      <div>
+        <label class="field-label" for="catalog-sort-select">Sort</label>
+        <select id="catalog-sort-select" class="field-select" style="min-width: 148px;">
+          <option value="RELEVANCE">Relevance</option>
+          <option value="PRICE_ASC">Price: Low to High</option>
+          <option value="PRICE_DESC">Price: High to Low</option>
+        </select>
+      </div>
       <button type="submit" class="btn-primary btn-press">Search</button>
       <button type="button" id="catalog-search-clear" class="btn-secondary btn-press">Reset</button>
       <div id="catalog-search-status" class="muted-note" aria-live="polite" style="width: 100%;">
@@ -1472,7 +1482,7 @@ export function renderProductionStorefrontHtml(
         return '<article class="product-tile" data-product-card data-product-id="' + escapeHtml(p.productId) + '" data-product-slug="' + escapeHtml(p.productSlug) + '" data-currency="' + escapeHtml(p.currencyCode) + '">' +
           '<div class="product-tile-head">' +
             '<div>' +
-              '<h3 class="product-title">' + escapeHtml(p.productName) + "</h3>" +
+              '<h3 class="product-title"><a href="/products/' + encodeURIComponent(p.productSlug) + '?channel=' + encodeURIComponent(p.channelSlug || CHANNEL.slug) + '" style="color: inherit; text-decoration: none;">' + escapeHtml(p.productName) + "</a></h3>" +
               '<p class="product-sku" data-variant-sku>SKU: ' + escapeHtml(first.sku) + "</p>" +
             "</div>" +
             '<span class="product-price" data-variant-price>' + escapeHtml(formatMinorBigInt(first.effectivePrice, p.currencyCode)) + "</span>" +
@@ -2099,7 +2109,19 @@ export function renderProductionStorefrontHtml(
     var searchForm = document.getElementById("catalog-search-form");
     var searchInput = document.getElementById("catalog-search-input");
     var inStockCheck = document.getElementById("catalog-in-stock-only");
+    var sortSelect = document.getElementById("catalog-sort-select");
     var clearSearchBtn = document.getElementById("catalog-search-clear");
+
+    function sortProjections(list) {
+      var mode = sortSelect ? sortSelect.value : "RELEVANCE";
+      if (mode !== "PRICE_ASC" && mode !== "PRICE_DESC") return list;
+      return list.slice().sort(function (a, b) {
+        var pa = toBigIntSafe(a && a.minEffectivePrice);
+        var pb = toBigIntSafe(b && b.minEffectivePrice);
+        if (pa === pb) return 0;
+        return mode === "PRICE_ASC" ? (pa < pb ? -1 : 1) : (pa > pb ? -1 : 1);
+      });
+    }
 
     async function runHybridSearch() {
       var q = searchInput ? searchInput.value.trim() : "";
@@ -2117,7 +2139,7 @@ export function renderProductionStorefrontHtml(
           limit: 24
         });
         var hits = Array.isArray(report && report.hits) ? report.hits : [];
-        renderCatalogCards(hits.map(function (h) { return h.projection; }));
+        renderCatalogCards(sortProjections(hits.map(function (h) { return h.projection; })));
         if (statusEl) {
           statusEl.className = "muted-note";
           statusEl.textContent = "Found " + hits.length + " matching product(s) in " + Math.round(Number(report.latencyUs || 0)) + " us.";
@@ -2136,10 +2158,16 @@ export function renderProductionStorefrontHtml(
         runHybridSearch();
       });
     }
+    if (sortSelect) {
+      sortSelect.addEventListener("change", function () {
+        runHybridSearch();
+      });
+    }
     if (clearSearchBtn) {
       clearSearchBtn.addEventListener("click", function () {
         if (searchInput) searchInput.value = "";
         if (inStockCheck) inStockCheck.checked = false;
+        if (sortSelect) sortSelect.value = "RELEVANCE";
         renderCatalogCards(INITIAL_PROJECTIONS);
         var statusEl = document.getElementById("catalog-search-status");
         if (statusEl) {

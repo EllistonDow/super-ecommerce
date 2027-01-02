@@ -8,6 +8,7 @@ import {
   renderProductionSitemapXml,
   renderProductionStorefrontHtml,
 } from "./production-storefront.ts";
+import { renderStandalonePdpHtml } from "./standalone-pdp.ts";
 import {
   renderStorefrontAccountPageHtml,
   renderStorefrontCategoryPageHtml,
@@ -246,6 +247,48 @@ describe("production-storefront", () => {
     });
     assert.match(focusedHtml, /<title>Kronos Field 75 CNC Keyboard \| US Flagship<\/title>/);
     assert.match(focusedHtml, /"initialProductSlug":"kronos-field-75"/);
+  });
+
+  it("renders lightweight standalone SEO PDP with JSON-LD Product, media gallery, reviews, and valid JS", () => {
+    const html = renderStandalonePdpHtml({
+      activeChannel: US_CHANNEL,
+      channels: [US_CHANNEL, EU_CHANNEL],
+      product: SAMPLE_PROJECTIONS[0]!,
+      siteOrigin: "https://shop.example.com",
+      media: [
+        {
+          publicUrl: "https://cdn.example.com/field75-1.webp",
+          altText: "Kronos Field 75 top view",
+        },
+        {
+          publicUrl: "https://cdn.example.com/field75-2.webp",
+          altText: "Kronos Field 75 side profile",
+        },
+      ],
+      reviews: [
+        {
+          id: "rev_1",
+          authorName: "Alice",
+          rating: 5,
+          title: "Tank build quality",
+          body: "Incredible titanium chassis.",
+          isVerifiedPurchase: true,
+          createdAt: "2027-01-01T00:00:00.000Z",
+        },
+      ],
+    });
+    assert.match(html, /application\/ld\+json/);
+    assert.match(html, /"@type":"Product"/);
+    assert.match(html, /"aggregateRating"/);
+    assert.match(html, /rel="canonical" href="https:\/\/shop\.example\.com\/products\/kronos-field-75"/);
+    assert.match(html, /Tank build quality/);
+    assert.match(html, /Verified Buyer/);
+    assert.match(html, /Save to Wishlist/);
+    assert.equal(html.includes("—"), false);
+    assert.equal(html.includes("–"), false);
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(scripts.length >= 1);
+    assert.doesNotThrow(() => new Function(scripts[0]![1]!));
   });
 
   it("embeds syntactically valid inline JavaScript for PDP, addresses, and order details", () => {

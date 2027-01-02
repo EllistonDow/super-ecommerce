@@ -112,6 +112,7 @@ import {
   renderProductionRobotsTxt,
   renderProductionSitemapXml,
   renderProductionStorefrontHtml,
+  renderStandalonePdpHtml,
   renderStorefrontAccountPageHtml,
   renderStorefrontCategoryPageHtml,
   renderStorefrontCheckoutPageHtml,
@@ -1635,6 +1636,43 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           headers: { "content-type": "text/plain; charset=utf-8" },
         });
       }
+      if (productSlug && focusedProd) {
+        const [reviewsListing, mediaAssets] = await Promise.all([
+          growthService.listProductReviews(focusedProd.productId),
+          catalogAdminService.listMediaAssets({ productId: focusedProd.productId, limit: 12 }),
+        ]);
+        const pdpHtml = renderStandalonePdpHtml({
+          activeChannel,
+          channels: siteContext.channels,
+          product: focusedProd,
+          media: mediaAssets.map((a) => ({
+            assetId: a.assetId,
+            publicUrl: a.publicUrl,
+            altText: a.altText,
+          })),
+          reviews: reviewsListing.reviews.map((r) => ({
+            id: r.id,
+            authorName: r.authorName,
+            rating: r.rating,
+            title: r.title,
+            body: r.body,
+            isVerifiedPurchase: r.isVerifiedPurchase,
+            createdAt: r.createdAt,
+          })),
+          reviewSummary: reviewsListing.summary,
+          siteOrigin: url.origin,
+          activeLocale: siteContext.resolvedLocale,
+          supportedLocales: siteContext.supportedLocales,
+        });
+        return new Response(pdpHtml, {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-language": siteContext.resolvedLocale,
+            "cache-control": "no-cache",
+          },
+        });
+      }
       const reviewSummary = focusedProd
         ? (await growthService.listProductReviews(focusedProd.productId)).summary
         : undefined;
@@ -1817,7 +1855,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.7.0",
+        version: "0.7.1",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1833,7 +1871,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.7.0",
+          version: "0.7.1",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },

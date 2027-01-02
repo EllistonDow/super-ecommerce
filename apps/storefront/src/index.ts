@@ -26,6 +26,14 @@ export {
 } from "./production-storefront.ts";
 
 export {
+  renderStandalonePdpHtml,
+  type StandalonePdpMediaItem,
+  type StandalonePdpRenderInput,
+  type StandalonePdpReviewItem,
+  type StandalonePdpReviewSummary,
+} from "./standalone-pdp.ts";
+
+export {
   buildProductJsonLd,
   renderStorefrontShell,
   type StorefrontNavCategory,
