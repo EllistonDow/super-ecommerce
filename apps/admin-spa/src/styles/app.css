@@ -208,6 +208,104 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+/* Saleor Collapsible Accordion Navigation Tree */
+.admin-shell.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.admin-shell.sidebar-collapsed .admin-sidebar {
+  display: none;
+}
+
+.sidebar-toggle-btn {
+  min-block-size: 28px;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.nav-home-link {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.nav-tree-group {
+  display: flex;
+  flex-direction: column;
+  margin-block-end: 0.15rem;
+}
+
+.nav-parent-btn {
+  inline-size: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.44rem 0.6rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: start;
+  min-block-size: 33px;
+  transition: background-color 0.12s ease;
+}
+
+.nav-parent-btn:hover {
+  background: var(--surface-elevated);
+}
+
+.nav-parent-btn.active {
+  color: var(--text-primary);
+}
+
+.nav-chevron {
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+
+.nav-parent-btn[aria-expanded="true"] .nav-chevron {
+  transform: rotate(90deg);
+}
+
+.nav-children-list {
+  list-style: none;
+  margin: 0.1rem 0 0.35rem 0.9rem;
+  padding: 0 0 0 0.6rem;
+  border-inline-start: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+}
+
+.nav-child-link {
+  display: flex;
+  align-items: center;
+  padding: 0.36rem 0.55rem;
+  border-radius: 6px;
+  text-decoration: none;
+  color: var(--text-muted);
+  font-size: 0.81rem;
+  font-weight: 500;
+  min-block-size: 30px;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.nav-child-link:hover {
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+}
+
+.nav-child-link[aria-current="page"] {
+  background: var(--surface-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 .nav-group {
   display: flex;
   flex-direction: column;

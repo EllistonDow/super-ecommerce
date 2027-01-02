@@ -62,39 +62,85 @@ export interface AdminRouterContext {
   readonly queryClient: QueryClient;
 }
 
-const NAV_GROUPS = [
+type NavTabValue =
+  | "orders"
+  | "rma"
+  | "edits"
+  | "customers"
+  | "subscriptions"
+  | "rbac"
+  | "products"
+  | "media"
+  | "sites"
+  | "shipping"
+  | "tax"
+  | "fx"
+  | "email"
+  | "vouchers"
+  | "promotions"
+  | "giftcards";
+
+interface NavChildItem {
+  readonly to: string;
+  readonly tab?: NavTabValue;
+  readonly label: string;
+}
+
+interface NavParentGroup {
+  readonly id: string;
+  readonly label: string;
+  readonly defaultExpanded?: boolean;
+  readonly items: readonly NavChildItem[];
+}
+
+const NAV_TREE: readonly NavParentGroup[] = [
   {
-    label: "Home",
-    items: [{ to: "/", label: "Overview & Ledger", exact: true }],
-  },
-  {
+    id: "catalog",
     label: "Catalog",
+    defaultExpanded: true,
     items: [
-      { to: "/catalog", label: "Products & Media" },
+      { to: "/catalog", label: "Products" },
+      { to: "/catalog", tab: "media", label: "Media Library" },
       { to: "/taxonomy", label: "Categories & Collections" },
     ],
   },
   {
+    id: "orders",
     label: "Orders",
+    defaultExpanded: true,
     items: [
-      { to: "/orders", label: "Orders & OMS" },
+      { to: "/orders", label: "Orders" },
+      { to: "/orders", tab: "rma", label: "RMA & Cancels" },
+      { to: "/orders", tab: "edits", label: "Order Edits" },
       { to: "/carts-payments", label: "Carts & Payments" },
     ],
   },
   {
+    id: "customers",
     label: "Customers",
+    defaultExpanded: false,
     items: [
-      { to: "/customers", label: "Customers & RBAC" },
+      { to: "/customers", label: "Customers & GDPR" },
+      { to: "/customers", tab: "subscriptions", label: "Subscriptions" },
+      { to: "/customers", tab: "rbac", label: "RBAC & Audit Logs" },
       { to: "/b2b", label: "B2B & PO Approvals" },
       { to: "/growth", label: "Reviews & Loyalty" },
     ],
   },
   {
+    id: "discounts",
     label: "Discounts",
-    items: [{ to: "/discounts", label: "Vouchers & Gift Cards" }],
+    defaultExpanded: false,
+    items: [
+      { to: "/discounts", label: "Vouchers" },
+      { to: "/discounts", tab: "promotions", label: "Promotions" },
+      { to: "/discounts", tab: "giftcards", label: "Gift Cards" },
+    ],
   },
   {
+    id: "operations",
     label: "Operations",
+    defaultExpanded: false,
     items: [
       { to: "/inventory", label: "Inventory & Outbox" },
       { to: "/pim", label: "PIM Integration" },
@@ -102,12 +148,22 @@ const NAV_GROUPS = [
     ],
   },
   {
+    id: "configuration",
     label: "Configuration",
-    items: [{ to: "/settings", label: "Sites, Shipping & Tax" }],
+    defaultExpanded: false,
+    items: [
+      { to: "/settings", label: "Global Sites" },
+      { to: "/settings", tab: "shipping", label: "Shipping" },
+      { to: "/settings", tab: "tax", label: "Tax Rules" },
+      { to: "/settings", tab: "fx", label: "FX Rates" },
+      { to: "/settings", tab: "email", label: "Email & Logs" },
+    ],
   },
-] as const;
+];
 
 const THEME_STORAGE_KEY = "super_admin_theme";
+const NAV_EXPANDED_KEY = "super_admin_nav_expanded";
+const SIDEBAR_COLLAPSED_KEY = "super_admin_sidebar_collapsed";
 
 function readInitialTheme(): "light" | "dark" {
   if (typeof window === "undefined") return "light";
@@ -118,12 +174,100 @@ function readInitialTheme(): "light" | "dark" {
   }
 }
 
+function readInitialExpanded(): Record<string, boolean> {
+  const defaults: Record<string, boolean> = {};
+  for (const g of NAV_TREE) defaults[g.id] = Boolean(g.defaultExpanded);
+  if (typeof window === "undefined") return defaults;
+  try {
+    const raw = window.localStorage.getItem(NAV_EXPANDED_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    for (const g of NAV_TREE) {
+      if (typeof parsed[g.id] === "boolean") {
+        defaults[g.id] = parsed[g.id] as boolean;
+      }
+    }
+  } catch {
+    // Ignore invalid JSON
+  }
+  return defaults;
+}
+
+function readSidebarCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function parseTabParam<T extends string>(
+  search: Record<string, unknown>,
+  allowed: readonly T[],
+  fallback: T
+): T {
+  const raw = search["tab"];
+  if (typeof raw === "string" && (allowed as readonly string[]).includes(raw)) {
+    return raw as T;
+  }
+  return fallback;
+}
+
+function ChevronIcon() {
+  return (
+    <svg
+      className="nav-chevron"
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M6 3.5L10.5 8L6 12.5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function isChildItemActive(pathname: string, currentTab: string | undefined, item: NavChildItem): boolean {
+  const normPath = pathname.replace(/\/+$/, "") || "/";
+  if (normPath !== item.to) return false;
+  if (item.tab) return currentTab === item.tab;
+  return !currentTab;
+}
+
 const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
   component: function AdminRootLayout() {
     const [mobileNavOpen, setMobileNavOpen] = useState(false);
     const [theme, setTheme] = useState<"light" | "dark">(readInitialTheme);
-    const pathname = useRouterState({ select: (s) => s.location.pathname });
+    const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(readInitialExpanded);
+    const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
+
+    const loc = useRouterState({
+      select: (s) => ({
+        pathname: s.location.pathname,
+        tab: typeof (s.location.search as Record<string, unknown> | undefined)?.["tab"] === "string"
+          ? ((s.location.search as Record<string, unknown>)["tab"] as string)
+          : undefined,
+      }),
+    });
+
     const closeMobileNav = () => setMobileNavOpen(false);
+    const normPath = loc.pathname.replace(/\/+$/, "") || "/";
+
+    // Auto-expand the parent group containing the active route
+    useEffect(() => {
+      const owner = NAV_TREE.find((g) => g.items.some((item) => item.to === normPath));
+      if (owner && !expandedGroups[owner.id]) {
+        setExpandedGroups((prev) => ({ ...prev, [owner.id]: true }));
+      }
+    }, [normPath]);
 
     useEffect(() => {
       if (typeof document !== "undefined") {
@@ -138,12 +282,39 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
       }
     }, [theme]);
 
-    const toggleTheme = () => setTheme((prev) => (prev === "light" ? "dark" : "light"));
+    useEffect(() => {
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(NAV_EXPANDED_KEY, JSON.stringify(expandedGroups));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+    }, [expandedGroups]);
 
-    const activeItem =
-      NAV_GROUPS.flatMap((g) => g.items.map((item) => ({ ...item, group: g.label }))).find(
-        (item) => (pathname.replace(/\/+$/, "") || "/") === (item.to === "/" ? "/" : item.to)
-      ) ?? { group: "Home", label: "Overview & Ledger" };
+    useEffect(() => {
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? "1" : "0");
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+    }, [sidebarCollapsed]);
+
+    const toggleTheme = () => setTheme((prev) => (prev === "light" ? "dark" : "light"));
+    const toggleGroup = (id: string) =>
+      setExpandedGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+
+    const allMatches = NAV_TREE.flatMap((g) =>
+      g.items.map((item) => ({ group: g.label, item }))
+    );
+    const activeMatch =
+      allMatches.find((m) => isChildItemActive(normPath, loc.tab, m.item)) ??
+      allMatches.find((m) => m.item.to === normPath);
+
+    const breadcrumbGroup = activeMatch?.group ?? "Home";
+    const breadcrumbLabel = activeMatch?.item.label ?? "Overview & Ledger";
 
     return (
       <ToastProvider>
@@ -173,7 +344,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
           aria-hidden="true"
           onClick={closeMobileNav}
         />
-        <div className="admin-shell">
+        <div className={sidebarCollapsed ? "admin-shell sidebar-collapsed" : "admin-shell"}>
           <ValidationAriaSync />
           <aside
             className={mobileNavOpen ? "admin-sidebar mobile-open" : "admin-sidebar"}
@@ -185,30 +356,64 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
               </span>
               <div className="brand-copy">
                 <span className="brand-title">Super Ecommerce</span>
-                <span className="brand-subtitle">v0.13.0 Studio</span>
+                <span className="brand-subtitle">v0.14.0 Studio</span>
               </div>
             </div>
             <CommandPalette />
-            <nav aria-label="Primary sections" onClick={closeMobileNav}>
-              {NAV_GROUPS.map((group) => (
-                <div className="nav-group" key={group.label}>
-                  <div className="nav-group-label">{group.label}</div>
-                  <ul className="nav-list">
-                    {group.items.map((item) => (
-                      <li key={item.to}>
-                        <Link
-                          to={item.to}
-                          className="nav-link"
-                          activeOptions={"exact" in item && item.exact ? { exact: true } : undefined}
-                          activeProps={{ "aria-current": "page" }}
-                        >
-                          <span>{item.label}</span>
-                        </Link>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
+            <nav aria-label="Primary sections" onClick={(e) => {
+              if ((e.target as HTMLElement).closest("a")) closeMobileNav();
+            }}>
+              <ul className="nav-list" style={{ marginBlockEnd: "0.5rem" }}>
+                <li>
+                  <Link
+                    to="/"
+                    className="nav-link nav-home-link"
+                    activeOptions={{ exact: true }}
+                    activeProps={{ "aria-current": "page" }}
+                  >
+                    <span>Home</span>
+                  </Link>
+                </li>
+              </ul>
+
+              {NAV_TREE.map((group) => {
+                const isExpanded = Boolean(expandedGroups[group.id]);
+                const groupHasActive = group.items.some((it) => it.to === normPath);
+                const listId = `nav-group-list-${group.id}`;
+                return (
+                  <div className="nav-tree-group" key={group.id}>
+                    <button
+                      type="button"
+                      className={groupHasActive ? "nav-parent-btn active" : "nav-parent-btn"}
+                      aria-expanded={isExpanded}
+                      aria-controls={listId}
+                      onClick={() => toggleGroup(group.id)}
+                    >
+                      <span>{group.label}</span>
+                      <ChevronIcon />
+                    </button>
+                    {isExpanded ? (
+                      <ul id={listId} className="nav-children-list">
+                        {group.items.map((item) => {
+                          const active = isChildItemActive(normPath, loc.tab, item);
+                          return (
+                            <li key={`${item.to}:${item.tab ?? "default"}`}>
+                              <Link
+                                to={item.to}
+                                search={item.tab ? { tab: item.tab } : {}}
+                                className="nav-child-link"
+                                aria-current={active ? "page" : undefined}
+                              >
+                                {item.label}
+                              </Link>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : null}
+                  </div>
+                );
+              })}
             </nav>
             <div className="sidebar-footer">
               <div className="operator-row">
@@ -218,7 +423,7 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
                   </span>
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
                     <div style={{ fontWeight: 600 }}>Admin Studio</div>
-                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.13.0</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.14.0</div>
                   </div>
                 </div>
                 <button
@@ -241,9 +446,18 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
           <div className="admin-workspace">
             <header className="studio-topbar" aria-label="Workspace toolbar">
               <div className="studio-breadcrumb">
-                <span>{activeItem.group}</span>
+                <button
+                  type="button"
+                  className="btn sidebar-toggle-btn"
+                  aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                  aria-expanded={!sidebarCollapsed}
+                  onClick={() => setSidebarCollapsed((prev) => !prev)}
+                >
+                  {sidebarCollapsed ? "»" : "«"}
+                </button>
+                <span>{breadcrumbGroup}</span>
                 <span aria-hidden="true">/</span>
-                <strong>{activeItem.label}</strong>
+                <strong>{breadcrumbLabel}</strong>
               </div>
               <div className="btn-row">
                 <a href="/" target="_blank" rel="noreferrer" className="btn">
@@ -283,9 +497,13 @@ const overviewRoute = createRoute({
 const ordersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/orders",
+  validateSearch: (search: Record<string, unknown>) => ({
+    tab: parseTabParam(search, ["orders", "rma", "edits"] as const, "orders"),
+  }),
   component: function OrdersRouteComponent() {
     const { rpc } = ordersRoute.useRouteContext();
-    return <OrdersOmsPage rpc={rpc} />;
+    const { tab } = ordersRoute.useSearch();
+    return <OrdersOmsPage key={tab} rpc={rpc} initialTab={tab} />;
   },
 });
 
@@ -337,27 +555,39 @@ const b2bRoute = createRoute({
 const customersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/customers",
+  validateSearch: (search: Record<string, unknown>) => ({
+    tab: parseTabParam(search, ["customers", "subscriptions", "rbac"] as const, "customers"),
+  }),
   component: function CustomersRouteComponent() {
     const { rpc } = customersRoute.useRouteContext();
-    return <CustomersRbacPage rpc={rpc} />;
+    const { tab } = customersRoute.useSearch();
+    return <CustomersRbacPage key={tab} rpc={rpc} initialTab={tab} />;
   },
 });
 
 const discountsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/discounts",
+  validateSearch: (search: Record<string, unknown>) => ({
+    tab: parseTabParam(search, ["vouchers", "promotions", "giftcards"] as const, "vouchers"),
+  }),
   component: function DiscountsRouteComponent() {
     const { rpc } = discountsRoute.useRouteContext();
-    return <DiscountsPage rpc={rpc} />;
+    const { tab } = discountsRoute.useSearch();
+    return <DiscountsPage key={tab} rpc={rpc} initialTab={tab} />;
   },
 });
 
 const catalogRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/catalog",
+  validateSearch: (search: Record<string, unknown>) => ({
+    tab: parseTabParam(search, ["products", "media"] as const, "products"),
+  }),
   component: function CatalogRouteComponent() {
     const { rpc } = catalogRoute.useRouteContext();
-    return <CatalogMediaPage rpc={rpc} />;
+    const { tab } = catalogRoute.useSearch();
+    return <CatalogMediaPage key={tab} rpc={rpc} initialTab={tab} />;
   },
 });
 
@@ -373,9 +603,13 @@ const taxonomyRoute = createRoute({
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
+  validateSearch: (search: Record<string, unknown>) => ({
+    tab: parseTabParam(search, ["sites", "shipping", "tax", "fx", "email"] as const, "sites"),
+  }),
   component: function SettingsRouteComponent() {
     const { rpc } = settingsRoute.useRouteContext();
-    return <SitesShippingTaxPage rpc={rpc} />;
+    const { tab } = settingsRoute.useSearch();
+    return <SitesShippingTaxPage key={tab} rpc={rpc} initialTab={tab} />;
   },
 });
 
