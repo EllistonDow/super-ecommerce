@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.7.2");
+    assert.equal(health.version, "0.8.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -552,10 +552,32 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(customersHtml, /Customers, Store Credit &amp; Dynamic RBAC/);
       assert.match(customersHtml, /Alice Buyer/);
       assert.match(customersHtml, /USD 45\.00/);
-      assert.match(customersHtml, /SUPER_ADMIN/);
-      assert.match(customersHtml, /Recurring Subscriptions &amp; Dunning Queue/);
-      assert.match(customersHtml, /Kronos Monthly Switches/);
-      assert.match(customersHtml, /Run Due Renewals Now/);
+      assert.match(customersHtml, /Export GDPR/);
+      assert.match(customersHtml, /Anonymize/);
+      assert.match(customersHtml, /Customers &amp; GDPR \(1\)/);
+      assert.match(customersHtml, /Subscriptions \(1\)/);
+      assert.match(customersHtml, /RBAC &amp; Audit Logs \(1\)/);
+
+      const subscriptionsTabHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(CustomersRbacPage, { rpc: dummyRpc, initialTab: "subscriptions" })
+        )
+      );
+      assert.match(subscriptionsTabHtml, /Recurring Subscriptions &amp; Dunning Queue/);
+      assert.match(subscriptionsTabHtml, /Kronos Monthly Switches/);
+      assert.match(subscriptionsTabHtml, /Run Due Renewals Now/);
+
+      const rbacTabHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(CustomersRbacPage, { rpc: dummyRpc, initialTab: "rbac" })
+        )
+      );
+      assert.match(rbacTabHtml, /SUPER_ADMIN/);
+      assert.match(rbacTabHtml, /Immutable Admin Security &amp; RBAC Audit Log/);
 
       queryClient.setQueryData(["discounts", "listVouchers"], [
         {

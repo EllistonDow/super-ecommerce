@@ -2,7 +2,11 @@ import { useId, useState, type CSSProperties, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AdminRpcClient, CustomerSummaryDto } from "../api/rpc-client.ts";
 import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
+import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
+import { useToast } from "../components/Toast.tsx";
 import { formatMinorUnits, parseDecimalToMinorUnits } from "../lib/money.ts";
+
+type CustomersTab = "customers" | "subscriptions" | "rbac";
 
 const ALL_ADMIN_PERMISSIONS = [
   "cockpit:read",
@@ -14,18 +18,32 @@ const ALL_ADMIN_PERMISSIONS = [
   "finance:audit_webhooks",
 ] as const;
 
-export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+export function CustomersRbacPage({
+  rpc,
+  initialTab = "customers",
+}: {
+  readonly rpc: AdminRpcClient;
+  readonly initialTab?: CustomersTab;
+}) {
   const queryClient = useQueryClient();
+  const toast = useToast();
   const customersCaptionId = useId();
   const subsCaptionId = useId();
   const rolesCaptionId = useId();
   const auditCaptionId = useId();
 
+  const [activeTab, setActiveTab] = useState<CustomersTab>(initialTab);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [creditTarget, setCreditTarget] = useState<CustomerSummaryDto | null>(null);
   const [creditDecimal, setCreditDecimal] = useState("25.00");
   const [creditReason, setCreditReason] = useState("ADMIN_GOODWILL_CREDIT");
   const [creditError, setCreditError] = useState<string | null>(null);
+
+  const [gdprExportBundle, setGdprExportBundle] = useState<{
+    readonly customerId: string;
+    readonly json: string;
+  } | null>(null);
+  const [gdprAnonymizeTarget, setGdprAnonymizeTarget] = useState<CustomerSummaryDto | null>(null);
 
   const [roleDialogOpen, setRoleDialogOpen] = useState(false);
   const [roleSlug, setRoleSlug] = useState("CATALOG_EDITOR");
@@ -111,6 +129,33 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
     },
     onError: (err) => {
       setStatusBanner(`Role update blocked: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  const exportGdprMutation = useMutation({
+    mutationFn: (customerId: string) => rpc.customers.exportGdprData(customerId),
+    onSuccess: (bundle, customerId) => {
+      setGdprExportBundle({ customerId, json: JSON.stringify(bundle, null, 2) });
+      toast.success(`Exported GDPR data bundle for ${customerId}.`);
+    },
+    onError: (err) => {
+      toast.error(`GDPR export failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+
+  const anonymizeGdprMutation = useMutation({
+    mutationFn: (customerId: string) =>
+      rpc.customers.anonymizeGdprAccount({
+        customerId,
+        reason: "Admin-processed GDPR erasure request",
+      }),
+    onSuccess: (res) => {
+      toast.success(`Anonymized customer ${res.customerId} and revoked active sessions.`);
+      setGdprAnonymizeTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ["customers"] });
+    },
+    onError: (err) => {
+      toast.error(`GDPR anonymization failed: ${err instanceof Error ? err.message : String(err)}`);
     },
   });
 
@@ -200,6 +245,37 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         </div>
       ) : null}
 
+      <div className="tab-bar" role="tablist" aria-label="Customers and RBAC sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "customers"}
+          className={activeTab === "customers" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("customers")}
+        >
+          Customers &amp; GDPR ({customers.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "subscriptions"}
+          className={activeTab === "subscriptions" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("subscriptions")}
+        >
+          Subscriptions ({subscriptions.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "rbac"}
+          className={activeTab === "rbac" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("rbac")}
+        >
+          RBAC &amp; Audit Logs ({roles.length})
+        </button>
+      </div>
+
+      {activeTab === "customers" ? (
       <div
         style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
@@ -249,16 +325,34 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
                   <td>{c.defaultChannelSlug}</td>
                   <td className="mono">{formatMinorUnits(c.storeCreditBalance, c.currencyCode)}</td>
                   <td>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        setCreditError(null);
-                        setCreditTarget(c);
-                      }}
-                    >
-                      Adjust Store Credit
-                    </button>
+                    <div className="btn-row">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setCreditError(null);
+                          setCreditTarget(c);
+                        }}
+                      >
+                        Adjust Credit
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={exportGdprMutation.isPending}
+                        onClick={() => exportGdprMutation.mutate(c.customerId)}
+                      >
+                        Export GDPR
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={anonymizeGdprMutation.isPending}
+                        onClick={() => setGdprAnonymizeTarget(c)}
+                      >
+                        Anonymize
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))
@@ -266,7 +360,9 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "subscriptions" ? (
       <div
         style={{ marginTop: "1.5rem" }}
         className="table-wrapper"
@@ -351,7 +447,10 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "rbac" ? (
+      <>
       <div
         style={{ marginTop: "1.5rem" }}
         className="table-wrapper"
@@ -492,6 +591,58 @@ export function CustomersRbacPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      </>
+      ) : null}
+
+      <LightDismissDialog
+        open={gdprExportBundle !== null}
+        title={gdprExportBundle ? `GDPR Data Export · ${gdprExportBundle.customerId}` : "GDPR Data Export"}
+        onClose={() => setGdprExportBundle(null)}
+      >
+        {gdprExportBundle ? (
+          <div>
+            <pre className="code-block" style={{ maxBlockSize: "340px" }}>
+              {gdprExportBundle.json}
+            </pre>
+            <div className="btn-row" style={{ marginTop: "0.9rem", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const blob = new Blob([gdprExportBundle.json], { type: "application/json" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `gdpr-${gdprExportBundle.customerId}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                Download JSON
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </LightDismissDialog>
+
+      <ConfirmDialog
+        open={gdprAnonymizeTarget !== null}
+        title="Anonymize customer account (GDPR)?"
+        description={
+          gdprAnonymizeTarget
+            ? `Permanently scrub PII for ${gdprAnonymizeTarget.fullName} (${gdprAnonymizeTarget.customerId}), remove wishlists, and revoke all active sessions. This cannot be undone.`
+            : ""
+        }
+        confirmLabel="Permanently Anonymize"
+        destructive
+        pending={anonymizeGdprMutation.isPending}
+        onCancel={() => setGdprAnonymizeTarget(null)}
+        onConfirm={() => {
+          if (gdprAnonymizeTarget) {
+            anonymizeGdprMutation.mutate(gdprAnonymizeTarget.customerId);
+          }
+        }}
+      />
 
       <LightDismissDialog
         open={creditTarget !== null}

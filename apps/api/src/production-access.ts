@@ -143,6 +143,8 @@ const ADMIN_RPC = new Map<string, AdminPermission>([
   ["payments.listRecent", "cockpit:read"],
   ["customers.list", "cockpit:read"],
   ["customers.addStoreCredit", "configurator:deploy_dag"],
+  ["customers.adminExportGdpr", "finance:audit_webhooks"],
+  ["customers.adminAnonymizeGdpr", "configurator:deploy_dag"],
   ["pim.getSyncStatus", "cockpit:read"],
   ["pim.listLogs", "cockpit:read"],
   ["pim.listProjections", "cockpit:read"],

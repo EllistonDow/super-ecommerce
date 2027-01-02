@@ -1,6 +1,6 @@
 {
   "name": "super-ecommerce",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": true,
   "description": "Next-generation full-stack headless commerce engine powered by TypeScript, Rust commerce-kernel, PostgreSQL 17, and React 19 + TanStack Admin SPA",
   "type": "module",
@@ -22,6 +22,7 @@
     "test:rust": "cargo test --workspace",
     "test:ts": "node --experimental-strip-types --test packages/kernel/src/kernel.test.ts packages/db/src/db.test.ts packages/workflow/src/workflow.test.ts packages/core/src/core.test.ts packages/core/src/discounts-vouchers.test.ts packages/plugin-sdk/src/plugin-sdk.test.ts packages/configurator/src/configurator.test.ts packages/mcp-server/src/mcp-server.test.ts apps/api/src/api.test.ts apps/api/src/production-access.test.ts apps/api/src/worker.test.ts apps/api/src/telemetry.test.ts apps/storefront/src/storefront.test.ts apps/storefront/src/production-storefront.test.ts apps/admin/src/admin.test.ts apps/admin-spa/src/admin-spa.test.ts",
     "test:pg-live": "node --experimental-strip-types --test --test-concurrency=1 packages/core/src/pg-live.integration.test.ts apps/api/src/pg-live-http.integration.test.ts",
+    "test:smoke": "node scripts/smoke-e2e.mjs",
     "test": "npm run build:spa && npm run test:rust && npm run test:ts"
   },
   "engines": {

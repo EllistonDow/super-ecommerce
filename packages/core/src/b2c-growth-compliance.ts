@@ -477,7 +477,7 @@ export class PgB2cGrowthAndComplianceService {
     const cid = customerId.trim();
     const custRes = await this.pool.query<Record<string, unknown>>(
       `SELECT customer_id, email, full_name, default_channel_slug, currency_code,
-              store_credit_balance, created_at, anonymized_at
+              created_at, anonymized_at
        FROM customers
        WHERE customer_id = $1`,
       [cid]
@@ -487,7 +487,15 @@ export class PgB2cGrowthAndComplianceService {
       throw new B2cGrowthError(404, "Customer not found");
     }
 
-    const [addrRes, ordRes, rmaRes, revRes, wishlist] = await Promise.all([
+    const [balRes, addrRes, ordRes, rmaRes, revRes, wishlist] = await Promise.all([
+      this.pool.query<{ balance_after: string | number | bigint }>(
+        `SELECT balance_after
+         FROM store_credit_ledger
+         WHERE customer_id = $1
+         ORDER BY entry_id DESC
+         LIMIT 1`,
+        [cid]
+      ),
       this.pool.query<Record<string, unknown>>(
         `SELECT address_id, label, recipient_name, line1, line2, city, postal_code, country_code, phone, is_default_shipping, created_at
          FROM customer_addresses WHERE customer_id = $1 ORDER BY created_at DESC`,
@@ -519,7 +527,7 @@ export class PgB2cGrowthAndComplianceService {
         fullName: String(cust["full_name"]),
         defaultChannelSlug: String(cust["default_channel_slug"]),
         currencyCode: String(cust["currency_code"]),
-        storeCreditBalance: BigInt(String(cust["store_credit_balance"] ?? "0")),
+        storeCreditBalance: BigInt(String(balRes.rows[0]?.balance_after ?? "0")),
         createdAt: String(cust["created_at"]),
         anonymizedAt: cust["anonymized_at"] ? String(cust["anonymized_at"]) : null,
       },

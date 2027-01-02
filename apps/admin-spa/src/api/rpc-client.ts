@@ -906,6 +906,14 @@ export function createAdminRpcClient(options?: {
         currencyCode?: string;
         reason: string;
       }) => callRpc<{ balanceAfter: string }>("customers.addStoreCredit", params),
+      exportGdprData: (customerId: string) =>
+        callRpc<Record<string, unknown>>("customers.adminExportGdpr", { customerId }),
+      anonymizeGdprAccount: (params: { customerId: string; reason: string }) =>
+        callRpc<{
+          readonly customerId: string;
+          readonly scrubbedOrdersCount?: number;
+          readonly anonymizedEmail?: string;
+        }>("customers.adminAnonymizeGdpr", params),
     },
     rbac: {
       listRoles: () => callRpc<readonly AdminRoleDto[]>("rbac.listRoles"),

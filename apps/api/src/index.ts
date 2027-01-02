@@ -1855,7 +1855,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
       const databaseReady = pgVersion !== null;
       return jsonResponse({
         status: databaseReady ? "ok" : "error",
-        version: "0.7.2",
+        version: "0.8.0",
         engine: "super-ecommerce",
         database: databaseReady ? "postgres" : "unavailable",
         storage: "postgresql",
@@ -1871,7 +1871,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
         openapi: "3.1.0",
         info: {
           title: "Super Ecommerce Headless Commerce Gateway API",
-          version: "0.7.2",
+          version: "0.8.0",
           description:
             "Zero-float deterministic commerce API powered by Rust commerce-kernel, PostgreSQL 17 Durable Sagas, Double-Entry Subledger, C-End Carts, Stripe PaymentIntents, OMS Order Editing, React 19 + TanStack Admin SPA, and Model Context Protocol (MCP).",
         },
@@ -3836,6 +3836,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
           const result = await rpcClient.wishlist.remove({ customerId, productId });
           return jsonResponse({ ok: true, data: result });
         }
+        case "customers.adminExportGdpr":
         case "customers.exportGdprData": {
           try {
             const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";
@@ -3852,6 +3853,7 @@ export function createSuperCommerceGateway(options: SuperCommerceGatewayOptions 
             );
           }
         }
+        case "customers.adminAnonymizeGdpr":
         case "customers.anonymizeGdprAccount": {
           try {
             const customerId = typeof body["customerId"] === "string" ? body["customerId"].trim() : "";

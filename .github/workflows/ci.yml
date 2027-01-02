@@ -210,14 +210,11 @@ jobs:
             super-ecommerce:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:4100/healthz >/tmp/healthz.json 2>/dev/null; then
+              curl -fsS http://127.0.0.1:4100/healthz >/tmp/healthz.json
               cat /tmp/healthz.json
               grep -q '"database":"postgres"' /tmp/healthz.json
               grep -q '"pgVersion":"17\.' /tmp/healthz.json
-              curl -fsS http://127.0.0.1:4100/robots.txt | grep -q 'Sitemap:'
-              curl -fsS http://127.0.0.1:4100/sitemap.xml | grep -q '<urlset'
-              test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/products/%E0%A4%A)" = "400"
-              test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4100/admin-spa)" = "303"
-              test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4100/graphql -H 'content-type: application/json' -d '{"query":"mutation { foo }"}')" = "400"
+              BASE_URL=http://127.0.0.1:4100 node scripts/smoke-e2e.mjs
               exit 0
             fi
             sleep 1

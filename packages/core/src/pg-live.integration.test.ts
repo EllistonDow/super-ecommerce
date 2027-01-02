@@ -1042,11 +1042,24 @@ describe("PostgreSQL 17 Live Integration Suite (PgPool Wire Protocol)", () => {
     assert.equal(bi.orderCount, 2);
     assert.equal(bi.gmvGrossMinor, 69_000n);
 
+    const gdprExport = await growth.exportCustomerData(reg.customer.customerId);
+    assert.equal(gdprExport.customer.customerId, reg.customer.customerId);
+    assert.equal(gdprExport.customer.email, "pg-live-b2c@example.test");
+    assert.equal(gdprExport.customer.storeCreditBalance, 1_000n);
+    assert.equal(gdprExport.orders.length, 2);
+    assert.equal(gdprExport.reviews.length, 1);
+
     const anon = await growth.anonymizeCustomerAccount({
       customerId: reg.customer.customerId,
       reason: "Live PG GDPR verification",
     });
     assert.equal(anon.scrubbedOrdersCount, 2);
     assert.equal(await authCart.isCustomerSessionActive(reg.customer.customerId, 1), false);
+
+    // Clean up ephemeral catalog/inventory fixtures so repeated pg-live runs keep storefront clean.
+    await pool.query(`DELETE FROM catalog_channel_projections WHERE product_slug = $1`, [slug]).catch(() => {});
+    await pool.query(`DELETE FROM products WHERE id = $1`, [prod.productId]).catch(() => {});
+    await pool.query(`DELETE FROM msi_stock_slots WHERE variant_id = $1`, [sku]).catch(() => {});
+    await pool.query(`DELETE FROM gift_cards WHERE code = $1`, [liveCard.code]).catch(() => {});
   });
 });
