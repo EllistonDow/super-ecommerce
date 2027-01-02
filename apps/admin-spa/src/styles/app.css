@@ -1168,3 +1168,101 @@ dialog.oms-dialog::backdrop {
   block-size: auto;
   display: block;
 }
+
+/* ============================================================================
+   v0.15.0 Saleor Unified List-View Cards & Two-Column Order Detail Modal
+   ============================================================================ */
+.list-card {
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-top: 0.75rem;
+}
+
+.list-card .tab-bar {
+  margin-top: 0;
+  padding: 0 1.1rem;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+}
+
+.list-card .tab-pill {
+  padding: 0.72rem 0.1rem;
+}
+
+.list-card-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.75rem 1.1rem;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+}
+
+.list-card-search {
+  min-block-size: 34px;
+  min-inline-size: min(300px, 100%);
+  padding: 0.36rem 0.7rem;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 0.83rem;
+}
+
+.list-card .table-wrapper {
+  border: 0;
+  border-radius: 0;
+  margin-top: 0 !important;
+}
+
+.list-card-body .table-wrapper {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  margin-top: 1rem !important;
+}
+
+.list-card-body {
+  padding: 1.1rem 1.2rem;
+}
+
+dialog.oms-dialog.oms-dialog-wide {
+  inline-size: min(980px, 95vw);
+}
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(260px, 1fr);
+  gap: 1.15rem;
+  align-items: start;
+}
+
+@media (width < 820px) {
+  .detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.detail-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-inline-size: 0;
+}
+
+.detail-subcard {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 0.9rem 1rem;
+}
+
+.detail-subcard h3 {
+  margin: 0 0 0.55rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}

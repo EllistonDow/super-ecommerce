@@ -348,7 +348,7 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
               <span className="badge badge-ok">{healthQuery.data?.status ?? "ok"}</span>
             </div>
             <div className="kpi-value" style={{ marginTop: 0 }}>
-              {healthQuery.data?.version ?? "0.14.0"}
+              {healthQuery.data?.version ?? "0.15.0"}
             </div>
             <div className="kpi-meta">
               DB: {healthQuery.data?.database ?? "loading"} ({healthQuery.data?.pgVersion ?? "Offline AST / PG17"})

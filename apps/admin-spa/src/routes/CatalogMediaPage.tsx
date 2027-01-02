@@ -293,6 +293,7 @@ export function CatalogMediaPage({
         </div>
       ) : null}
 
+      <section className="list-card" aria-label="Catalog and media workspace">
       <div className="tab-bar" role="tablist" aria-label="Catalog and media sections">
         <button
           type="button"
@@ -316,16 +317,19 @@ export function CatalogMediaPage({
 
       {activeTab === "products" ? (
       <>
-      <div className="card" style={{ marginTop: "1rem" }}>
-        <div className="field" style={{ maxInlineSize: "24rem" }}>
-          <label htmlFor="cat-search">Filter Products by Name or Slug</label>
-          <input
-            id="cat-search"
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            placeholder="e.g. kronos-pro-75"
-          />
-        </div>
+      <div className="list-card-toolbar">
+        <input
+          id="cat-search"
+          type="search"
+          className="list-card-search"
+          aria-label="Filter Products by Name or Slug"
+          value={searchText}
+          onChange={(e) => setSearchText(e.target.value)}
+          placeholder="Filter products by name or slug..."
+        />
+        <span className="kpi-meta" style={{ margin: 0 }}>
+          {products.length} product(s)
+        </span>
       </div>
 
       <div
@@ -423,7 +427,7 @@ export function CatalogMediaPage({
       ) : null}
 
       {activeTab === "media" ? (
-      <section className="card" style={{ marginTop: "1.25rem" }}>
+      <section className="list-card-body">
         <div className="btn-row" style={{ justifyContent: "space-between", alignItems: "center" }}>
           <div>
             <h2>Object Storage Media Upload (Zero-Dep AWS SigV4 S3 / Cloudflare R2)</h2>
@@ -636,6 +640,7 @@ export function CatalogMediaPage({
         </div>
       </section>
       ) : null}
+      </section>
 
       <LightDismissDialog
         open={productDialogOpen}

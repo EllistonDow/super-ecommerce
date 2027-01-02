@@ -4,6 +4,7 @@ export interface LightDismissDialogProps {
   readonly open: boolean;
   readonly title: string;
   readonly onClose: () => void;
+  readonly wide?: boolean;
   readonly children: ReactNode;
 }
 
@@ -18,6 +19,7 @@ export function LightDismissDialog({
   open,
   title,
   onClose,
+  wide = false,
   children,
 }: LightDismissDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -67,7 +69,7 @@ export function LightDismissDialog({
   return (
     <dialog
       ref={dialogRef}
-      className="oms-dialog"
+      className={wide ? "oms-dialog oms-dialog-wide" : "oms-dialog"}
       aria-labelledby={titleId}
       {...({ closedby: "any" } as Record<string, string>)}
     >

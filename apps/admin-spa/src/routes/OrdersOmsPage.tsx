@@ -369,27 +369,8 @@ export function OrdersOmsPage({
             and multi-wave RMA triggers.
           </p>
         </div>
-        {activeTab === "orders" ? (
+        {activeTab === "orders" && (ordersQuery.data?.nextCursor || cursor) ? (
           <div className="btn-row">
-            <input
-              type="search"
-              placeholder="Filter order ID or customer..."
-              aria-label="Filter orders by ID or customer"
-              value={searchText}
-              onChange={(e) => {
-                setCursor(undefined);
-                setSearchText(e.target.value);
-              }}
-              style={{
-                minBlockSize: "36px",
-                minInlineSize: "240px",
-                padding: "0.4rem 0.7rem",
-                borderRadius: "0.45rem",
-                border: "1px solid var(--border-subtle)",
-                background: "var(--surface-card)",
-                color: "var(--text-primary)",
-              }}
-            />
             {ordersQuery.data?.nextCursor ? (
               <button
                 type="button"
@@ -414,44 +395,63 @@ export function OrdersOmsPage({
         </div>
       ) : null}
 
-      <div className="tab-bar" role="tablist" aria-label="Orders and OMS sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "orders"}
-          className={activeTab === "orders" ? "tab-pill active" : "tab-pill"}
-          onClick={() => setActiveTab("orders")}
-        >
-          Orders Ledger ({ordersData.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "rma"}
-          className={activeTab === "rma" ? "tab-pill active" : "tab-pill"}
-          onClick={() => setActiveTab("rma")}
-        >
-          RMA &amp; Cancel Queue ({(rmaRequestsQuery.data ?? []).length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "edits"}
-          className={activeTab === "edits" ? "tab-pill active" : "tab-pill"}
-          onClick={() => setActiveTab("edits")}
-        >
-          Edit Audit Trail ({(editsQuery.data ?? []).length})
-        </button>
-      </div>
-
       {/* Single polite status region for sort announcements (`sortable-table`) */}
       <div role="status" className="visually-hidden">
         {sortStatusMessage}
       </div>
 
+      <section className="list-card" aria-label="Orders workspace">
+        <div className="tab-bar" role="tablist" aria-label="Orders and OMS sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "orders"}
+            className={activeTab === "orders" ? "tab-pill active" : "tab-pill"}
+            onClick={() => setActiveTab("orders")}
+          >
+            Orders Ledger ({ordersData.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "rma"}
+            className={activeTab === "rma" ? "tab-pill active" : "tab-pill"}
+            onClick={() => setActiveTab("rma")}
+          >
+            RMA &amp; Cancel Queue ({(rmaRequestsQuery.data ?? []).length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "edits"}
+            className={activeTab === "edits" ? "tab-pill active" : "tab-pill"}
+            onClick={() => setActiveTab("edits")}
+          >
+            Edit Audit Trail ({(editsQuery.data ?? []).length})
+          </button>
+        </div>
+
+        {activeTab === "orders" ? (
+          <div className="list-card-toolbar">
+            <input
+              type="search"
+              className="list-card-search"
+              placeholder="Filter order ID or customer..."
+              aria-label="Filter orders by ID or customer"
+              value={searchText}
+              onChange={(e) => {
+                setCursor(undefined);
+                setSearchText(e.target.value);
+              }}
+            />
+            <span className="kpi-meta" style={{ margin: 0 }}>
+              {ordersData.length} order(s) loaded
+            </span>
+          </div>
+        ) : null}
+
       {activeTab === "orders" ? (
       <div
-        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -738,155 +738,19 @@ export function OrdersOmsPage({
         </table>
       </div>
       ) : null}
+      </section>
 
       <LightDismissDialog
         open={Boolean(editingOrderId)}
         title={`OMS Studio: ${editingOrderId ?? ""}`}
         onClose={() => setEditingOrderId(null)}
+        wide
       >
-        {selectedOrderQuery.data ? (
-          <div style={{ marginBottom: "1rem" }}>
-            <div className="kpi-meta">
-              Status: <strong>{selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED"}</strong>{" "}
-              | Current Gross:{" "}
-              <strong className="mono">
-                {formatMinorUnits(
-                  selectedOrderQuery.data.totalGrossAmount,
-                  selectedOrderQuery.data.currencyCode
-                )}
-              </strong>
-            </div>
-            {(selectedOrderQuery.data.pricing?.lines ?? []).length > 0 ? (
-              <div style={{ marginTop: "0.75rem" }} className="btn-row">
-                {selectedOrderQuery.data.pricing!.lines.map((ln) => (
-                  <button
-                    key={ln.lineId}
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      rmaMutation.mutate({
-                        orderId: selectedOrderQuery.data!.orderId,
-                        lineId: ln.lineId,
-                      })
-                    }
-                  >
-                    Trigger 1u RMA ({ln.lineId}: {ln.variantId})
-                  </button>
-                ))}
-              </div>
-            ) : null}
-
-            {(selectedFulfillmentsQuery.data ?? []).length > 0 ? (
-              <div style={{ marginTop: "0.75rem", fontSize: "0.85rem" }}>
-                <strong>Dispatched Parcels:</strong>
-                <ul>
-                  {(selectedFulfillmentsQuery.data ?? []).map((f) => (
-                    <li key={f.fulfillmentId} className="mono">
-                      {f.warehouseId} · {f.carrier ?? "Courier"} · {f.trackingNumber ?? f.fulfillmentId}
-                      {f.deliveryStatus ? ` [${f.deliveryStatus}]` : ""}
-                      {f.trackingUrl ? ` (${f.trackingUrl})` : ""}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-
-            {(selectedTrackingEventsQuery.data ?? []).length > 0 ? (
-              <div style={{ marginTop: "0.75rem", fontSize: "0.85rem" }}>
-                <strong>Carrier Tracking Timeline:</strong>
-                <ul>
-                  {(selectedTrackingEventsQuery.data ?? []).map((ev) => (
-                    <li key={ev.eventId} className="mono">
-                      [{ev.deliveryStatus}] {ev.carrier} {ev.trackingNumber}
-                      {ev.location ? ` · ${ev.location}` : ""}
-                      {ev.description ? ` — ${ev.description}` : ""}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-
-            {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ||
-            selectedOrderQuery.data.fulfillmentStatus === "PARTIALLY_FULFILLED" ? (
-              <div
-                style={{
-                  marginTop: "0.9rem",
-                  paddingTop: "0.9rem",
-                  borderTop: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div className="form-grid">
-                  <div className="field">
-                    <label htmlFor="oms-wh">Warehouse ID (optional partial parcel)</label>
-                    <input
-                      id="oms-wh"
-                      value={fulfillWarehouseId}
-                      onChange={(e) => setFulfillWarehouseId(e.target.value)}
-                      placeholder="blank = dispatch all remaining"
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="oms-carrier">Carrier</label>
-                    <input
-                      id="oms-carrier"
-                      value={carrier}
-                      onChange={(e) => setCarrier(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="oms-tracking">Tracking Number</label>
-                    <input
-                      id="oms-tracking"
-                      value={trackingNumber}
-                      onChange={(e) => setTrackingNumber(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="oms-tracking-url">Tracking URL (optional)</label>
-                    <input
-                      id="oms-tracking-url"
-                      value={trackingUrl}
-                      onChange={(e) => setTrackingUrl(e.target.value)}
-                      placeholder="https://track.carrier.example/..."
-                    />
-                  </div>
-                  {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
-                    <div className="field" style={{ gridColumn: "1 / -1" }}>
-                      <label htmlFor="oms-cancel-reason">Cancellation Reason</label>
-                      <input
-                        id="oms-cancel-reason"
-                        value={cancelReason}
-                        onChange={(e) => setCancelReason(e.target.value)}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-                <div className="btn-row" style={{ marginTop: "0.75rem" }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={fulfillMutation.isPending}
-                    onClick={() => fulfillMutation.mutate(selectedOrderQuery.data!.orderId)}
-                  >
-                    {fulfillMutation.isPending ? "Dispatching..." : "Dispatch Parcel"}
-                  </button>
-                  {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      disabled={cancelMutation.isPending}
-                      onClick={() => setConfirmCancelOrderId(selectedOrderQuery.data!.orderId)}
-                    >
-                      {cancelMutation.isPending ? "Cancelling..." : "Cancel Order"}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
-        <form onSubmit={handleEditSubmit}>
+        <div className="detail-grid">
+          <div className="detail-col">
+            <div className="detail-subcard">
+              <h3>Pre-Fulfillment Order Line Edit</h3>
+              <form onSubmit={handleEditSubmit}>
           <div className="form-grid">
             <div className="field">
               <label htmlFor="oms-line-id">Line ID</label>
@@ -1015,6 +879,138 @@ export function OrdersOmsPage({
             </button>
           </div>
         </form>
+            </div>
+            {selectedOrderQuery.data && (selectedFulfillmentsQuery.data ?? []).length > 0 ? (
+              <div className="detail-subcard">
+                <h3>Dispatched Parcels</h3>
+                <ul style={{ margin: 0, paddingInlineStart: "1.1rem", fontSize: "0.8rem" }}>
+                  {(selectedFulfillmentsQuery.data ?? []).map((f) => (
+                    <li key={f.fulfillmentId} className="mono">
+                      {f.warehouseId} · {f.carrier ?? "Courier"} · {f.trackingNumber ?? f.fulfillmentId}
+                      {f.deliveryStatus ? ` [${f.deliveryStatus}]` : ""}
+                      {f.trackingUrl ? ` (${f.trackingUrl})` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {selectedOrderQuery.data && (selectedTrackingEventsQuery.data ?? []).length > 0 ? (
+              <div className="detail-subcard">
+                <h3>Carrier Tracking Timeline</h3>
+                <ul style={{ margin: 0, paddingInlineStart: "1.1rem", fontSize: "0.8rem" }}>
+                  {(selectedTrackingEventsQuery.data ?? []).map((ev) => (
+                    <li key={ev.eventId} className="mono">
+                      [{ev.deliveryStatus}] {ev.carrier} {ev.trackingNumber}
+                      {ev.location ? ` · ${ev.location}` : ""}
+                      {ev.description ? ` — ${ev.description}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+
+          <aside className="detail-col" aria-label="Order summary and fulfillment actions">
+            {selectedOrderQuery.data ? (
+              <>
+                <div className="detail-subcard">
+                  <h3>Summary</h3>
+                  <div className="saleor-list-item">
+                    <span>Fulfillment</span>
+                    <span className="badge">{selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED"}</span>
+                  </div>
+                  <div className="saleor-list-item">
+                    <span>Current Gross</span>
+                    <strong className="mono">
+                      {formatMinorUnits(
+                        selectedOrderQuery.data.totalGrossAmount,
+                        selectedOrderQuery.data.currencyCode
+                      )}
+                    </strong>
+                  </div>
+                  {(selectedOrderQuery.data.pricing?.lines ?? []).length > 0 ? (
+                    <div style={{ marginTop: "0.75rem" }} className="btn-row">
+                      {selectedOrderQuery.data.pricing!.lines.map((ln) => (
+                        <button
+                          key={ln.lineId}
+                          type="button"
+                          className="btn"
+                          style={{ inlineSize: "100%", justifyContent: "flex-start" }}
+                          onClick={() =>
+                            rmaMutation.mutate({
+                              orderId: selectedOrderQuery.data!.orderId,
+                              lineId: ln.lineId,
+                            })
+                          }
+                        >
+                          1u RMA ({ln.lineId}: {ln.variantId})
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
+                {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ||
+                selectedOrderQuery.data.fulfillmentStatus === "PARTIALLY_FULFILLED" ? (
+                  <div className="detail-subcard">
+                    <h3>Fulfillment &amp; Cancel</h3>
+                    <div className="field" style={{ marginBottom: "0.6rem" }}>
+                      <label htmlFor="oms-wh">Warehouse ID (optional)</label>
+                      <input
+                        id="oms-wh"
+                        value={fulfillWarehouseId}
+                        onChange={(e) => setFulfillWarehouseId(e.target.value)}
+                        placeholder="blank = all remaining"
+                      />
+                    </div>
+                    <div className="field" style={{ marginBottom: "0.6rem" }}>
+                      <label htmlFor="oms-carrier">Carrier</label>
+                      <input id="oms-carrier" value={carrier} onChange={(e) => setCarrier(e.target.value)} />
+                    </div>
+                    <div className="field" style={{ marginBottom: "0.6rem" }}>
+                      <label htmlFor="oms-tracking">Tracking Number</label>
+                      <input id="oms-tracking" value={trackingNumber} onChange={(e) => setTrackingNumber(e.target.value)} />
+                    </div>
+                    <div className="field" style={{ marginBottom: "0.6rem" }}>
+                      <label htmlFor="oms-tracking-url">Tracking URL (optional)</label>
+                      <input id="oms-tracking-url" value={trackingUrl} onChange={(e) => setTrackingUrl(e.target.value)} placeholder="https://track.carrier.example/..." />
+                    </div>
+                    {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
+                      <div className="field" style={{ marginBottom: "0.75rem" }}>
+                        <label htmlFor="oms-cancel-reason">Cancellation Reason</label>
+                        <input id="oms-cancel-reason" value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} />
+                      </div>
+                    ) : null}
+                    <div className="btn-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={fulfillMutation.isPending}
+                        onClick={() => fulfillMutation.mutate(selectedOrderQuery.data!.orderId)}
+                      >
+                        {fulfillMutation.isPending ? "Dispatching..." : "Dispatch Parcel"}
+                      </button>
+                      {(selectedOrderQuery.data.fulfillmentStatus ?? "UNFULFILLED") === "UNFULFILLED" ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          disabled={cancelMutation.isPending}
+                          onClick={() => setConfirmCancelOrderId(selectedOrderQuery.data!.orderId)}
+                        >
+                          {cancelMutation.isPending ? "Cancelling..." : "Cancel Order"}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <div className="detail-subcard">
+                <span className="kpi-meta">Loading order details...</span>
+              </div>
+            )}
+          </aside>
+        </div>
       </LightDismissDialog>
 
       <ConfirmDialog
