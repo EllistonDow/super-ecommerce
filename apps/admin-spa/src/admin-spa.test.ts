@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.10.0");
+    assert.equal(health.version, "0.11.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -642,8 +642,28 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
       assert.match(discountsHtml, /TITANIUM15/);
       assert.match(discountsHtml, /15% \(1500 bps\)/);
       assert.match(discountsHtml, /Create \/ Update Promotion/);
-      assert.match(discountsHtml, /GC-TEST-5555-ABCD/);
       assert.match(discountsHtml, /Issue Gift Card/);
+      assert.match(discountsHtml, /Vouchers \(1\)/);
+      assert.match(discountsHtml, /Promotions \(0\)/);
+      assert.match(discountsHtml, /Gift Cards \(1\)/);
+
+      const discountsPromosHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiscountsPage, { rpc: dummyRpc, initialTab: "promotions" })
+        )
+      );
+      assert.match(discountsPromosHtml, /Catalogue &amp; Order Promotions/);
+
+      const discountsGcHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(DiscountsPage, { rpc: dummyRpc, initialTab: "giftcards" })
+        )
+      );
+      assert.match(discountsGcHtml, /GC-TEST-5555-ABCD/);
 
       queryClient.setQueryData(["inventory", "listSlots"], [
         {

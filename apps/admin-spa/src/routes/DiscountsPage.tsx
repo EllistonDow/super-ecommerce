@@ -4,11 +4,21 @@ import type { AdminRpcClient } from "../api/rpc-client.ts";
 import { LightDismissDialog } from "../components/LightDismissDialog.tsx";
 import { formatMinorUnits, parseDecimalToMinorUnits } from "../lib/money.ts";
 
-export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
+type DiscountsTab = "vouchers" | "promotions" | "giftcards";
+
+export function DiscountsPage({
+  rpc,
+  initialTab = "vouchers",
+}: {
+  readonly rpc: AdminRpcClient;
+  readonly initialTab?: DiscountsTab;
+}) {
   const queryClient = useQueryClient();
   const vouchersCaptionId = useId();
   const promosCaptionId = useId();
   const giftCardsCaptionId = useId();
+
+  const [activeTab, setActiveTab] = useState<DiscountsTab>(initialTab);
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [gcDialogOpen, setGcDialogOpen] = useState(false);
@@ -234,6 +244,37 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         </div>
       ) : null}
 
+      <div className="tab-bar" role="tablist" aria-label="Discounts and gift card sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "vouchers"}
+          className={activeTab === "vouchers" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("vouchers")}
+        >
+          Vouchers ({vouchers.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "promotions"}
+          className={activeTab === "promotions" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("promotions")}
+        >
+          Promotions ({promotions.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "giftcards"}
+          className={activeTab === "giftcards" ? "tab-pill active" : "tab-pill"}
+          onClick={() => setActiveTab("giftcards")}
+        >
+          Gift Cards ({giftCards.length})
+        </button>
+      </div>
+
+      {activeTab === "vouchers" ? (
       <div
         style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
@@ -309,9 +350,11 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "promotions" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -375,9 +418,11 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
+      {activeTab === "giftcards" ? (
       <div
-        style={{ marginTop: "1.5rem" }}
+        style={{ marginTop: "1.25rem" }}
         className="table-wrapper"
         tabIndex={0}
         role="region"
@@ -433,6 +478,7 @@ export function DiscountsPage({ rpc }: { readonly rpc: AdminRpcClient }) {
           </tbody>
         </table>
       </div>
+      ) : null}
 
       <LightDismissDialog
         open={voucherDialogOpen}

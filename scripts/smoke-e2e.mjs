@@ -80,6 +80,13 @@ async function main() {
   assert.equal(multiJson.ok, true);
   assert.equal(typeof multiJson.data?.totalCount, "number");
 
+  // 6b. Multi-route SSR Storefront pages
+  for (const routePath of ["/search", "/checkout", "/orders/lookup", "/account"]) {
+    const r = await fetch(`${baseUrl}${routePath}`);
+    assert.equal(r.status, 200, `Expected ${routePath} 200, got ${r.status}`);
+    assert.match(await r.text(), /<main/i, `Expected <main> content on ${routePath}`);
+  }
+
   const slugMatch = sitemapXml.match(/<loc>[^<]*\/products\/([^<]+)<\/loc>/);
   if (slugMatch?.[1]) {
     const slug = slugMatch[1];

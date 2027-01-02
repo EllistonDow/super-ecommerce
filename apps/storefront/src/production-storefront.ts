@@ -845,7 +845,13 @@ export function renderProductionStorefrontHtml(
           Tax Mode <span class="mono-meta">${escapeHtml(activeChannel.taxInclusionMode)}</span>
         </p>
       </div>
-      <div class="row-between">
+      <div class="row-between" style="flex-wrap: wrap; gap: 8px;">
+        <nav aria-label="Storefront quick links" style="display: inline-flex; flex-wrap: wrap; gap: 8px;">
+          <a href="/search" class="btn-secondary btn-press" style="text-decoration: none; padding: 6px 10px; font-size: 0.78rem;">Search</a>
+          <a href="/checkout" class="btn-secondary btn-press" style="text-decoration: none; padding: 6px 10px; font-size: 0.78rem;">Checkout</a>
+          <a href="/orders/lookup" class="btn-secondary btn-press" style="text-decoration: none; padding: 6px 10px; font-size: 0.78rem;">Track Order</a>
+          <a href="/account" class="btn-secondary btn-press" style="text-decoration: none; padding: 6px 10px; font-size: 0.78rem;">Account</a>
+        </nav>
         <span class="badge-pill badge-blue">Live Production RPC</span>
         <span class="badge-pill badge-green">${projections.length} Catalog Items</span>
       </div>
