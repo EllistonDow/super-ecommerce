@@ -98,7 +98,7 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const health = await rpc.getHealth();
     assert.equal(health.status, "ok");
-    assert.equal(health.version, "0.12.0");
+    assert.equal(health.version, "0.13.0");
 
     const tbBefore = await rpc.ledger.getTrialBalance("USD");
     assert.equal(tbBefore.isBalanced, true);
@@ -298,6 +298,8 @@ describe("@super-ecommerce/admin-spa (React 19 + TanStack Backoffice)", () => {
 
     const cssContent = readFileSync(resolve(distDir, "assets", cssAsset), "utf8");
     assert.match(cssContent, /light-dark\(/);
+    assert.match(cssContent, /data-theme="?dark"?/);
+    assert.match(cssContent, /\.overview-grid/);
     assert.match(cssContent, /@container/);
     assert.match(cssContent, /:user-invalid/);
 

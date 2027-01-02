@@ -182,172 +182,260 @@ export function OverviewPage({ rpc }: { readonly rpc: AdminRpcClient }) {
         </div>
       ) : null}
 
-      <section className="kpi-grid" aria-label="Key Financial and Engine Indicators" style={{ marginTop: "1.25rem" }}>
-        <div className="card">
-          <div className="kpi-label">Engine & Storage</div>
-          <div className="kpi-value">{healthQuery.data?.version ?? "0.12.0"}</div>
-          <div className="kpi-meta">
-            DB: {healthQuery.data?.database ?? "loading"} ({healthQuery.data?.pgVersion ?? "Offline AST / PG17"})
-          </div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Grand Total Debits</div>
-          <div className="kpi-value">
-            {tb ? formatMinorUnits(tb.grandTotalDebits, tb.currencyCode) : "USD 0.00"}
-          </div>
-          <div className="kpi-meta">Immutable journal postings</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Grand Total Credits</div>
-          <div className="kpi-value">
-            {tb ? formatMinorUnits(tb.grandTotalCredits, tb.currencyCode) : "USD 0.00"}
-          </div>
-          <div className="kpi-meta">Zero-float BigInt accounting</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Active Revenue SKUs</div>
-          <div className="kpi-value">{skuRows.length}</div>
-          <div className="kpi-meta">Normalized order_lines SQL view</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">B2C GMV &amp; AOV</div>
-          <div className="kpi-value">
-            {bi ? formatMinorUnits(bi.gmvGrossMinor, bi.currencyCode) : "USD 0.00"}
-          </div>
-          <div className="kpi-meta">
-            AOV: {bi ? formatMinorUnits(bi.aovMinor, bi.currencyCode) : "USD 0.00"} ·{" "}
-            {bi?.orderCount ?? 0} orders ({bi?.guestOrderCount ?? 0} guest /{" "}
-            {bi?.memberOrderCount ?? 0} member)
-          </div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">Conversion &amp; Return Rate</div>
-          <div className="kpi-value">
-            {bi ? `${(bi.conversionRateBps / 100).toFixed(1)}%` : "0.0%"} CVR
-          </div>
-          <div className="kpi-meta">
-            Return Rate: {bi ? `${(bi.returnRateBps / 100).toFixed(1)}%` : "0.0%"}
-            {bi?.estimatedGrossMarginBps !== null && bi?.estimatedGrossMarginBps !== undefined
-              ? ` · Gross Margin: ${(bi.estimatedGrossMarginBps / 100).toFixed(1)}%`
-              : ""}
-          </div>
-        </div>
-      </section>
-
-      {skuRows.length > 0 ? (() => {
-        const topSkus = skuRows.slice(0, 6);
-        const maxGross = topSkus.reduce((max, row) => {
-          const val = BigInt(row.totalGrossAmount || "0");
-          return val > max ? val : max;
-        }, 1n);
-        return (
-          <section className="card chart-card" aria-label="SKU Revenue Distribution Chart">
-            <div className="chart-header">
-              <h2>Top SKU Gross Revenue ({currencyCode})</h2>
-              <span className="kpi-meta">Zero-float BigInt proportional bars</span>
+      <div className="overview-grid">
+        <div className="overview-col">
+          <section className="kpi-grid" aria-label="Key Financial and Engine Indicators">
+            <div className="card">
+              <div className="kpi-label">B2C GMV &amp; AOV</div>
+              <div className="kpi-value">
+                {bi ? formatMinorUnits(bi.gmvGrossMinor, bi.currencyCode) : "USD 0.00"}
+              </div>
+              <div className="kpi-meta">
+                AOV: {bi ? formatMinorUnits(bi.aovMinor, bi.currencyCode) : "USD 0.00"} ·{" "}
+                {bi?.orderCount ?? 0} orders ({bi?.guestOrderCount ?? 0} guest /{" "}
+                {bi?.memberOrderCount ?? 0} member)
+              </div>
             </div>
-            <svg
-              className="chart-svg"
-              viewBox="0 0 600 180"
-              role="img"
-              aria-label="Bar chart showing top SKU gross revenue"
-            >
-              {topSkus.map((row, idx) => {
-                const val = BigInt(row.totalGrossAmount || "0");
-                const ratioBp = Number((val * 1000n) / (maxGross > 0n ? maxGross : 1n));
-                const barHeight = Math.max(6, Math.round((ratioBp / 1000) * 116));
-                const slotW = 600 / topSkus.length;
-                const barW = Math.min(64, slotW * 0.62);
-                const x = idx * slotW + (slotW - barW) / 2;
-                const y = 138 - barHeight;
-                const label =
-                  row.variantId.length > 14 ? `${row.variantId.slice(0, 12)}…` : row.variantId;
-                return (
-                  <g key={`${row.variantId}:${row.channelSlug}`}>
-                    <rect
-                      x={x}
-                      y={y}
-                      width={barW}
-                      height={barHeight}
-                      rx={6}
-                      fill="var(--brand)"
-                      opacity={0.9}
-                    />
-                    <text
-                      x={x + barW / 2}
-                      y={156}
-                      textAnchor="middle"
-                      fontSize="10"
-                      fill="var(--text-muted)"
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                    >
-                      {label}
-                    </text>
-                    <text
-                      x={x + barW / 2}
-                      y={Math.max(12, y - 6)}
-                      textAnchor="middle"
-                      fontSize="10"
-                      fill="var(--text-primary)"
-                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                    >
-                      {formatMinorUnits(row.totalGrossAmount, row.currencyCode)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
+            <div className="card">
+              <div className="kpi-label">Grand Total Debits</div>
+              <div className="kpi-value">
+                {tb ? formatMinorUnits(tb.grandTotalDebits, tb.currencyCode) : "USD 0.00"}
+              </div>
+              <div className="kpi-meta">Immutable journal postings</div>
+            </div>
+            <div className="card">
+              <div className="kpi-label">Grand Total Credits</div>
+              <div className="kpi-value">
+                {tb ? formatMinorUnits(tb.grandTotalCredits, tb.currencyCode) : "USD 0.00"}
+              </div>
+              <div className="kpi-meta">Zero-float BigInt accounting</div>
+            </div>
+            <div className="card">
+              <div className="kpi-label">Conversion &amp; Return Rate</div>
+              <div className="kpi-value">
+                {bi ? `${(bi.conversionRateBps / 100).toFixed(1)}%` : "0.0%"} CVR
+              </div>
+              <div className="kpi-meta">
+                Return Rate: {bi ? `${(bi.returnRateBps / 100).toFixed(1)}%` : "0.0%"}
+                {bi?.estimatedGrossMarginBps !== null && bi?.estimatedGrossMarginBps !== undefined
+                  ? ` · Gross Margin: ${(bi.estimatedGrossMarginBps / 100).toFixed(1)}%`
+                  : ""}
+              </div>
+            </div>
           </section>
-        );
-      })() : null}
 
-      <div style={{ marginTop: "1.5rem" }} className="table-wrapper" tabIndex={0} role="region" aria-labelledby={ledgerCaptionId}>
-        <table
-          className="data-table"
-          style={
-            {
-              "--col-2": '"Normal"',
-              "--col-3": '"Debits"',
-              "--col-4": '"Credits"',
-              "--col-5": '"Net Balance"',
-            } as CSSProperties
-          }
-        >
-          <caption id={ledgerCaptionId}>Double-Entry Subledger Trial Balance ({currencyCode})</caption>
-          <thead>
-            <tr>
-              <th scope="col">Account Code</th>
-              <th scope="col">Normal</th>
-              <th scope="col">Debits</th>
-              <th scope="col">Credits</th>
-              <th scope="col">Net Balance</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(tb?.accounts ?? []).length === 0 ? (
-              <tr>
-                <th scope="row" className="mono">
-                  NO_POSTINGS_YET
-                </th>
-                <td colSpan={4}>Complete a checkout or OMS order edit to record journal entries.</td>
-              </tr>
-            ) : (
-              tb!.accounts.map((acc) => (
-                <tr key={acc.accountCode}>
-                  <th scope="row" className="mono">
-                    {acc.accountCode}
-                  </th>
-                  <td>
-                    <span className="badge">{acc.normalBalance}</span>
-                  </td>
-                  <td className="mono">{formatMinorUnits(acc.debitTotal, tb!.currencyCode)}</td>
-                  <td className="mono">{formatMinorUnits(acc.creditTotal, tb!.currencyCode)}</td>
-                  <td className="mono">{formatMinorUnits(acc.netBalance, tb!.currencyCode)}</td>
+          {skuRows.length > 0 ? (() => {
+            const topSkus = skuRows.slice(0, 6);
+            const maxGross = topSkus.reduce((max, row) => {
+              const val = BigInt(row.totalGrossAmount || "0");
+              return val > max ? val : max;
+            }, 1n);
+            return (
+              <section className="card chart-card" aria-label="SKU Revenue Distribution Chart">
+                <div className="chart-header">
+                  <h2>Top SKU Gross Revenue ({currencyCode})</h2>
+                  <span className="kpi-meta">Zero-float BigInt proportional bars</span>
+                </div>
+                <svg
+                  className="chart-svg"
+                  viewBox="0 0 600 180"
+                  role="img"
+                  aria-label="Bar chart showing top SKU gross revenue"
+                >
+                  {topSkus.map((row, idx) => {
+                    const val = BigInt(row.totalGrossAmount || "0");
+                    const ratioBp = Number((val * 1000n) / (maxGross > 0n ? maxGross : 1n));
+                    const barHeight = Math.max(6, Math.round((ratioBp / 1000) * 116));
+                    const slotW = 600 / topSkus.length;
+                    const barW = Math.min(56, slotW * 0.56);
+                    const x = idx * slotW + (slotW - barW) / 2;
+                    const y = 138 - barHeight;
+                    const label =
+                      row.variantId.length > 14 ? `${row.variantId.slice(0, 12)}…` : row.variantId;
+                    return (
+                      <g key={`${row.variantId}:${row.channelSlug}`}>
+                        <rect
+                          x={x}
+                          y={y}
+                          width={barW}
+                          height={barHeight}
+                          rx={5}
+                          fill="var(--accent-chart)"
+                          opacity={0.92}
+                        />
+                        <text
+                          x={x + barW / 2}
+                          y={156}
+                          textAnchor="middle"
+                          fontSize="10"
+                          fill="var(--text-muted)"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        >
+                          {label}
+                        </text>
+                        <text
+                          x={x + barW / 2}
+                          y={Math.max(12, y - 6)}
+                          textAnchor="middle"
+                          fontSize="10"
+                          fill="var(--text-primary)"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        >
+                          {formatMinorUnits(row.totalGrossAmount, row.currencyCode)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </section>
+            );
+          })() : null}
+
+          <div className="table-wrapper" tabIndex={0} role="region" aria-labelledby={ledgerCaptionId}>
+            <table
+              className="data-table"
+              style={
+                {
+                  "--col-2": '"Normal"',
+                  "--col-3": '"Debits"',
+                  "--col-4": '"Credits"',
+                  "--col-5": '"Net Balance"',
+                } as CSSProperties
+              }
+            >
+              <caption id={ledgerCaptionId}>Double-Entry Subledger Trial Balance ({currencyCode})</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Account Code</th>
+                  <th scope="col">Normal</th>
+                  <th scope="col">Debits</th>
+                  <th scope="col">Credits</th>
+                  <th scope="col">Net Balance</th>
                 </tr>
-              ))
+              </thead>
+              <tbody>
+                {(tb?.accounts ?? []).length === 0 ? (
+                  <tr>
+                    <th scope="row" className="mono">
+                      NO_POSTINGS_YET
+                    </th>
+                    <td colSpan={4}>Complete a checkout or OMS order edit to record journal entries.</td>
+                  </tr>
+                ) : (
+                  tb!.accounts.map((acc) => (
+                    <tr key={acc.accountCode}>
+                      <th scope="row" className="mono">
+                        {acc.accountCode}
+                      </th>
+                      <td>
+                        <span className="badge">{acc.normalBalance}</span>
+                      </td>
+                      <td className="mono">{formatMinorUnits(acc.debitTotal, tb!.currencyCode)}</td>
+                      <td className="mono">{formatMinorUnits(acc.creditTotal, tb!.currencyCode)}</td>
+                      <td className="mono">{formatMinorUnits(acc.netBalance, tb!.currencyCode)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <aside className="overview-col" aria-label="Store health and shortcuts">
+          <section className="card">
+            <div className="card-title-row">
+              <h2>Engine &amp; Storage</h2>
+              <span className="badge badge-ok">{healthQuery.data?.status ?? "ok"}</span>
+            </div>
+            <div className="kpi-value" style={{ marginTop: 0 }}>
+              {healthQuery.data?.version ?? "0.13.0"}
+            </div>
+            <div className="kpi-meta">
+              DB: {healthQuery.data?.database ?? "loading"} ({healthQuery.data?.pgVersion ?? "Offline AST / PG17"})
+            </div>
+            <div className="kpi-meta">Active Revenue SKUs: {skuRows.length}</div>
+          </section>
+
+          <section className="card">
+            <div className="card-title-row">
+              <h2>Top Products</h2>
+              <a href="/admin-spa/catalog" style={{ fontSize: "0.78rem", color: "var(--accent-chart)", textDecoration: "none", fontWeight: 550 }}>
+                Catalog →
+              </a>
+            </div>
+            {skuRows.length === 0 ? (
+              <div className="kpi-meta">No SKU revenue rows recorded yet.</div>
+            ) : (
+              <ul className="saleor-list">
+                {skuRows.slice(0, 5).map((row) => (
+                  <li className="saleor-list-item" key={`${row.channelSlug}:${row.variantId}`}>
+                    <div style={{ minInlineSize: 0 }}>
+                      <div className="mono" style={{ fontSize: "0.78rem", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {row.variantId}
+                      </div>
+                      <div style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                        {row.channelSlug} · {row.unitsSold} units sold
+                      </div>
+                    </div>
+                    <strong className="mono" style={{ fontSize: "0.8rem" }}>
+                      {formatMinorUnits(row.totalGrossAmount, row.currencyCode)}
+                    </strong>
+                  </li>
+                ))}
+              </ul>
             )}
-          </tbody>
-        </table>
+          </section>
+
+          <section className="card">
+            <div className="card-title-row">
+              <h2>Sales Channels</h2>
+              <span className="badge">{channels.length}</span>
+            </div>
+            {channels.length === 0 ? (
+              <div className="kpi-meta">No sales channels configured yet.</div>
+            ) : (
+              <ul className="saleor-list">
+                {channels.map((ch) => (
+                  <li className="saleor-list-item" key={ch.slug}>
+                    <div>
+                      <div style={{ fontWeight: 550 }}>{ch.name}</div>
+                      <div className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                        {ch.slug} · {ch.currencyCode}
+                      </div>
+                    </div>
+                    <span className={`badge ${ch.isActive ? "badge-ok" : "badge-warn"}`}>
+                      {ch.isActive ? "ACTIVE" : "INACTIVE"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="card">
+            <div className="card-title-row">
+              <h2>Quick Actions</h2>
+            </div>
+            <ul className="saleor-list">
+              <li className="saleor-list-item">
+                <a href="/admin-spa/orders">Orders &amp; RMA Queue</a>
+                <span aria-hidden="true">→</span>
+              </li>
+              <li className="saleor-list-item">
+                <a href="/admin-spa/catalog">Products &amp; Media Library</a>
+                <span aria-hidden="true">→</span>
+              </li>
+              <li className="saleor-list-item">
+                <a href="/admin-spa/customers">Customers, GDPR &amp; RBAC</a>
+                <span aria-hidden="true">→</span>
+              </li>
+              <li className="saleor-list-item">
+                <a href="/admin-spa/discounts">Vouchers &amp; Gift Cards</a>
+                <span aria-hidden="true">→</span>
+              </li>
+            </ul>
+          </section>
+        </aside>
       </div>
 
       <div style={{ marginTop: "1.5rem" }} className="table-wrapper" tabIndex={0} role="region" aria-labelledby={skuCaptionId}>

@@ -1,96 +1,102 @@
 /* ============================================================================
-   Super Ecommerce — Modular Admin Studio CSS (Modern Web Guidance Compliant)
-   - Adaptive light/dark tokens (`color-scheme`, `@media` fallback, `light-dark()`)
-   - Container-queried responsive & sortable tables (`@container`, `aria-sort`)
-   - Native top-layer modal `<dialog closedby="any">` styling
-   - Interaction-deferred form validation (`:is(:user-invalid, .user-invalid-fallback)`)
+   Super Ecommerce — Admin Studio CSS (Saleor / Macaw-Inspired Design System)
+   - Default crisp Light Mode with explicit [data-theme="dark"] toggle
+   - Preserves light-dark(), @container queries, and :user-invalid semantics
+   - Monochrome primary actions, hairline #E4E4E7 borders, flat elevated cards
    ============================================================================ */
 
 :root {
-  --bg-canvas-light: #f5f7fa;
-  --bg-canvas-dark: #0b0f17;
+  --bg-canvas-light: #f7f7f9;
+  --bg-canvas-dark: #111114;
   --surface-card-light: #ffffff;
-  --surface-card-dark: #121826;
-  --surface-elevated-light: #eef2f7;
-  --surface-elevated-dark: #1a2335;
-  --border-subtle-light: #d5dce6;
-  --border-subtle-dark: #263248;
-  --text-primary-light: #0f172a;
-  --text-primary-dark: #f1f5f9;
-  --text-muted-light: #475569;
-  --text-muted-dark: #94a3b8;
-  --brand-light: #0b5fff;
-  --brand-dark: #4f9cff;
+  --surface-card-dark: #18181b;
+  --surface-elevated-light: #f2f2f5;
+  --surface-elevated-dark: #222227;
+  --surface-active-light: #ededf1;
+  --surface-active-dark: #292930;
+  --border-subtle-light: #e4e4e7;
+  --border-subtle-dark: #2c2c33;
+  --text-primary-light: #18181b;
+  --text-primary-dark: #f4f4f5;
+  --text-muted-light: #64646f;
+  --text-muted-dark: #a1a1aa;
+  --brand-light: #18181b;
+  --brand-dark: #f4f4f5;
   --brand-contrast-light: #ffffff;
-  --brand-contrast-dark: #061224;
-  --ok-light: #137333;
+  --brand-contrast-dark: #18181b;
+  --accent-chart-light: #3b49df;
+  --accent-chart-dark: #7c8aff;
+  --ok-light: #047857;
   --ok-dark: #4ade80;
-  --warn-light: #b06000;
+  --ok-bg-light: #ecfdf5;
+  --ok-bg-dark: rgba(16, 185, 129, 0.14);
+  --warn-light: #b45309;
   --warn-dark: #fbbf24;
-  --danger-light: #c5221f;
+  --warn-bg-light: #fffbeb;
+  --warn-bg-dark: rgba(245, 158, 11, 0.14);
+  --danger-light: #b91c1c;
   --danger-dark: #f87171;
-  --danger-bg-light: #fce8e6;
-  --danger-bg-dark: #3b1418;
-  --scrollbar-track-light: #e8edf4;
-  --scrollbar-track-dark: #111827;
-  --scrollbar-thumb-light: #64748b;
-  --scrollbar-thumb-dark: #64748b;
+  --danger-bg-light: #fef2f2;
+  --danger-bg-dark: rgba(239, 68, 68, 0.14);
+  --scrollbar-track-light: #f2f2f5;
+  --scrollbar-track-dark: #18181b;
+  --scrollbar-thumb-light: #c4c4cc;
+  --scrollbar-thumb-dark: #3f3f46;
 
-  /* Baseline fallback before light-dark() */
+  /* Default crisp Saleor Light Mode */
+  color-scheme: light;
   --bg-canvas: var(--bg-canvas-light);
   --surface-card: var(--surface-card-light);
   --surface-elevated: var(--surface-elevated-light);
+  --surface-active: var(--surface-active-light);
   --border-subtle: var(--border-subtle-light);
   --text-primary: var(--text-primary-light);
   --text-muted: var(--text-muted-light);
   --brand: var(--brand-light);
   --brand-contrast: var(--brand-contrast-light);
+  --accent-chart: var(--accent-chart-light);
   --ok: var(--ok-light);
+  --ok-bg: var(--ok-bg-light);
   --warn: var(--warn-light);
+  --warn-bg: var(--warn-bg-light);
   --danger: var(--danger-light);
   --danger-bg: var(--danger-bg-light);
   --scrollbar-track: var(--scrollbar-track-light);
   --scrollbar-thumb: var(--scrollbar-thumb-light);
 
-  @media (prefers-color-scheme: dark) {
-    --bg-canvas: var(--bg-canvas-dark);
-    --surface-card: var(--surface-card-dark);
-    --surface-elevated: var(--surface-elevated-dark);
-    --border-subtle: var(--border-subtle-dark);
-    --text-primary: var(--text-primary-dark);
-    --text-muted: var(--text-muted-dark);
-    --brand: var(--brand-dark);
-    --brand-contrast: var(--brand-contrast-dark);
-    --ok: var(--ok-dark);
-    --warn: var(--warn-dark);
-    --danger: var(--danger-dark);
-    --danger-bg: var(--danger-bg-dark);
-    --scrollbar-track: var(--scrollbar-track-dark);
-    --scrollbar-thumb: var(--scrollbar-thumb-dark);
-  }
-
   @supports (color: light-dark(white, black)) {
     --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
     --surface-card: light-dark(var(--surface-card-light), var(--surface-card-dark));
     --surface-elevated: light-dark(var(--surface-elevated-light), var(--surface-elevated-dark));
+    --surface-active: light-dark(var(--surface-active-light), var(--surface-active-dark));
     --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
     --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
     --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
     --brand: light-dark(var(--brand-light), var(--brand-dark));
     --brand-contrast: light-dark(var(--brand-contrast-light), var(--brand-contrast-dark));
+    --accent-chart: light-dark(var(--accent-chart-light), var(--accent-chart-dark));
     --ok: light-dark(var(--ok-light), var(--ok-dark));
+    --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
     --warn: light-dark(var(--warn-light), var(--warn-dark));
+    --warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
     --danger: light-dark(var(--danger-light), var(--danger-dark));
     --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
     --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
     --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
   }
 
-  color-scheme: light dark;
   accent-color: var(--brand);
-  /* Never animate scrollbar-color (WebKit flicker bug 311752) */
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 @supports not (scrollbar-color: auto) {
@@ -116,7 +122,8 @@ body {
   margin: 0;
   background: var(--bg-canvas);
   color: var(--text-primary);
-  line-height: 1.5;
+  line-height: 1.45;
+  font-size: 14px;
 }
 
 /* Accessible visually hidden status / live announcer */
@@ -132,10 +139,12 @@ body {
   white-space: nowrap !important;
 }
 
-/* Layout Shell */
+/* ============================================================================
+   Saleor Dashboard Shell (Grouped Sidebar + Sticky Topbar + Fluid Main)
+   ============================================================================ */
 .admin-shell {
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: 238px minmax(0, 1fr);
   min-block-size: 100dvh;
 }
 
@@ -148,29 +157,71 @@ body {
 .admin-sidebar {
   background: var(--surface-card);
   border-inline-end: 1px solid var(--border-subtle);
-  padding: 1.25rem 1rem;
+  padding: 1rem 0.75rem;
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
+  gap: 0.85rem;
+  position: sticky;
+  inset-block-start: 0;
+  block-size: 100dvh;
+  overflow-y: auto;
 }
 
 .brand-lockup {
   display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.25rem 0.5rem 0.4rem;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: 7px;
+  background: var(--brand);
+  color: var(--brand-contrast);
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  flex-shrink: 0;
+}
+
+.brand-copy {
+  display: flex;
   flex-direction: column;
-  gap: 0.25rem;
-  padding-inline: 0.5rem;
+  min-inline-size: 0;
 }
 
 .brand-title {
-  font-size: 1.05rem;
+  font-size: 0.92rem;
   font-weight: 700;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
 }
 
 .brand-subtitle {
-  font-size: 0.75rem;
+  font-size: 0.7rem;
   color: var(--text-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  margin-block-end: 0.65rem;
+}
+
+.nav-group-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding: 0.25rem 0.6rem 0.2rem;
 }
 
 .nav-list {
@@ -179,29 +230,98 @@ body {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.1rem;
 }
 
 .nav-link {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.6rem 0.75rem;
-  border-radius: 0.5rem;
+  padding: 0.42rem 0.6rem;
+  border-radius: 6px;
   text-decoration: none;
-  color: var(--text-primary);
-  font-size: 0.9rem;
+  color: var(--text-muted);
+  font-size: 0.84rem;
   font-weight: 500;
-  min-block-size: 38px;
+  min-block-size: 32px;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .nav-link:hover {
   background: var(--surface-elevated);
+  color: var(--text-primary);
 }
 
 .nav-link[aria-current="page"] {
-  background: var(--brand);
-  color: var(--brand-contrast);
+  background: var(--surface-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  padding-top: 0.75rem;
+  border-block-start: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.operator-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0.45rem;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.operator-avatar {
+  inline-size: 24px;
+  block-size: 24px;
+  border-radius: 999px;
+  background: var(--surface-active);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.admin-workspace {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.studio-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-block-size: 52px;
+  padding: 0 1.75rem;
+  background: var(--surface-card);
+  border-block-end: 1px solid var(--border-subtle);
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 20;
+}
+
+.studio-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.studio-breadcrumb strong {
+  color: var(--text-primary);
   font-weight: 600;
 }
 
@@ -210,16 +330,18 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid var(--brand);
+  outline: 2px solid var(--accent-chart);
   outline-offset: 2px;
 }
 
 .admin-main {
-  padding: 1.5rem 2rem;
+  padding: 1.5rem 1.75rem 2.5rem;
   display: flex;
   flex-direction: column;
-  gap: 1.5rem;
-  max-inline-size: 1440px;
+  gap: 1.25rem;
+  max-inline-size: 1380px;
+  inline-size: 100%;
+  margin-inline: auto;
 }
 
 .page-header {
@@ -227,54 +349,137 @@ textarea:focus-visible {
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.85rem;
 }
 
 .page-header h1 {
   margin: 0;
-  font-size: 1.45rem;
-  letter-spacing: -0.02em;
+  font-size: 1.4rem;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
 }
 
 .page-header p {
-  margin: 0.25rem 0 0;
+  margin: 0.2rem 0 0;
   color: var(--text-muted);
-  font-size: 0.9rem;
+  font-size: 0.85rem;
 }
 
-/* KPI & Panel Cards */
+/* ============================================================================
+   Saleor Home 2/3 + 1/3 Grid & Crisp Flat Cards
+   ============================================================================ */
+.overview-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(268px, 1fr);
+  gap: 1.15rem;
+  align-items: start;
+}
+
+@media (width < 1100px) {
+  .overview-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.overview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+  min-inline-size: 0;
+}
+
+.overview-col .data-table {
+  min-inline-size: 0;
+  font-size: 0.8rem;
+}
+
+.overview-col .data-table th,
+.overview-col .data-table td {
+  padding: 0.52rem 0.65rem;
+}
+
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0.85rem;
 }
 
 .card {
   background: var(--surface-card);
   border: 1px solid var(--border-subtle);
-  border-radius: 0.75rem;
-  padding: 1.15rem 1.25rem;
+  border-radius: 10px;
+  padding: 1.05rem 1.2rem;
+}
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-block-end: 0.75rem;
+}
+
+.card-title-row h2 {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.saleor-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.saleor-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.62rem 0;
+  border-block-end: 1px solid var(--border-subtle);
+  font-size: 0.84rem;
+}
+
+.saleor-list-item:last-child {
+  border-block-end: 0;
+  padding-block-end: 0;
+}
+
+.saleor-list-item a {
+  text-decoration: none;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.saleor-list-item a:hover {
+  text-decoration: underline;
 }
 
 .kpi-label {
-  font-size: 0.78rem;
+  font-size: 0.72rem;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.045em;
   color: var(--text-muted);
   font-weight: 600;
 }
 
 .kpi-value {
-  margin-block-start: 0.35rem;
-  font-size: 1.45rem;
-  font-weight: 700;
+  margin-block-start: 0.3rem;
+  font-size: 1.35rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
 }
 
 .kpi-meta {
-  margin-block-start: 0.25rem;
-  font-size: 0.8rem;
+  margin-block-start: 0.2rem;
+  font-size: 0.76rem;
   color: var(--text-muted);
 }
 
@@ -283,38 +488,44 @@ textarea:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-/* Badges */
+/* Soft Tinted Status Pills (Macaw UI style) */
 .badge {
   display: inline-flex;
   align-items: center;
-  padding: 0.15rem 0.55rem;
+  padding: 0.14rem 0.5rem;
   border-radius: 999px;
-  font-size: 0.74rem;
+  font-size: 0.71rem;
   font-weight: 600;
   border: 1px solid var(--border-subtle);
   background: var(--surface-elevated);
+  color: var(--text-primary);
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 .badge-ok {
   color: var(--ok);
-  border-color: currentColor;
+  background: var(--ok-bg);
+  border-color: color-mix(in srgb, var(--ok) 25%, transparent);
 }
 
 .badge-warn {
   color: var(--warn);
-  border-color: currentColor;
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 25%, transparent);
 }
 
 .badge-danger {
   color: var(--danger);
-  border-color: currentColor;
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 25%, transparent);
 }
 
-/* Buttons */
+/* Buttons (Monochrome Macaw Primary + Crisp Hairline Secondary) */
 .btn-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 0.45rem;
   align-items: center;
 }
 
@@ -322,26 +533,37 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.4rem;
-  min-block-size: 36px;
-  padding: 0.45rem 0.85rem;
-  border-radius: 0.5rem;
+  gap: 0.35rem;
+  min-block-size: 34px;
+  padding: 0.38rem 0.8rem;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-elevated);
+  background: var(--surface-card);
   color: var(--text-primary);
-  font-size: 0.85rem;
-  font-weight: 600;
+  font-size: 0.82rem;
+  font-weight: 550;
   cursor: pointer;
+  text-decoration: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-elevated);
 }
 
 .btn-primary {
   background: var(--brand);
   color: var(--brand-contrast);
-  border-color: transparent;
+  border-color: var(--brand);
+}
+
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+  background: var(--brand);
 }
 
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
@@ -352,7 +574,7 @@ textarea:focus-visible {
   max-block-size: min(560px, 78vh);
   container-type: inline-size;
   border: 1px solid var(--border-subtle);
-  border-radius: 0.75rem;
+  border-radius: 10px;
   background: var(--surface-card);
 }
 
@@ -361,42 +583,53 @@ textarea:focus-visible {
   min-inline-size: 640px;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 0.875rem;
+  font-size: 0.83rem;
 }
 
 .data-table caption {
   text-align: start;
   padding: 0.85rem 1rem;
   font-weight: 600;
+  font-size: 0.9rem;
   color: var(--text-primary);
   border-block-end: 1px solid var(--border-subtle);
+  background: var(--surface-card);
 }
 
 .data-table thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
-  background: var(--surface-elevated);
+  background: var(--surface-card);
 }
 
 .data-table th,
 .data-table td {
-  padding: 0.65rem 0.9rem;
+  padding: 0.62rem 0.9rem;
   text-align: start;
   border-block-end: 1px solid var(--border-subtle);
   white-space: nowrap;
 }
 
-.data-table thead th {
-  font-size: 0.76rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-  font-weight: 600;
-  background: var(--surface-elevated);
+.data-table tbody tr:last-child th,
+.data-table tbody tr:last-child td {
+  border-block-end: 0;
 }
 
-/* Drop cell padding ONLY when header contains sort button (`sortable-table`) */
+.data-table tbody tr:hover td,
+.data-table tbody tr:hover th {
+  background: var(--bg-canvas);
+}
+
+.data-table thead th {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.045em;
+  color: var(--text-muted);
+  font-weight: 600;
+  background: var(--bg-canvas);
+}
+
 .data-table thead th:has(> button) {
   padding: 0;
 }
@@ -407,8 +640,8 @@ textarea:focus-visible {
   justify-content: space-between;
   gap: 0.4rem;
   inline-size: 100%;
-  min-block-size: 36px;
-  padding: 0.65rem 0.9rem;
+  min-block-size: 34px;
+  padding: 0.55rem 0.9rem;
   border: 0;
   background: transparent;
   color: inherit;
@@ -420,13 +653,13 @@ textarea:focus-visible {
 
 .sort-icon {
   opacity: 0.35;
-  font-size: 0.75rem;
+  font-size: 0.68rem;
 }
 
 .data-table thead th[aria-sort="ascending"] .sort-icon,
 .data-table thead th[aria-sort="descending"] .sort-icon {
   opacity: 1;
-  color: var(--brand);
+  color: var(--text-primary);
 }
 
 .data-table thead th[aria-sort="descending"] .sort-icon {
@@ -438,7 +671,7 @@ textarea:focus-visible {
   inset-inline-start: 0;
   z-index: 1;
   background: var(--surface-card);
-  font-weight: 600;
+  font-weight: 550;
 }
 
 @container (width < 600px) {
@@ -459,7 +692,7 @@ textarea:focus-visible {
   .data-table tr {
     margin: 0.75rem;
     border: 1px solid var(--border-subtle);
-    border-radius: 0.5rem;
+    border-radius: 8px;
   }
   .data-table tbody th {
     position: sticky;
@@ -493,16 +726,16 @@ textarea:focus-visible {
 dialog.oms-dialog {
   inline-size: min(640px, 94vw);
   border: 1px solid var(--border-subtle);
-  border-radius: 0.85rem;
+  border-radius: 12px;
   background: var(--surface-card);
   color: var(--text-primary);
-  padding: 1.5rem;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  padding: 1.4rem 1.5rem;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.16);
 }
 
 dialog.oms-dialog::backdrop {
-  background-color: rgba(8, 12, 22, 0.62);
-  backdrop-filter: blur(3px);
+  background-color: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
 }
 
 .dialog-header {
@@ -515,14 +748,15 @@ dialog.oms-dialog::backdrop {
 
 .dialog-header h2 {
   margin: 0;
-  font-size: 1.15rem;
+  font-size: 1.05rem;
+  font-weight: 650;
 }
 
 /* Forms & Interaction-Deferred Validation (`validate-input-after-interaction`) */
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 0.9rem;
+  gap: 0.85rem;
 }
 
 .field {
@@ -532,12 +766,13 @@ dialog.oms-dialog::backdrop {
 }
 
 .field label {
-  font-size: 0.82rem;
-  font-weight: 600;
+  font-size: 0.8rem;
+  font-weight: 550;
+  color: var(--text-primary);
 }
 
 .field .hint {
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   color: var(--text-muted);
 }
 
@@ -545,17 +780,17 @@ dialog.oms-dialog::backdrop {
 .field select,
 .field textarea {
   min-block-size: 36px;
-  padding: 0.45rem 0.65rem;
-  border-radius: 0.45rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+  background: var(--surface-card);
   color: var(--text-primary);
-  font-size: 0.88rem;
+  font-size: 0.84rem;
 }
 
 .field .error-msg {
   display: none;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--danger);
   margin-block-start: 0.2rem;
 }
@@ -575,17 +810,17 @@ dialog.oms-dialog::backdrop {
 
 .code-block {
   color-scheme: dark;
-  accent-color: var(--brand);
-  background: #0d1320;
-  color: #e2e8f0;
+  accent-color: var(--accent-chart);
+  background: #141418;
+  color: #e4e4e7;
   padding: 0.9rem 1rem;
-  border-radius: 0.55rem;
+  border-radius: 8px;
   overflow: auto;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-/* v0.7.0 Admin UX Upgrades: Toast, Tabs, Danger Button, Cmd+K, Mobile Drawer & SVG Charts */
+/* Danger Action */
 .btn-danger {
   background: var(--danger);
   border-color: var(--danger);
@@ -593,35 +828,44 @@ dialog.oms-dialog::backdrop {
 }
 
 .btn-danger:hover:not(:disabled) {
-  filter: brightness(0.92);
+  opacity: 0.9;
+  background: var(--danger);
 }
 
+/* Saleor-Style Underline Tab Bar */
 .tab-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
-  margin-top: 1.15rem;
+  gap: 1.25rem;
+  margin-top: 0.75rem;
   border-bottom: 1px solid var(--border-subtle);
-  padding-bottom: 0.65rem;
 }
 
 .tab-pill {
-  padding: 0.45rem 0.85rem;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-card);
+  padding: 0.55rem 0.1rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
   color: var(--text-muted);
   font-size: 0.84rem;
-  font-weight: 600;
+  font-weight: 550;
   cursor: pointer;
+  margin-bottom: -1px;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.tab-pill:hover {
+  color: var(--text-primary);
 }
 
 .tab-pill.active {
-  background: var(--brand);
-  border-color: var(--brand);
-  color: var(--brand-contrast);
+  background: transparent;
+  border-bottom-color: var(--brand);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
+/* Toasts */
 .toast-stack {
   position: fixed;
   inset-block-end: 1.25rem;
@@ -641,24 +885,24 @@ dialog.oms-dialog::backdrop {
   justify-content: space-between;
   gap: 0.75rem;
   padding: 0.7rem 0.9rem;
-  border-radius: 0.6rem;
+  border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-card);
   color: var(--text-primary);
-  font-size: 0.84rem;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.2);
+  font-size: 0.83rem;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.12);
 }
 
 .toast-success {
-  border-inline-start: 4px solid var(--ok);
+  border-inline-start: 3px solid var(--ok);
 }
 
 .toast-error {
-  border-inline-start: 4px solid var(--danger);
+  border-inline-start: 3px solid var(--danger);
 }
 
 .toast-info {
-  border-inline-start: 4px solid var(--brand);
+  border-inline-start: 3px solid var(--accent-chart);
 }
 
 .toast-dismiss {
@@ -673,29 +917,35 @@ dialog.oms-dialog::backdrop {
 
 .confirm-copy {
   margin: 0.5rem 0 0;
-  font-size: 0.9rem;
+  font-size: 0.86rem;
   color: var(--text-muted);
 }
 
+/* Command Palette */
 .cmdk-trigger {
   inline-size: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding: 0.45rem 0.65rem;
-  border-radius: 0.45rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
-  background: var(--surface-elevated);
+  background: var(--bg-canvas);
   color: var(--text-muted);
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   cursor: pointer;
 }
 
+.cmdk-trigger:hover {
+  border-color: color-mix(in srgb, var(--text-muted) 45%, var(--border-subtle));
+  color: var(--text-primary);
+}
+
 .cmdk-trigger kbd {
-  font-size: 0.72rem;
-  padding: 0.1rem 0.35rem;
-  border-radius: 0.3rem;
+  font-size: 0.68rem;
+  padding: 0.08rem 0.35rem;
+  border-radius: 4px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-card);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -707,7 +957,7 @@ dialog.oms-dialog::backdrop {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
+  gap: 0.2rem;
   max-block-size: 320px;
   overflow-y: auto;
 }
@@ -718,12 +968,12 @@ dialog.oms-dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.55rem 0.75rem;
-  border-radius: 0.45rem;
+  padding: 0.52rem 0.75rem;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-primary);
-  font-size: 0.88rem;
+  font-size: 0.84rem;
   cursor: pointer;
   text-align: start;
 }
@@ -735,16 +985,17 @@ dialog.oms-dialog::backdrop {
 }
 
 .cmdk-path {
-  font-size: 0.75rem;
+  font-size: 0.73rem;
   color: var(--text-muted);
 }
 
 .cmdk-empty {
   padding: 0.75rem;
   color: var(--text-muted);
-  font-size: 0.85rem;
+  font-size: 0.83rem;
 }
 
+/* Mobile Drawer */
 .mobile-topbar {
   display: none;
 }
@@ -754,12 +1005,16 @@ dialog.oms-dialog::backdrop {
 }
 
 @media (width < 920px) {
+  .studio-topbar {
+    display: none;
+  }
+
   .mobile-topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
-    padding: 0.75rem 1rem;
+    padding: 0.65rem 1rem;
     border-block-end: 1px solid var(--border-subtle);
     background: var(--surface-card);
     position: sticky;
@@ -771,7 +1026,7 @@ dialog.oms-dialog::backdrop {
     position: fixed;
     inset-block: 0;
     inset-inline-start: 0;
-    inline-size: min(272px, 84vw);
+    inline-size: min(270px, 84vw);
     z-index: 60;
     overflow-y: auto;
     transform: translateX(-105%);
@@ -780,20 +1035,20 @@ dialog.oms-dialog::backdrop {
 
   .admin-sidebar.mobile-open {
     transform: translateX(0);
-    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
   }
 
   .mobile-nav-backdrop.open {
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.48);
+    background: rgba(15, 23, 42, 0.4);
     z-index: 50;
   }
 }
 
 .chart-card {
-  margin-top: 1.5rem;
+  margin-top: 0;
 }
 
 .chart-header {
@@ -806,7 +1061,8 @@ dialog.oms-dialog::backdrop {
 
 .chart-header h2 {
   margin: 0;
-  font-size: 1rem;
+  font-size: 0.94rem;
+  font-weight: 600;
 }
 
 .chart-svg {

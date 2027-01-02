@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   createBrowserHistory,
   createMemoryHistory,
@@ -7,6 +7,7 @@ import {
   createRouter,
   Link,
   Outlet,
+  useRouterState,
   type RouterHistory,
 } from "@tanstack/react-router";
 import type { QueryClient } from "@tanstack/react-query";
@@ -61,10 +62,89 @@ export interface AdminRouterContext {
   readonly queryClient: QueryClient;
 }
 
+const NAV_GROUPS = [
+  {
+    label: "Home",
+    items: [{ to: "/", label: "Overview & Ledger", exact: true }],
+  },
+  {
+    label: "Catalog",
+    items: [
+      { to: "/catalog", label: "Products & Media" },
+      { to: "/taxonomy", label: "Categories & Collections" },
+    ],
+  },
+  {
+    label: "Orders",
+    items: [
+      { to: "/orders", label: "Orders & OMS" },
+      { to: "/carts-payments", label: "Carts & Payments" },
+    ],
+  },
+  {
+    label: "Customers",
+    items: [
+      { to: "/customers", label: "Customers & RBAC" },
+      { to: "/b2b", label: "B2B & PO Approvals" },
+      { to: "/growth", label: "Reviews & Loyalty" },
+    ],
+  },
+  {
+    label: "Discounts",
+    items: [{ to: "/discounts", label: "Vouchers & Gift Cards" }],
+  },
+  {
+    label: "Operations",
+    items: [
+      { to: "/inventory", label: "Inventory & Outbox" },
+      { to: "/pim", label: "PIM Integration" },
+      { to: "/mcp", label: "MCP Copilot" },
+    ],
+  },
+  {
+    label: "Configuration",
+    items: [{ to: "/settings", label: "Sites, Shipping & Tax" }],
+  },
+] as const;
+
+const THEME_STORAGE_KEY = "super_admin_theme";
+
+function readInitialTheme(): "light" | "dark" {
+  if (typeof window === "undefined") return "light";
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
 const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
   component: function AdminRootLayout() {
     const [mobileNavOpen, setMobileNavOpen] = useState(false);
+    const [theme, setTheme] = useState<"light" | "dark">(readInitialTheme);
+    const pathname = useRouterState({ select: (s) => s.location.pathname });
     const closeMobileNav = () => setMobileNavOpen(false);
+
+    useEffect(() => {
+      if (typeof document !== "undefined") {
+        document.documentElement.dataset.theme = theme;
+      }
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+    }, [theme]);
+
+    const toggleTheme = () => setTheme((prev) => (prev === "light" ? "dark" : "light"));
+
+    const activeItem =
+      NAV_GROUPS.flatMap((g) => g.items.map((item) => ({ ...item, group: g.label }))).find(
+        (item) => (pathname.replace(/\/+$/, "") || "/") === (item.to === "/" ? "/" : item.to)
+      ) ?? { group: "Home", label: "Overview & Ledger" };
+
     return (
       <ToastProvider>
         <div className="mobile-topbar">
@@ -78,9 +158,15 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
             ☰ Menu
           </button>
           <span className="brand-title">Super Ecommerce</span>
-          <span className="mono" style={{ fontSize: "0.75rem" }}>
-            v0.12.0
-          </span>
+          <button
+            type="button"
+            className="btn"
+            aria-label={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
+            onClick={toggleTheme}
+            style={{ paddingInline: "0.55rem" }}
+          >
+            {theme === "light" ? "Dark" : "Light"}
+          </button>
         </div>
         <div
           className={mobileNavOpen ? "mobile-nav-backdrop open" : "mobile-nav-backdrop"}
@@ -94,143 +180,91 @@ const rootRoute = createRootRouteWithContext<AdminRouterContext>()({
             aria-label="Merchant Backoffice Navigation"
           >
             <div className="brand-lockup">
-              <span className="brand-title">Super Ecommerce</span>
-              <span className="brand-subtitle">v0.12.0 React 19 + TanStack</span>
+              <span className="brand-mark" aria-hidden="true">
+                SE
+              </span>
+              <div className="brand-copy">
+                <span className="brand-title">Super Ecommerce</span>
+                <span className="brand-subtitle">v0.13.0 Studio</span>
+              </div>
             </div>
             <CommandPalette />
             <nav aria-label="Primary sections" onClick={closeMobileNav}>
-            <ul className="nav-list">
-              <li>
-                <Link
-                  to="/"
-                  className="nav-link"
-                  activeOptions={{ exact: true }}
-                  activeProps={{ "aria-current": "page" }}
+              {NAV_GROUPS.map((group) => (
+                <div className="nav-group" key={group.label}>
+                  <div className="nav-group-label">{group.label}</div>
+                  <ul className="nav-list">
+                    {group.items.map((item) => (
+                      <li key={item.to}>
+                        <Link
+                          to={item.to}
+                          className="nav-link"
+                          activeOptions={"exact" in item && item.exact ? { exact: true } : undefined}
+                          activeProps={{ "aria-current": "page" }}
+                        >
+                          <span>{item.label}</span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </nav>
+            <div className="sidebar-footer">
+              <div className="operator-row">
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                  <span className="operator-avatar" aria-hidden="true">
+                    A
+                  </span>
+                  <div style={{ fontSize: "0.78rem", lineHeight: 1.2 }}>
+                    <div style={{ fontWeight: 600 }}>Admin Studio</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: "0.7rem" }}>v0.13.0</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-label={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
+                  onClick={toggleTheme}
+                  style={{ minBlockSize: "28px", padding: "0.2rem 0.5rem", fontSize: "0.74rem" }}
                 >
-                  <span>Overview &amp; Ledger</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/orders"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
+                  {theme === "light" ? "Dark" : "Light"}
+                </button>
+              </div>
+              <form method="post" action="/api/admin/logout">
+                <button type="submit" className="btn" style={{ inlineSize: "100%" }}>
+                  Sign Out
+                </button>
+              </form>
+            </div>
+          </aside>
+          <div className="admin-workspace">
+            <header className="studio-topbar" aria-label="Workspace toolbar">
+              <div className="studio-breadcrumb">
+                <span>{activeItem.group}</span>
+                <span aria-hidden="true">/</span>
+                <strong>{activeItem.label}</strong>
+              </div>
+              <div className="btn-row">
+                <a href="/" target="_blank" rel="noreferrer" className="btn">
+                  Storefront ↗
+                </a>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+                  onClick={toggleTheme}
                 >
-                  <span>Orders &amp; OMS Studio</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/carts-payments"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Carts &amp; PaymentIntents</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/inventory"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>MSI &amp; Saga Outbox</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/growth"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Reviews &amp; Loyalty</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/mcp"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>MCP Copilot</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/pim"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>PIM Integration</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/b2b"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>B2B &amp; PO Approvals</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/customers"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Customers &amp; RBAC</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/catalog"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Catalog &amp; Media</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/taxonomy"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Categories &amp; Collections</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/settings"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Sites, Shipping &amp; Tax</span>
-                </Link>
-              </li>
-              <li>
-                <Link
-                  to="/discounts"
-                  className="nav-link"
-                  activeProps={{ "aria-current": "page" }}
-                >
-                  <span>Discounts &amp; Vouchers</span>
-                </Link>
-              </li>
-            </ul>
-          </nav>
-          <form method="post" action="/api/admin/logout" style={{ marginTop: "auto" }}>
-            <button type="submit" className="btn" style={{ inlineSize: "100%" }}>
-              Sign Out
-            </button>
-          </form>
-        </aside>
-        <main className="admin-main">
-          <Suspense fallback={<div className="card">Loading studio module...</div>}>
-            <Outlet />
-          </Suspense>
-        </main>
+                  {theme === "light" ? "Dark mode" : "Light mode"}
+                </button>
+              </div>
+            </header>
+            <main className="admin-main">
+              <Suspense fallback={<div className="card">Loading studio module...</div>}>
+                <Outlet />
+              </Suspense>
+            </main>
+          </div>
         </div>
       </ToastProvider>
     );

@@ -367,16 +367,16 @@ export function CatalogMediaPage({
             ) : (
               products.map((p) => (
                 <tr key={p.productId}>
-                  <th scope="row">
+                  <th scope="row" style={{ whiteSpace: "normal", maxInlineSize: "210px" }}>
                     <div>{p.name}</div>
-                    <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75 }}>
+                    <div className="mono" style={{ fontSize: "0.75rem", opacity: 0.75, overflowWrap: "anywhere" }}>
                       {p.slug}
                     </div>
                   </th>
                   <td>
                     <span className="badge">{p.taxClassSlug}</span>
                   </td>
-                  <td className="mono">
+                  <td className="mono" style={{ whiteSpace: "normal", maxInlineSize: "340px", fontSize: "0.76rem", overflowWrap: "anywhere" }}>
                     {p.variants.map((v) => (
                       <div key={v.variantId} style={{ marginBottom: "0.25rem" }}>
                         <strong>{v.sku}</strong> ({v.availableQuantity} avail) ·{" "}
@@ -391,10 +391,11 @@ export function CatalogMediaPage({
                   </td>
                   <td className="mono">{p.mediaAssets.length} asset(s)</td>
                   <td>
-                    <div className="btn-row">
+                    <div className="btn-row" style={{ flexWrap: "wrap", gap: "0.35rem" }}>
                       <button
                         type="button"
                         className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.76rem" }}
                         onClick={() => setTranslationProductId(p.productId)}
                       >
                         Translate
@@ -402,6 +403,7 @@ export function CatalogMediaPage({
                       <button
                         type="button"
                         className="btn"
+                        style={{ paddingInline: "0.55rem", fontSize: "0.76rem" }}
                         onClick={() => {
                           setMediaProductId(p.productId);
                           setActiveTab("media");
